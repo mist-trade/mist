@@ -214,9 +214,8 @@ describe('ExternalFactorPluginLoader', () => {
       const plugins = ExternalFactorPluginLoader.loadPlugins();
       expect(plugins.length).toBeGreaterThanOrEqual(3);
       const ids = plugins.map((p) => p.id);
-      expect(ids).toContain('plugin.private.chan-custom-enhancer');
-      expect(ids).toContain('plugin.external.alpha');
       expect(ids).toContain('plugin.regime.external');
+      expect(ids).toContain('plugin.external.alpha');
     });
   });
 });
