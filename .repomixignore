@@ -1,0 +1,7 @@
+# repomix 自身产物：避免递归打包
+repomix-output.*
+mist-core.xml
+
+# 生成物 / 历史归档：占体积且不属于当前代码上下文
+tools/audit/baseline-magic-literals.json
+openspec/changes/archive/
