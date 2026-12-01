@@ -24,11 +24,11 @@
 
 ## 2. S0-08：外购 `etf_daily.parquet` 转换、安全批量导入与 QMT 重叠日对账
 
-- [ ] 2.1 新建纯领域模块 `libs/market-data/src/vendor-import/etf-daily-import.ts` 并在 `libs/market-data/src/index.ts` 重新导出：定义 9 个必需列常量、4 个已知缺失日集合（`2026-08-25/27/28` 与 `2026-09-14`）、乘数/精度/容差顶层常量，实现 `normalizeEtfTradeDate`（`YYYYMMDD` string/number、`YYYY-MM-DD`、`Date` UTC 分量）、`normalizeEtfTsCode`、`transformEtfDailyRows`（跳过已知缺失日、fail-closed 非空/拓扑/去重校验、`P_raw * (adj_factor / latest_adj_factor)` 4 位小数等比前复权、`vol * 100` 与 `amount * 1000` 单位换算、生成上海墙钟 `YYYY-MM-DD 00:00:00`）、`formatEtfDailyCsvLine` 与 `reconcileVendorAgainstQmt`。
-- [ ] 2.2 新建单元测试 `libs/market-data/src/vendor-import/etf-daily-import.spec.ts`，覆盖全部日期输入类型、4 个已知缺失日跳过、未知缺失/非正价格/非法拓扑/重复日期 fail-closed 报错、含除权因子的等比前复权与 4 位小数（含 `0.5xxx` 与 `520xxx.SH`）、股/元换算、墙钟 CSV 输出及 `reconcileVendorAgainstQmt` 零断崖/价格断崖/量纲错位/恒定比例平移检测。
-- [ ] 2.3 新建 CLI 工具 `tools/market-data-import/etf-daily-import.ts` 并在 `package.json` 注册 `"data:etf-daily-import"`：使用 `nodejs-polars` `readParquet` 读取 9 列 Parquet、使用 `mysql2/promise`（强制 `timezone: '+08:00'`、`dateStrings: true`、`SET time_zone = '+08:00'`，凭据仅读 `mysql_server_*` 环境变量零硬编码），实现 `import`（支持 `--dry-run`、`--offline`、`--register-missing-securities`、`--etf-basic`、`--server-infile-path`、会话临时表 `stg_etf_daily_k` + 自适应安全 `LOAD DATA [LOCAL] INFILE` + 单事务 `ON DUPLICATE KEY UPDATE` + Postflight 拓扑审计）与 `reconcile`（近期重叠日与 QMT `front_ratio` 精确 `DATETIME` 联查对账）子命令。
-- [ ] 2.4 在 `tools/market-data-import/README.md` 末尾补充 `data:etf-daily-import` 的 `import --dry-run`、`import`、`reconcile` 与 `local_infile=OFF` / `secure_file_priv` 运维指南。
-- [ ] 2.5 运行 S0-08 定向单元测试与边界守卫并确认全绿：
+- [x] 2.1 新建纯领域模块 `libs/market-data/src/vendor-import/etf-daily-import.ts` 并在 `libs/market-data/src/index.ts` 重新导出：定义 9 个必需列常量、4 个已知缺失日集合（`2026-08-25/27/28` 与 `2026-09-14`）、乘数/精度/容差顶层常量，实现 `normalizeEtfTradeDate`（`YYYYMMDD` string/number、`YYYY-MM-DD`、`Date` UTC 分量）、`normalizeEtfTsCode`、`transformEtfDailyRows`（跳过已知缺失日、fail-closed 非空/拓扑/去重校验、`P_raw * (adj_factor / latest_adj_factor)` 4 位小数等比前复权、`vol * 100` 与 `amount * 1000` 单位换算、生成上海墙钟 `YYYY-MM-DD 00:00:00`）、`formatEtfDailyCsvLine` 与 `reconcileVendorAgainstQmt`。
+- [x] 2.2 新建单元测试 `libs/market-data/src/vendor-import/etf-daily-import.spec.ts`，覆盖全部日期输入类型、4 个已知缺失日跳过、未知缺失/非正价格/非法拓扑/重复日期 fail-closed 报错、含除权因子的等比前复权与 4 位小数（含 `0.5xxx` 与 `520xxx.SH`）、股/元换算、墙钟 CSV 输出及 `reconcileVendorAgainstQmt` 零断崖/价格断崖/量纲错位/恒定比例平移检测。
+- [x] 2.3 新建 CLI 工具 `tools/market-data-import/etf-daily-import.ts` 并在 `package.json` 注册 `"data:etf-daily-import"`：使用 `nodejs-polars` `readParquet` 读取 9 列 Parquet、使用 `mysql2/promise`（强制 `timezone: '+08:00'`、`dateStrings: true`、`SET time_zone = '+08:00'`，凭据仅读 `mysql_server_*` 环境变量零硬编码），实现 `import`（支持 `--dry-run`、`--offline`、`--register-missing-securities`、`--etf-basic`、`--server-infile-path`、会话临时表 `stg_etf_daily_k` + 自适应安全 `LOAD DATA [LOCAL] INFILE` + 单事务 `ON DUPLICATE KEY UPDATE` + Postflight 拓扑审计）与 `reconcile`（近期重叠日与 QMT `front_ratio` 精确 `DATETIME` 联查对账）子命令。
+- [x] 2.4 在 `tools/market-data-import/README.md` 末尾补充 `data:etf-daily-import` 的 `import --dry-run`、`import`、`reconcile` 与 `local_infile=OFF` / `secure_file_priv` 运维指南。
+- [x] 2.5 运行 S0-08 定向单元测试与边界守卫并确认全绿：
   ```bash
   pnpm test -- --runInBand --watchman=false \
     libs/market-data/src/vendor-import/etf-daily-import.spec.ts \
@@ -39,7 +39,7 @@
 
 ## 3. 全量收口门禁（S0-07 与 S0-08 全部完成后执行）
 
-- [ ] 3.1 执行全仓静态校验、魔法值门禁、类型检查、完整单测与跨仓契约门禁，全部零报错通过：
+- [x] 3.1 执行全仓静态校验、魔法值门禁、类型检查、完整单测与跨仓契约门禁，全部零报错通过：
   ```bash
   pnpm run check:magic
   pnpm run lint:check

@@ -44,7 +44,8 @@
     "test:coverage": "jest --coverage --runInBand --watchman=false --forceExit",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "prepare": "husky",
-    "data:vendor-import": "node -r ts-node/register -r tsconfig-paths/register tools/market-data-import/vendor-import.ts"
+    "data:vendor-import": "node -r ts-node/register -r tsconfig-paths/register tools/market-data-import/vendor-import.ts",
+    "data:etf-daily-import": "node -r ts-node/register -r tsconfig-paths/register tools/market-data-import/etf-daily-import.ts"
   },
   "lint-staged": {
     "*.{ts,mjs}": [

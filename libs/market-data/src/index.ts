@@ -26,6 +26,41 @@ export type {
 } from './vendor-import/vendor-import';
 export { VENDOR_A_QUALITY_PROFILES } from './vendor-import/vendor-a-quality-profiles';
 export {
+  ETF_AMOUNT_THOUSAND_YUAN_TO_YUAN_MULTIPLIER,
+  ETF_DAILY_KNOWN_MISSING_DATES,
+  ETF_DAILY_PERIOD,
+  ETF_DAILY_REQUIRED_COLUMNS,
+  ETF_DAILY_SOURCE,
+  ETF_PRICE_DECIMALS,
+  ETF_QUANTITY_DECIMALS,
+  ETF_RECONCILE_DEFAULT_PRICE_TOLERANCE,
+  ETF_RECONCILE_DEFAULT_VOLUME_TOLERANCE,
+  ETF_RECONCILE_RATIO_DRIFT_FLOOR,
+  ETF_RECONCILE_RATIO_SPREAD_CAP,
+  ETF_VOLUME_LOT_TO_SHARE_MULTIPLIER,
+  EtfDailyImportError,
+  formatEtfDailyCsvLine,
+  normalizeEtfTradeDate,
+  normalizeEtfTsCode,
+  reconcileVendorAgainstQmt,
+  transformEtfDailyRows,
+} from './vendor-import/etf-daily-import';
+export type {
+  EtfDailyNormalizedKRow,
+  EtfDailyRawRow,
+  EtfDailySecuritySummary,
+  EtfDailyTransformResult,
+  EtfDailyTransformSummary,
+  EtfRatioShiftHint,
+  EtfReconcileBarInput,
+  EtfReconcileMismatch,
+  EtfReconcileMismatchKind,
+  EtfReconcileOptions,
+  EtfReconcileReport,
+  MissingEtfSecurity,
+  NormalizedEtfTsCode,
+} from './vendor-import/etf-daily-import';
+export {
   mapKToStrategyBar,
   assertOhlcTopology,
   createCanonicalStrategyBar,
