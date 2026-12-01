@@ -142,7 +142,9 @@ pnpm data:etf-daily-import -- import \
   --dry-run
 ```
 
-- 跳过已知不完整交易日：`2026-08-25`、`2026-08-27`、`2026-08-28`、`2026-09-14`；其余日期执行 fail-closed 校验。
+- **ETF 代码范围过滤**：按 `ETF_DAILY_TS_CODE_PATTERN`（`/^(51\d|52\d|53\d|55\d|56\d|58[89]|159)\d{3}\.(SH|SZ)$/`）筛选标准场内 ETF；不匹配 `^\d{6}\.(SH|SZ)$` 的异常代码计入 `skippedInvalidCodeRows`，合法 6 位但属 LOF/分级/REITs 的非 ETF 代码（如 `150xxx`/`16xxxx`/`18xxxx`/`50xxxx`/`158xxx`）跳过并计入 `skippedNonEtfRows`。
+- **已知缺失日与零开高低价跳过**：跳过已知不完整交易日（`2026-08-25`、`2026-08-27`、`2026-08-28`、`2026-09-14`）及 `open === 0 && high === 0 && low === 0 && close > 0` 的行（计入 `skippedZeroOhlcRows`）；其余任意非正价格、`NaN` 或 OHLC 拓扑异常仍执行 fail-closed 抛错。
+- **无损可证的 `adj_factor` 空洞修复**：按单标的 `trade_date` 升序分组后，对 `adj_factor == null` 的行仅在可无损证明时回填（中段空洞 `prevValidAdj === nextValidAdj` 回填 `prevValidAdj`，头部空洞 `firstValidAdj === 1` 回填 `1`，计入 `repairedAdjFactorRows`）；中段前后不等、头部非 `1` 或尾部空洞直接跳过并计入 `skippedUnrepairableAdjFactorRows` 及 `unrepairableAdjFactorDetails`，过滤/修复后有效行为 0 的标的记录至 `skippedEmptySecurities`。
 - 若存在尚未建档的 ETF，默认打印缺失清单并退出码 `1`；传 `--register-missing-securities --dry-run` 可使用虚拟占位 ID 完成干跑检查。
 
 ### 2. 正式导入（`import`）

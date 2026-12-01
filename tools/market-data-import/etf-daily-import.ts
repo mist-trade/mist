@@ -11,10 +11,11 @@ import {
   ETF_DAILY_SOURCE,
   ETF_RECONCILE_DEFAULT_PRICE_TOLERANCE,
   ETF_RECONCILE_DEFAULT_VOLUME_TOLERANCE,
+  ETF_TS_CODE_KINDS,
   EtfDailyImportError,
+  classifyEtfTsCode,
   formatEtfDailyCsvLine,
   normalizeEtfTradeDate,
-  normalizeEtfTsCode,
   reconcileVendorAgainstQmt,
   transformEtfDailyRows,
   type EtfDailyRawRow,
@@ -435,8 +436,11 @@ function readEtfBasicNameMap(
     if (!trimmedName) {
       continue;
     }
-    const { tsCode } = normalizeEtfTsCode(rawCode);
-    map.set(tsCode, trimmedName);
+    const classified = classifyEtfTsCode(rawCode);
+    if (classified.kind !== ETF_TS_CODE_KINDS.ETF) {
+      continue;
+    }
+    map.set(classified.tsCode, trimmedName);
   }
   return map;
 }
@@ -467,8 +471,10 @@ function buildVirtualSecurityMap(
   }
   const codes = new Set<string>();
   for (const row of rawRows) {
-    const { canonicalCode } = normalizeEtfTsCode(row.ts_code);
-    codes.add(canonicalCode);
+    const classified = classifyEtfTsCode(row.ts_code);
+    if (classified.kind === ETF_TS_CODE_KINDS.ETF) {
+      codes.add(classified.canonicalCode);
+    }
   }
   const sortedCodes = [...codes].sort((a, b) => a.localeCompare(b));
   for (const code of sortedCodes) {
@@ -755,7 +761,13 @@ async function runImportSubcommand(argv: readonly string[]): Promise<void> {
     console.log(
       `[etf-daily-import] dryRun=${options.dryRun} offline=${options.offline} ` +
         `inputRows=${result.summary.inputRows} validRows=${result.summary.validRows} ` +
+        `skippedInvalidCode=${result.summary.skippedInvalidCodeRows} ` +
+        `skippedNonEtf=${result.summary.skippedNonEtfRows} ` +
         `skippedKnownMissing=${result.summary.skippedKnownMissingTotal} ` +
+        `skippedZeroOhlc=${result.summary.skippedZeroOhlcRows} ` +
+        `repairedAdj=${result.summary.repairedAdjFactorRows} ` +
+        `skippedUnrepairableAdj=${result.summary.skippedUnrepairableAdjFactorRows} ` +
+        `skippedEmptySecurities=${result.summary.skippedEmptySecurities.length} ` +
         `securities=${result.summary.securityCount} csv=${resolvedCsvPath}`,
     );
 

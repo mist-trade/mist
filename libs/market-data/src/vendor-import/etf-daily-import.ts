@@ -25,6 +25,8 @@ export const ETF_PRICE_DECIMALS = 4;
 export const ETF_QUANTITY_DECIMALS = 8;
 export const ETF_DAILY_SOURCE = DataSource.VENDOR_A;
 export const ETF_DAILY_PERIOD = Period.DAY;
+export const ETF_DAILY_TS_CODE_PATTERN =
+  /^(51\d|52\d|53\d|55\d|56\d|58[89]|159)\d{3}\.(SH|SZ)$/;
 export const ETF_RECONCILE_DEFAULT_PRICE_TOLERANCE = 0.005;
 export const ETF_RECONCILE_DEFAULT_VOLUME_TOLERANCE = 0.02;
 export const ETF_RECONCILE_RATIO_DRIFT_FLOOR = 0.005;
@@ -32,6 +34,7 @@ export const ETF_RECONCILE_RATIO_SPREAD_CAP = 0.002;
 
 const ETF_DAILY_IMPORT_ERROR_NAME = 'EtfDailyImportError';
 const ETF_TS_CODE_PATTERN = /^(\d{6})\.(SH|SZ)$/;
+const INITIAL_UNADJUSTED_ADJ_FACTOR = 1;
 const COMPACT_DATE_PATTERN = /^(\d{4})(\d{2})(\d{2})$/;
 const ISO_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const MIN_TRADE_DATE_INT = 19_900_101;
@@ -65,6 +68,25 @@ const RECONCILE_MISMATCH_KINDS = {
   VOLUME_DIFF: 'VOLUME_DIFF',
   AMOUNT_DIFF: 'AMOUNT_DIFF',
 } as const;
+
+export const ETF_TS_CODE_KINDS = {
+  INVALID: 'INVALID',
+  NON_ETF: 'NON_ETF',
+  ETF: 'ETF',
+} as const;
+
+export type EtfTsCodeClassification =
+  | { readonly kind: typeof ETF_TS_CODE_KINDS.INVALID }
+  | {
+      readonly kind: typeof ETF_TS_CODE_KINDS.NON_ETF;
+      readonly tsCode: string;
+      readonly canonicalCode: string;
+    }
+  | {
+      readonly kind: typeof ETF_TS_CODE_KINDS.ETF;
+      readonly tsCode: string;
+      readonly canonicalCode: string;
+    };
 
 export interface EtfDailyRawRow {
   readonly ts_code: unknown;
@@ -113,11 +135,29 @@ export interface EtfDailySecuritySummary {
   readonly latestAdjFactor: number;
 }
 
+export interface UnrepairableAdjFactorDetail {
+  readonly canonicalCode: string;
+  readonly tsCode: string;
+  readonly skippedRows: number;
+}
+
+export interface SkippedEmptyEtfSecurity {
+  readonly canonicalCode: string;
+  readonly tsCode: string;
+}
+
 export interface EtfDailyTransformSummary {
   readonly inputRows: number;
   readonly validRows: number;
+  readonly skippedInvalidCodeRows: number;
+  readonly skippedNonEtfRows: number;
   readonly skippedKnownMissingTotal: number;
   readonly skippedKnownMissingByDate: Readonly<Record<string, number>>;
+  readonly skippedZeroOhlcRows: number;
+  readonly repairedAdjFactorRows: number;
+  readonly skippedUnrepairableAdjFactorRows: number;
+  readonly unrepairableAdjFactorDetails: readonly UnrepairableAdjFactorDetail[];
+  readonly skippedEmptySecurities: readonly SkippedEmptyEtfSecurity[];
   readonly securityCount: number;
   readonly missingSecurityCount: number;
   readonly minTradeDate: string | null;
@@ -204,6 +244,10 @@ interface ValidatedEtfRow {
   readonly close: number;
   readonly vol: number;
   readonly amount: number;
+  readonly adjFactor: number | null;
+}
+
+interface ResolvedEtfRow extends ValidatedEtfRow {
   readonly adjFactor: number;
 }
 
@@ -288,6 +332,29 @@ export function normalizeEtfTradeDate(raw: unknown): string {
   throw new EtfDailyImportError(`Unsupported trade_date type: ${typeof raw}`);
 }
 
+export function classifyEtfTsCode(raw: unknown): EtfTsCodeClassification {
+  if (typeof raw !== 'string') {
+    return { kind: ETF_TS_CODE_KINDS.INVALID };
+  }
+  const normalized = raw.trim().toUpperCase();
+  const codeMatch = ETF_TS_CODE_PATTERN.exec(normalized);
+  if (!codeMatch) {
+    return { kind: ETF_TS_CODE_KINDS.INVALID };
+  }
+  if (!ETF_DAILY_TS_CODE_PATTERN.test(normalized)) {
+    return {
+      kind: ETF_TS_CODE_KINDS.NON_ETF,
+      tsCode: normalized,
+      canonicalCode: codeMatch[1],
+    };
+  }
+  return {
+    kind: ETF_TS_CODE_KINDS.ETF,
+    tsCode: normalized,
+    canonicalCode: codeMatch[1],
+  };
+}
+
 export function normalizeEtfTsCode(raw: unknown): NormalizedEtfTsCode {
   if (typeof raw !== 'string') {
     throw new EtfDailyImportError(`Invalid ts_code type: ${typeof raw}`);
@@ -309,6 +376,15 @@ function isFinitePositiveNumber(value: unknown): value is number {
 
 function isFiniteNonNegativeNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isZeroOhlcPositiveCloseRow(row: EtfDailyRawRow): boolean {
+  return (
+    row.open === 0 &&
+    row.high === 0 &&
+    row.low === 0 &&
+    isFinitePositiveNumber(row.close)
+  );
 }
 
 function roundToFixed4(value: number): number {
@@ -348,7 +424,11 @@ function validateAndExtractRow(
   if (!isFinitePositiveNumber(row.low)) violations.push(RAW_FIELD_NAMES.LOW);
   if (!isFinitePositiveNumber(row.close))
     violations.push(RAW_FIELD_NAMES.CLOSE);
-  if (!isFinitePositiveNumber(row.adj_factor)) {
+  if (
+    row.adj_factor !== null &&
+    row.adj_factor !== undefined &&
+    !isFinitePositiveNumber(row.adj_factor)
+  ) {
     violations.push(RAW_FIELD_NAMES.ADJ_FACTOR);
   }
   if (!isFiniteNonNegativeNumber(row.vol)) violations.push(RAW_FIELD_NAMES.VOL);
@@ -387,7 +467,71 @@ function validateAndExtractRow(
     close: row.close as number,
     vol: row.vol as number,
     amount: row.amount as number,
-    adjFactor: row.adj_factor as number,
+    adjFactor: row.adj_factor == null ? null : (row.adj_factor as number),
+  };
+}
+
+function repairSecurityAdjFactors(group: readonly ValidatedEtfRow[]): {
+  rows: ResolvedEtfRow[];
+  repairedCount: number;
+  unrepairableCount: number;
+} {
+  const nextValidAdj = new Array<number | null>(group.length).fill(null);
+  let runningNext: number | null = null;
+  for (let i = group.length - 1; i >= 0; i -= 1) {
+    if (group[i].adjFactor !== null) {
+      runningNext = group[i].adjFactor;
+    }
+    nextValidAdj[i] = runningNext;
+  }
+
+  const resolved: ResolvedEtfRow[] = [];
+  let prevValidAdj: number | null = null;
+  let repairedCount = 0;
+  let unrepairableCount = 0;
+
+  for (let i = 0; i < group.length; i += 1) {
+    const item = group[i];
+    if (item.adjFactor !== null) {
+      prevValidAdj = item.adjFactor;
+      resolved.push({ ...item, adjFactor: item.adjFactor });
+      continue;
+    }
+
+    const nextValid = nextValidAdj[i];
+    if (nextValid === null) {
+      unrepairableCount += 1;
+      continue;
+    }
+
+    if (prevValidAdj === null) {
+      if (nextValid === INITIAL_UNADJUSTED_ADJ_FACTOR) {
+        repairedCount += 1;
+        resolved.push({
+          ...item,
+          adjFactor: INITIAL_UNADJUSTED_ADJ_FACTOR,
+        });
+      } else {
+        unrepairableCount += 1;
+      }
+      continue;
+    }
+
+    if (prevValidAdj === nextValid) {
+      repairedCount += 1;
+      resolved.push({
+        ...item,
+        adjFactor: prevValidAdj,
+      });
+    } else {
+      unrepairableCount += 1;
+    }
+  }
+
+  return {
+    rows: resolved,
+    repairedCount,
+    unrepairableCount,
   };
 }
 
@@ -396,18 +540,50 @@ export function transformEtfDailyRows(
   securityIdByCode: ReadonlyMap<string, number>,
 ): EtfDailyTransformResult {
   const skippedKnownMissingByDate: Record<string, number> = {};
+  let skippedInvalidCodeRows = 0;
+  let skippedNonEtfRows = 0;
   let skippedKnownMissingTotal = 0;
+  let skippedZeroOhlcRows = 0;
+  let repairedAdjFactorRows = 0;
+  let skippedUnrepairableAdjFactorRows = 0;
+  const unrepairableAdjFactorDetails: UnrepairableAdjFactorDetail[] = [];
+  const skippedEmptySecurities: SkippedEmptyEtfSecurity[] = [];
+  const seenEtfCodes = new Map<string, string>();
   const groupedByCode = new Map<string, ValidatedEtfRow[]>();
 
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
     const row = rows[rowIndex];
-    const { tsCode, canonicalCode } = normalizeEtfTsCode(row.ts_code);
+    const classified = classifyEtfTsCode(row.ts_code);
+    if (classified.kind === ETF_TS_CODE_KINDS.INVALID) {
+      skippedInvalidCodeRows += 1;
+      continue;
+    }
+    if (classified.kind === ETF_TS_CODE_KINDS.NON_ETF) {
+      skippedNonEtfRows += 1;
+      continue;
+    }
+
+    const { tsCode, canonicalCode } = classified;
+    const existingTsCode = seenEtfCodes.get(canonicalCode);
+    if (existingTsCode === undefined) {
+      seenEtfCodes.set(canonicalCode, tsCode);
+    } else if (existingTsCode !== tsCode) {
+      throw new EtfDailyImportError(
+        `Conflicting tsCode=${tsCode} vs ${existingTsCode} for canonicalCode=${canonicalCode}`,
+      );
+    }
+
     const tradeDate = normalizeEtfTradeDate(row.trade_date);
 
     if (ETF_DAILY_KNOWN_MISSING_DATES.has(tradeDate)) {
       skippedKnownMissingByDate[tradeDate] =
         (skippedKnownMissingByDate[tradeDate] ?? 0) + 1;
       skippedKnownMissingTotal += 1;
+      continue;
+    }
+
+    if (isZeroOhlcPositiveCloseRow(row)) {
+      skippedZeroOhlcRows += 1;
       continue;
     }
 
@@ -426,17 +602,27 @@ export function transformEtfDailyRows(
     }
   }
 
-  const sortedCodes = [...groupedByCode.keys()].sort((a, b) =>
+  const sortedSeenCodes = [...seenEtfCodes.keys()].sort((a, b) =>
     a.localeCompare(b),
   );
+  const repairedByCode = new Map<string, ResolvedEtfRow[]>();
+  const activeCodes: string[] = [];
   const securitySummaries: EtfDailySecuritySummary[] = [];
   const missingSecurities: MissingEtfSecurity[] = [];
   let validRows = 0;
   let minTradeDate: string | null = null;
   let maxTradeDate: string | null = null;
 
-  for (const canonicalCode of sortedCodes) {
-    const group = groupedByCode.get(canonicalCode)!;
+  for (const canonicalCode of sortedSeenCodes) {
+    const group = groupedByCode.get(canonicalCode);
+    if (!group || group.length === 0) {
+      skippedEmptySecurities.push({
+        canonicalCode,
+        tsCode: seenEtfCodes.get(canonicalCode)!,
+      });
+      continue;
+    }
+
     group.sort((a, b) => a.tradeDate.localeCompare(b.tradeDate));
 
     for (let i = 1; i < group.length; i += 1) {
@@ -452,11 +638,34 @@ export function transformEtfDailyRows(
       }
     }
 
-    const firstTradeDate = group[0].tradeDate;
-    const lastTradeDate = group[group.length - 1].tradeDate;
-    const latestAdjFactor = group[group.length - 1].adjFactor;
+    const repairResult = repairSecurityAdjFactors(group);
+    repairedAdjFactorRows += repairResult.repairedCount;
+    if (repairResult.unrepairableCount > 0) {
+      skippedUnrepairableAdjFactorRows += repairResult.unrepairableCount;
+      unrepairableAdjFactorDetails.push({
+        canonicalCode,
+        tsCode: group[0].tsCode,
+        skippedRows: repairResult.unrepairableCount,
+      });
+    }
 
-    validRows += group.length;
+    const resolvedGroup = repairResult.rows;
+    if (resolvedGroup.length === 0) {
+      skippedEmptySecurities.push({
+        canonicalCode,
+        tsCode: group[0].tsCode,
+      });
+      continue;
+    }
+
+    repairedByCode.set(canonicalCode, resolvedGroup);
+    activeCodes.push(canonicalCode);
+
+    const firstTradeDate = resolvedGroup[0].tradeDate;
+    const lastTradeDate = resolvedGroup[resolvedGroup.length - 1].tradeDate;
+    const latestAdjFactor = resolvedGroup[resolvedGroup.length - 1].adjFactor;
+
+    validRows += resolvedGroup.length;
     if (minTradeDate === null || firstTradeDate < minTradeDate) {
       minTradeDate = firstTradeDate;
     }
@@ -466,8 +675,8 @@ export function transformEtfDailyRows(
 
     securitySummaries.push({
       canonicalCode,
-      tsCode: group[0].tsCode,
-      rowCount: group.length,
+      tsCode: resolvedGroup[0].tsCode,
+      rowCount: resolvedGroup.length,
       firstTradeDate,
       lastTradeDate,
       latestAdjFactor,
@@ -476,7 +685,7 @@ export function transformEtfDailyRows(
     if (!securityIdByCode.has(canonicalCode)) {
       missingSecurities.push({
         canonicalCode,
-        tsCode: group[0].tsCode,
+        tsCode: resolvedGroup[0].tsCode,
       });
     }
   }
@@ -484,9 +693,16 @@ export function transformEtfDailyRows(
   const summary: EtfDailyTransformSummary = {
     inputRows: rows.length,
     validRows,
+    skippedInvalidCodeRows,
+    skippedNonEtfRows,
     skippedKnownMissingTotal,
     skippedKnownMissingByDate,
-    securityCount: sortedCodes.length,
+    skippedZeroOhlcRows,
+    repairedAdjFactorRows,
+    skippedUnrepairableAdjFactorRows,
+    unrepairableAdjFactorDetails,
+    skippedEmptySecurities,
+    securityCount: activeCodes.length,
     missingSecurityCount: missingSecurities.length,
     minTradeDate,
     maxTradeDate,
@@ -503,7 +719,7 @@ export function transformEtfDailyRows(
 
   const outputRows: EtfDailyNormalizedKRow[] = [];
 
-  for (const canonicalCode of sortedCodes) {
+  for (const canonicalCode of activeCodes) {
     const securityId = securityIdByCode.get(canonicalCode);
     if (
       securityId === undefined ||
@@ -515,7 +731,7 @@ export function transformEtfDailyRows(
       );
     }
 
-    const group = groupedByCode.get(canonicalCode)!;
+    const group = repairedByCode.get(canonicalCode)!;
     const latestAdjFactor = group[group.length - 1].adjFactor;
 
     for (const item of group) {

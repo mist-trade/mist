@@ -2,7 +2,10 @@ import { DataSource, Period } from '@app/shared-data';
 import {
   ETF_DAILY_KNOWN_MISSING_DATES,
   ETF_DAILY_REQUIRED_COLUMNS,
+  ETF_DAILY_TS_CODE_PATTERN,
+  ETF_TS_CODE_KINDS,
   EtfDailyImportError,
+  classifyEtfTsCode,
   formatEtfDailyCsvLine,
   normalizeEtfTradeDate,
   normalizeEtfTsCode,
@@ -86,6 +89,52 @@ describe('etf-daily-import pure domain module', () => {
       expect(() => normalizeEtfTsCode('510300.BJ')).toThrow(
         EtfDailyImportError,
       );
+    });
+  });
+
+  describe('classifyEtfTsCode & ETF_DAILY_TS_CODE_PATTERN', () => {
+    it('classifies standard ETFs, non-ETF 6-digit funds, and invalid codes', () => {
+      expect(ETF_DAILY_TS_CODE_PATTERN).toEqual(
+        /^(51\d|52\d|53\d|55\d|56\d|58[89]|159)\d{3}\.(SH|SZ)$/,
+      );
+
+      for (const etfCode of [
+        '510300.SH',
+        '520500.SH',
+        '530000.SH',
+        '551000.SH',
+        '560000.SH',
+        '588000.SH',
+        '589000.SH',
+        '159915.sz',
+      ]) {
+        expect(classifyEtfTsCode(etfCode).kind).toBe(ETF_TS_CODE_KINDS.ETF);
+      }
+
+      for (const nonEtfCode of [
+        '150019.SZ',
+        '161811.SZ',
+        '184801.SZ',
+        '501018.SH',
+        '158001.SZ',
+      ]) {
+        expect(classifyEtfTsCode(nonEtfCode).kind).toBe(
+          ETF_TS_CODE_KINDS.NON_ETF,
+        );
+      }
+
+      for (const invalidCode of [
+        '1618111.SZ',
+        '161022A.SZ',
+        '158008.OF',
+        '510300.BJ',
+        null,
+        510300,
+      ]) {
+        expect(classifyEtfTsCode(invalidCode)).toEqual({
+          kind: ETF_TS_CODE_KINDS.INVALID,
+        });
+      }
     });
   });
 
@@ -295,6 +344,359 @@ describe('etf-daily-import pure domain module', () => {
       ]);
       expect(result.summary.missingSecurityCount).toBe(1);
       expect(result.summary.validRows).toBe(1);
+    });
+
+    it('filters invalid codes, non-ETF funds, and zero-OHLC positive-close rows without aborting', () => {
+      const result = transformEtfDailyRows(
+        [
+          // Invalid codes -> skippedInvalidCodeRows
+          {
+            ts_code: '1618111.SZ',
+            trade_date: '2026-08-24',
+            open: 1,
+            high: 1,
+            low: 1,
+            close: 1,
+            vol: 1,
+            amount: 1,
+            adj_factor: 1,
+          },
+          {
+            ts_code: '161022A.SZ',
+            trade_date: '2026-08-24',
+            open: 1,
+            high: 1,
+            low: 1,
+            close: 1,
+            vol: 1,
+            amount: 1,
+            adj_factor: 1,
+          },
+          {
+            ts_code: '158008.OF',
+            trade_date: '2026-08-24',
+            open: 1,
+            high: 1,
+            low: 1,
+            close: 1,
+            vol: 1,
+            amount: 1,
+            adj_factor: 1,
+          },
+          // Valid 6-digit non-ETF funds -> skippedNonEtfRows
+          {
+            ts_code: '150019.SZ',
+            trade_date: '2026-08-24',
+            open: 1,
+            high: 1,
+            low: 1,
+            close: 1,
+            vol: 1,
+            amount: 1,
+            adj_factor: 1,
+          },
+          {
+            ts_code: '161811.SZ',
+            trade_date: '2026-08-24',
+            open: 1,
+            high: 1,
+            low: 1,
+            close: 1,
+            vol: 1,
+            amount: 1,
+            adj_factor: 1,
+          },
+          {
+            ts_code: '184801.SZ',
+            trade_date: '2026-08-24',
+            open: 1,
+            high: 1,
+            low: 1,
+            close: 1,
+            vol: 1,
+            amount: 1,
+            adj_factor: 1,
+          },
+          {
+            ts_code: '501018.SH',
+            trade_date: '2026-08-24',
+            open: 1,
+            high: 1,
+            low: 1,
+            close: 1,
+            vol: 1,
+            amount: 1,
+            adj_factor: 1,
+          },
+          {
+            ts_code: '158001.SZ',
+            trade_date: '2026-08-24',
+            open: 1,
+            high: 1,
+            low: 1,
+            close: 1,
+            vol: 1,
+            amount: 1,
+            adj_factor: 1,
+          },
+          // Zero OHLC with positive close -> skippedZeroOhlcRows
+          {
+            ts_code: '510300.SH',
+            trade_date: '2026-08-24',
+            open: 0,
+            high: 0,
+            low: 0,
+            close: 3.85,
+            vol: 0,
+            amount: 0,
+            adj_factor: 1.0,
+          },
+          // Valid ETF row
+          {
+            ts_code: '510300.SH',
+            trade_date: '2026-08-26',
+            open: 3.8,
+            high: 3.9,
+            low: 3.75,
+            close: 3.85,
+            vol: 100,
+            amount: 200,
+            adj_factor: 1.0,
+          },
+        ],
+        securityMap,
+      );
+
+      expect(result.summary.inputRows).toBe(10);
+      expect(result.summary.skippedInvalidCodeRows).toBe(3);
+      expect(result.summary.skippedNonEtfRows).toBe(5);
+      expect(result.summary.skippedZeroOhlcRows).toBe(1);
+      expect(result.summary.validRows).toBe(1);
+      expect(result.summary.securityCount).toBe(1);
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0].tradeDate).toBe('2026-08-26');
+
+      // Zero OHLC with close <= 0 or NaN must still fail closed
+      expect(() =>
+        transformEtfDailyRows(
+          [
+            {
+              ts_code: '510300.SH',
+              trade_date: '2026-08-26',
+              open: 0,
+              high: 0,
+              low: 0,
+              close: 0,
+              vol: 0,
+              amount: 0,
+              adj_factor: 1.0,
+            },
+          ],
+          securityMap,
+        ),
+      ).toThrow(EtfDailyImportError);
+
+      expect(() =>
+        transformEtfDailyRows(
+          [
+            {
+              ts_code: '510300.SH',
+              trade_date: '2026-08-26',
+              open: 0,
+              high: 0,
+              low: 0,
+              close: Number.NaN,
+              vol: 0,
+              amount: 0,
+              adj_factor: 1.0,
+            },
+          ],
+          securityMap,
+        ),
+      ).toThrow(EtfDailyImportError);
+    });
+
+    it('repairs provably lossless adj_factor holes and skips unrepairable holes with manifest details', () => {
+      const extendedMap = new Map<string, number>([
+        ['510300', 101],
+        ['520500', 102],
+        ['560000', 103],
+        ['588000', 104],
+      ]);
+
+      const rawRows: EtfDailyRawRow[] = [
+        // 510300: head hole with firstValidAdj === 1 (repaired to 1),
+        //         mid hole with prev === next (repaired to 1),
+        //         mid hole with prev (1) !== next (1.25) (skipped),
+        //         tail hole (skipped)
+        {
+          ts_code: '510300.SH',
+          trade_date: '2026-08-18',
+          open: 1.0,
+          high: 1.05,
+          low: 0.98,
+          close: 1.02,
+          vol: 10,
+          amount: 10,
+          adj_factor: null,
+        },
+        {
+          ts_code: '510300.SH',
+          trade_date: '2026-08-19',
+          open: 1.02,
+          high: 1.06,
+          low: 1.0,
+          close: 1.04,
+          vol: 10,
+          amount: 10,
+          adj_factor: 1,
+        },
+        {
+          ts_code: '510300.SH',
+          trade_date: '2026-08-20',
+          open: 1.04,
+          high: 1.08,
+          low: 1.01,
+          close: 1.05,
+          vol: 10,
+          amount: 10,
+          adj_factor: null,
+        },
+        {
+          ts_code: '510300.SH',
+          trade_date: '2026-08-21',
+          open: 1.05,
+          high: 1.1,
+          low: 1.03,
+          close: 1.08,
+          vol: 10,
+          amount: 10,
+          adj_factor: 1,
+        },
+        {
+          ts_code: '510300.SH',
+          trade_date: '2026-08-24',
+          open: 1.08,
+          high: 1.12,
+          low: 1.06,
+          close: 1.1,
+          vol: 10,
+          amount: 10,
+          adj_factor: null, // between 1 and 1.25 -> unrepairable
+        },
+        {
+          ts_code: '510300.SH',
+          trade_date: '2026-08-26',
+          open: 1.0,
+          high: 1.05,
+          low: 0.99,
+          close: 1.02,
+          vol: 10,
+          amount: 10,
+          adj_factor: 1.25,
+        },
+        {
+          ts_code: '510300.SH',
+          trade_date: '2026-08-31',
+          open: 1.02,
+          high: 1.06,
+          low: 1.0,
+          close: 1.04,
+          vol: 10,
+          amount: 10,
+          adj_factor: null, // tail hole -> unrepairable
+        },
+
+        // 520500: head hole with firstValidAdj !== 1 (skipped)
+        {
+          ts_code: '520500.SH',
+          trade_date: '2026-08-24',
+          open: 2.0,
+          high: 2.1,
+          low: 1.95,
+          close: 2.05,
+          vol: 10,
+          amount: 20,
+          adj_factor: null,
+        },
+        {
+          ts_code: '520500.SH',
+          trade_date: '2026-08-26',
+          open: 2.05,
+          high: 2.15,
+          low: 2.0,
+          close: 2.1,
+          vol: 10,
+          amount: 20,
+          adj_factor: 1.5,
+        },
+
+        // 560000: all rows have null adj_factor -> 0 valid rows, skipped & recorded in skippedEmptySecurities
+        {
+          ts_code: '560000.SH',
+          trade_date: '2026-08-24',
+          open: 1.0,
+          high: 1.05,
+          low: 0.95,
+          close: 1.02,
+          vol: 10,
+          amount: 10,
+          adj_factor: null,
+        },
+
+        // 588000: only zero-OHLC row -> 0 valid rows, skipped & recorded in skippedEmptySecurities
+        {
+          ts_code: '588000.SH',
+          trade_date: '2026-08-24',
+          open: 0,
+          high: 0,
+          low: 0,
+          close: 1.1,
+          vol: 0,
+          amount: 0,
+          adj_factor: 1.0,
+        },
+      ];
+
+      const result = transformEtfDailyRows(rawRows, extendedMap);
+
+      expect(result.summary.inputRows).toBe(11);
+      expect(result.summary.skippedZeroOhlcRows).toBe(1);
+      expect(result.summary.repairedAdjFactorRows).toBe(2); // 510300 head + mid equal
+      expect(result.summary.skippedUnrepairableAdjFactorRows).toBe(4); // 510300 (2) + 520500 (1) + 560000 (1)
+      expect(result.summary.unrepairableAdjFactorDetails).toEqual([
+        { canonicalCode: '510300', tsCode: '510300.SH', skippedRows: 2 },
+        { canonicalCode: '520500', tsCode: '520500.SH', skippedRows: 1 },
+        { canonicalCode: '560000', tsCode: '560000.SH', skippedRows: 1 },
+      ]);
+      expect(result.summary.skippedEmptySecurities).toEqual([
+        { canonicalCode: '560000', tsCode: '560000.SH' },
+        { canonicalCode: '588000', tsCode: '588000.SH' },
+      ]);
+      expect(result.summary.securityCount).toBe(2);
+      expect(result.summary.validRows).toBe(6);
+
+      const rows510300 = result.rows.filter(
+        (r) => r.canonicalCode === '510300',
+      );
+      expect(rows510300.map((r) => r.tradeDate)).toEqual([
+        '2026-08-18',
+        '2026-08-19',
+        '2026-08-20',
+        '2026-08-21',
+        '2026-08-26',
+      ]);
+      // 2026-08-18 repaired to adjFactor=1, scaled by 1 / 1.25 = 0.8
+      expect(rows510300[0].open).toBe(0.8);
+      expect(rows510300[0].close).toBe(0.816);
+      // 2026-08-20 repaired to adjFactor=1, scaled by 1 / 1.25 = 0.8
+      expect(rows510300[2].open).toBe(0.832);
+      expect(rows510300[2].close).toBe(0.84);
+
+      const rows520500 = result.rows.filter(
+        (r) => r.canonicalCode === '520500',
+      );
+      expect(rows520500.map((r) => r.tradeDate)).toEqual(['2026-08-26']);
     });
   });
 
