@@ -136,12 +136,23 @@ describe('PreMarketInspectionService Local Simulation & Verification', () => {
       },
     };
 
+    const securitySourceConfigRepo: any = {
+      find: jest.fn().mockResolvedValue([]),
+    };
+    const qmtSource: any = {
+      fetchPreClose: jest.fn().mockResolvedValue(null),
+      isSupportedPeriod: jest.fn().mockReturnValue(true),
+      refreshHistoricalFrontRatio: jest.fn().mockResolvedValue(0),
+    };
+
     return new PreMarketInspectionService(
       kRepo,
       securityRepo,
       assignmentRepo,
       timezoneService,
       configService,
+      securitySourceConfigRepo,
+      qmtSource,
     );
   };
 

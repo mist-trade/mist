@@ -94,6 +94,7 @@ export const COLLECTION_STRATEGIES_PROVIDER: Provider = {
     EastMoneyCollectionStrategy,
     TdxCollectionStrategy,
     QmtCollectionStrategy,
+    QmtSource,
     CollectionStrategyRegistry,
     SyncCheckpointManager,
     KlineVerificationValidator,

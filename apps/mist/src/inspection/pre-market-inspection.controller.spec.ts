@@ -18,6 +18,16 @@ describe('PreMarketInspectionController scheduling', () => {
         dimensions: {},
         sentToFeishu: true,
       }),
+      runDividendCheck: jest.fn().mockResolvedValue({
+        targetDate: '2026-08-25',
+        previousTradingDay: '2026-08-24',
+        status: 'PASSED',
+        checkedCount: 3,
+        refreshed: [],
+        skipped: [],
+        failed: [],
+        sentToFeishu: false,
+      }),
     };
     const controller = new PreMarketInspectionController(
       timezoneService as any,
@@ -66,5 +76,37 @@ describe('PreMarketInspectionController scheduling', () => {
 
     expect(report.targetDate).toBe('2026-08-25');
     expect(preMarketInspectionService.runInspection).toHaveBeenCalled();
+  });
+
+  it('triggers 09:00 ex-dividend check on trading days', async () => {
+    const morning = new Date('2026-08-25T01:00:00Z'); // 09:00 Beijing
+    const { preMarketInspectionService, controller, logger } =
+      createHarness(morning);
+
+    await controller.handlePreMarketDividendCheck();
+
+    expect(preMarketInspectionService.runDividendCheck).toHaveBeenCalledWith(
+      morning,
+    );
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('skips 09:00 ex-dividend check on non-trading days', async () => {
+    const sunday = new Date('2026-08-23T01:00:00Z');
+    const { preMarketInspectionService, timezoneService, controller } =
+      createHarness(sunday);
+    timezoneService.isTradingDay.mockResolvedValue(false);
+
+    await controller.handlePreMarketDividendCheck();
+
+    expect(preMarketInspectionService.runDividendCheck).not.toHaveBeenCalled();
+  });
+
+  it('supports manual HTTP trigger for ex-dividend check', async () => {
+    const { preMarketInspectionService, controller } = createHarness();
+    const report = await controller.triggerDividendCheck();
+
+    expect(report.status).toBe('PASSED');
+    expect(preMarketInspectionService.runDividendCheck).toHaveBeenCalled();
   });
 });

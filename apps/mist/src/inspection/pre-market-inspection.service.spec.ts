@@ -1,11 +1,27 @@
 import { PreMarketInspectionService } from './pre-market-inspection.service';
-import { SecurityStatus } from '@app/shared-data';
+import {
+  DataSource,
+  Period,
+  SecurityStatus,
+  SecurityType,
+} from '@app/shared-data';
+import { DIVIDEND_INSPECTION_STATUS } from './pre-market-inspection.constants';
 
 describe('PreMarketInspectionService', () => {
   let service: PreMarketInspectionService;
-  let kRepo: { count: jest.Mock };
+  let kRepo: {
+    count: jest.Mock;
+    findOne: jest.Mock;
+    createQueryBuilder: jest.Mock;
+  };
   let securityRepo: { query: jest.Mock };
   let assignmentRepo: { find: jest.Mock };
+  let securitySourceConfigRepo: { find: jest.Mock };
+  let qmtSource: {
+    fetchPreClose: jest.Mock;
+    isSupportedPeriod: jest.Mock;
+    refreshHistoricalFrontRatio: jest.Mock;
+  };
   let timezoneService: {
     getCurrentBeijingTime: jest.Mock;
     formatDate: jest.Mock;
@@ -17,6 +33,8 @@ describe('PreMarketInspectionService', () => {
   beforeEach(() => {
     kRepo = {
       count: jest.fn().mockResolvedValue(48), // Mock 48 bars for intraday
+      findOne: jest.fn().mockResolvedValue(null),
+      createQueryBuilder: jest.fn(),
     };
     securityRepo = {
       query: jest.fn().mockResolvedValue([{ 1: 1 }]),
@@ -30,11 +48,22 @@ describe('PreMarketInspectionService', () => {
         },
       ]),
     };
+    securitySourceConfigRepo = {
+      find: jest.fn().mockResolvedValue([]),
+    };
+    qmtSource = {
+      fetchPreClose: jest.fn().mockResolvedValue(null),
+      isSupportedPeriod: jest.fn().mockReturnValue(true),
+      refreshHistoricalFrontRatio: jest.fn().mockResolvedValue(0),
+    };
     timezoneService = {
       getCurrentBeijingTime: jest
         .fn()
         .mockReturnValue(new Date('2026-08-25T09:05:00+08:00')),
-      formatDate: jest.fn().mockReturnValue('2026-08-25'),
+      formatDate: jest.fn((d: Date) => {
+        const ms = d.getTime() + 8 * 3600_000;
+        return new Date(ms).toISOString().slice(0, 10);
+      }),
       isTradingDay: jest.fn().mockResolvedValue(true),
       resolvePreviousTradingDay: jest
         .fn()
@@ -58,6 +87,8 @@ describe('PreMarketInspectionService', () => {
       assignmentRepo as any,
       timezoneService as any,
       configService as any,
+      securitySourceConfigRepo as any,
+      qmtSource as any,
     );
   });
 
@@ -656,5 +687,334 @@ describe('PreMarketInspectionService', () => {
     } finally {
       global.fetch = originalFetch;
     }
+  });
+
+  describe('runDividendCheck (09:00 ex-dividend inspection)', () => {
+    const createPeriodQueryBuilder = (
+      rows: Array<{ period: Period | string; minTimestamp: Date | string }>,
+    ) => {
+      const qb = {
+        select: jest.fn().mockReturnThis(),
+        addSelect: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        groupBy: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(),
+        getRawMany: jest.fn().mockResolvedValue(rows),
+      };
+      return qb;
+    };
+
+    it('returns SKIPPED_NO_PREVIOUS_TRADING_DAY silently without QMT probe or Feishu', async () => {
+      timezoneService.resolvePreviousTradingDay.mockResolvedValueOnce(null);
+      const originalFetch = global.fetch;
+      const fetchMock = jest.fn();
+      global.fetch = fetchMock as any;
+
+      try {
+        const report = await service.runDividendCheck(
+          new Date('2026-08-25T09:00:00+08:00'),
+        );
+        expect(report.status).toBe(
+          DIVIDEND_INSPECTION_STATUS.SKIPPED_NO_PREVIOUS_TRADING_DAY,
+        );
+        expect(report.previousTradingDay).toBeNull();
+        expect(report.sentToFeishu).toBe(false);
+        expect(fetchMock).not.toHaveBeenCalled();
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
+
+    it('degrades to DEGRADED_QMT_UNAVAILABLE and alerts Feishu when QMT /health is down or bridge.ready=false', async () => {
+      const originalFetch = global.fetch;
+      const feishuCalls: unknown[] = [];
+      global.fetch = jest
+        .fn()
+        .mockImplementation(async (url: string, init?: RequestInit) => {
+          if (String(url).includes(':9002/health')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                status: 'ok',
+                bridge: { ready: false },
+              }),
+            } as any;
+          }
+          if (String(url).includes('open.feishu.cn')) {
+            feishuCalls.push(JSON.parse(String(init?.body)));
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ StatusCode: 0 }),
+            } as any;
+          }
+          throw new Error(`Unexpected fetch ${url}`);
+        }) as any;
+
+      try {
+        const report = await service.runDividendCheck(
+          new Date('2026-08-25T09:00:00+08:00'),
+        );
+        expect(report.status).toBe(
+          DIVIDEND_INSPECTION_STATUS.DEGRADED_QMT_UNAVAILABLE,
+        );
+        expect(report.sentToFeishu).toBe(true);
+        expect(qmtSource.fetchPreClose).not.toHaveBeenCalled();
+        expect(securitySourceConfigRepo.find).not.toHaveBeenCalled();
+        expect(feishuCalls).toHaveLength(1);
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
+
+    it('stays silent (zero Feishu alert) when all securities are within 0.5% threshold', async () => {
+      securitySourceConfigRepo.find.mockResolvedValueOnce([
+        {
+          source: DataSource.QMT,
+          enabled: true,
+          formatCode: '510300.SH',
+          security: {
+            id: 1,
+            code: '510300',
+            type: SecurityType.STOCK,
+            status: SecurityStatus.ACTIVE,
+          },
+        },
+      ]);
+      kRepo.findOne.mockResolvedValueOnce({ close: '4.0000' });
+      qmtSource.fetchPreClose.mockResolvedValueOnce(4.02); // exact 0.5% boundary
+
+      const originalFetch = global.fetch;
+      const fetchMock = jest.fn().mockImplementation(async (url: string) => {
+        if (String(url).includes(':9002/health')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: 'ok', bridge: { ready: true } }),
+          } as any;
+        }
+        throw new Error(`Unexpected fetch (should not send Feishu): ${url}`);
+      });
+      global.fetch = fetchMock as any;
+
+      try {
+        const report = await service.runDividendCheck(
+          new Date('2026-08-25T09:00:00+08:00'),
+        );
+        expect(report.status).toBe(DIVIDEND_INSPECTION_STATUS.PASSED);
+        expect(report.checkedCount).toBe(1);
+        expect(report.refreshed).toHaveLength(0);
+        expect(report.failed).toHaveLength(0);
+        expect(report.sentToFeishu).toBe(false);
+        expect(qmtSource.refreshHistoricalFrontRatio).not.toHaveBeenCalled();
+        expect(fetchMock).toHaveBeenCalledTimes(1); // Only QMT /health
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
+
+    it('refreshes all stored QMT periods via refreshHistoricalFrontRatio without double-adjusting when deviation > 0.5%', async () => {
+      const etfSecurity = {
+        id: 11,
+        code: '510300',
+        type: SecurityType.STOCK,
+        status: SecurityStatus.ACTIVE,
+      };
+      securitySourceConfigRepo.find.mockResolvedValueOnce([
+        {
+          source: DataSource.QMT,
+          enabled: true,
+          formatCode: '510300.SH',
+          security: etfSecurity,
+        },
+      ]);
+      kRepo.findOne.mockResolvedValueOnce({ close: 4.0 });
+      qmtSource.fetchPreClose.mockResolvedValueOnce(3.8); // 5% ex-dividend drop
+
+      const minOneMin = new Date('2025-01-02T09:30:00+08:00');
+      const minDay = new Date('2020-01-02T00:00:00+08:00');
+      kRepo.createQueryBuilder.mockReturnValueOnce(
+        createPeriodQueryBuilder([
+          { period: String(Period.ONE_MIN), minTimestamp: minOneMin },
+          { period: String(Period.DAY), minTimestamp: minDay },
+        ]),
+      );
+      qmtSource.refreshHistoricalFrontRatio
+        .mockResolvedValueOnce(1200)
+        .mockResolvedValueOnce(300);
+
+      const originalFetch = global.fetch;
+      let feishuPayload: any;
+      global.fetch = jest
+        .fn()
+        .mockImplementation(async (url: string, init?: RequestInit) => {
+          if (String(url).includes(':9002/health')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ status: 'ok', bridge: { ready: true } }),
+            } as any;
+          }
+          if (String(url).includes('open.feishu.cn')) {
+            feishuPayload = JSON.parse(String(init?.body));
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ StatusCode: 0 }),
+            } as any;
+          }
+          throw new Error(`Unexpected fetch ${url}`);
+        }) as any;
+
+      try {
+        const report = await service.runDividendCheck(
+          new Date('2026-08-25T09:00:00+08:00'),
+        );
+        expect(report.status).toBe(DIVIDEND_INSPECTION_STATUS.PASSED);
+        expect(report.checkedCount).toBe(1);
+        expect(report.refreshed).toEqual([
+          {
+            code: '510300',
+            formatCode: '510300.SH',
+            mysqlPrevClose: 4.0,
+            providerPreClose: 3.8,
+            relativeDeviation: expect.closeTo(0.05, 10),
+            refreshedPeriods: [Period.ONE_MIN, Period.DAY],
+            refreshedBars: 1500,
+          },
+        ]);
+        expect(report.sentToFeishu).toBe(true);
+        expect(qmtSource.refreshHistoricalFrontRatio).toHaveBeenNthCalledWith(
+          1,
+          {
+            security: etfSecurity,
+            formatCode: '510300.SH',
+            period: Period.ONE_MIN,
+            startDate: minOneMin,
+            endDate: new Date('2026-08-24T23:59:59+08:00'),
+          },
+        );
+        expect(qmtSource.refreshHistoricalFrontRatio).toHaveBeenNthCalledWith(
+          2,
+          {
+            security: etfSecurity,
+            formatCode: '510300.SH',
+            period: Period.DAY,
+            startDate: minDay,
+            endDate: new Date('2026-08-24T23:59:59+08:00'),
+          },
+        );
+        expect(feishuPayload.msg_type).toBe('post');
+        const allText = feishuPayload.content.post.zh_cn.content
+          .map((row: any[]) => row.map((n: any) => n.text).join(''))
+          .join('\n');
+        expect(allText).toContain('510300');
+        expect(allText).toContain('1500');
+        expect(allText).not.toContain('**');
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
+
+    it('safely skips INDEX securities, invalid formatCodes, and missing baselines, while isolating per-security failures', async () => {
+      const okSecurity = {
+        id: 20,
+        code: '510500',
+        type: SecurityType.STOCK,
+        status: SecurityStatus.ACTIVE,
+      };
+      const failingSecurity = {
+        id: 21,
+        code: '159915',
+        type: SecurityType.STOCK,
+        status: SecurityStatus.ACTIVE,
+      };
+      securitySourceConfigRepo.find.mockResolvedValueOnce([
+        {
+          source: DataSource.QMT,
+          enabled: true,
+          formatCode: '000001.SH',
+          security: {
+            id: 1,
+            code: '000001',
+            type: SecurityType.INDEX,
+            status: SecurityStatus.ACTIVE,
+          },
+        },
+        {
+          source: DataSource.QMT,
+          enabled: true,
+          formatCode: 'INVALID',
+          security: {
+            id: 2,
+            code: '600000',
+            type: SecurityType.STOCK,
+            status: SecurityStatus.ACTIVE,
+          },
+        },
+        {
+          source: DataSource.QMT,
+          enabled: true,
+          formatCode: '159915.SZ',
+          security: failingSecurity,
+        },
+        {
+          source: DataSource.QMT,
+          enabled: true,
+          formatCode: '510500.SH',
+          security: okSecurity,
+        },
+      ]);
+
+      kRepo.findOne
+        .mockResolvedValueOnce({ close: 2.5 }) // failingSecurity
+        .mockResolvedValueOnce({ close: 5.5 }); // okSecurity
+      qmtSource.fetchPreClose
+        .mockRejectedValueOnce(new Error('QMT timeout on 159915.SZ'))
+        .mockResolvedValueOnce(5.5);
+
+      const originalFetch = global.fetch;
+      global.fetch = jest.fn().mockImplementation(async (url: string) => {
+        if (String(url).includes(':9002/health')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: 'ok', bridge: { ready: true } }),
+          } as any;
+        }
+        if (String(url).includes('open.feishu.cn')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ StatusCode: 0 }),
+          } as any;
+        }
+        throw new Error(`Unexpected fetch ${url}`);
+      }) as any;
+
+      try {
+        const report = await service.runDividendCheck(
+          new Date('2026-08-25T09:00:00+08:00'),
+        );
+        expect(report.status).toBe(DIVIDEND_INSPECTION_STATUS.PARTIAL_FAILED);
+        expect(report.checkedCount).toBe(1); // okSecurity was checked after failingSecurity threw
+        expect(report.skipped).toEqual([
+          { code: '000001', reason: 'index_security' },
+          { code: '600000', reason: 'invalid_format_code' },
+        ]);
+        expect(report.failed).toEqual([
+          {
+            code: '159915',
+            formatCode: '159915.SZ',
+            error: 'QMT timeout on 159915.SZ',
+          },
+        ]);
+        expect(report.sentToFeishu).toBe(true);
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
   });
 });

@@ -32,7 +32,28 @@ import {
 } from './types';
 
 const MARKET_TIME_ZONE = ASIA_SHANGHAI_TIMEZONE;
-const QMT_CANONICAL_DIVIDEND_TYPE = 'front_ratio';
+export const QMT_CANONICAL_DIVIDEND_TYPE = 'front_ratio';
+const QMT_EXTENSION_SAVE_BATCH_SIZE = 500;
+const QMT_ONE_MIN_REFRESH_CHUNK_DAYS = 90;
+const QMT_INTRADAY_REFRESH_CHUNK_DAYS = 365;
+const QMT_DAY_DATE_PATTERN = 'yyyy-MM-dd';
+const MILLISECONDS_PER_DAY = 86_400_000;
+const QMT_EXTENSION_CONFLICT_COLUMNS = ['k_id'];
+
+export interface QmtPreCloseQueryParams {
+  readonly code: string;
+  readonly formatCode: string;
+  readonly previousTradingDay: Date;
+  readonly targetDate: Date;
+}
+
+export interface QmtRefreshFrontRatioParams {
+  readonly security: Security;
+  readonly formatCode: string;
+  readonly period: Period;
+  readonly startDate: Date;
+  readonly endDate: Date;
+}
 
 const QMT_DEFAULT_FIELDS = [
   'open',
@@ -170,15 +191,152 @@ export class QmtSource implements ISourceFetcher<QmtResponse> {
         settle: extension.settle,
       }));
 
-      await manager
-        .createQueryBuilder()
-        .insert()
-        .into(KExtensionQmt)
-        .values(extensionValues)
-        .orUpdate(QMT_EXTENSION_UPSERT_COLUMNS, ['k_id'])
-        .updateEntity(false)
-        .execute();
+      for (
+        let offset = 0;
+        offset < extensionValues.length;
+        offset += QMT_EXTENSION_SAVE_BATCH_SIZE
+      ) {
+        const batch = extensionValues.slice(
+          offset,
+          offset + QMT_EXTENSION_SAVE_BATCH_SIZE,
+        );
+        await manager
+          .createQueryBuilder()
+          .insert()
+          .into(KExtensionQmt)
+          .values(batch)
+          .orUpdate(
+            QMT_EXTENSION_UPSERT_COLUMNS,
+            QMT_EXTENSION_CONFLICT_COLUMNS,
+          )
+          .updateEntity(false)
+          .execute();
+      }
     });
+  }
+
+  async fetchPreClose(params: QmtPreCloseQueryParams): Promise<number | null> {
+    const bars = await this.fetchK({
+      code: params.code,
+      formatCode: params.formatCode,
+      period: Period.DAY,
+      startDate: params.previousTradingDay,
+      endDate: params.targetDate,
+    });
+
+    const targetDateStr = formatInTimeZone(
+      params.targetDate,
+      MARKET_TIME_ZONE,
+      QMT_DAY_DATE_PATTERN,
+    );
+    const prevDateStr = formatInTimeZone(
+      params.previousTradingDay,
+      MARKET_TIME_ZONE,
+      QMT_DAY_DATE_PATTERN,
+    );
+
+    const todayBar = bars.find(
+      (bar) =>
+        formatInTimeZone(
+          bar.timestamp,
+          MARKET_TIME_ZONE,
+          QMT_DAY_DATE_PATTERN,
+        ) === targetDateStr,
+    );
+    const todayPreClose = todayBar?.extensions?.preClose;
+    if (
+      todayPreClose != null &&
+      Number.isFinite(todayPreClose) &&
+      todayPreClose > 0
+    ) {
+      return todayPreClose;
+    }
+
+    const prevBar = bars.find(
+      (bar) =>
+        formatInTimeZone(
+          bar.timestamp,
+          MARKET_TIME_ZONE,
+          QMT_DAY_DATE_PATTERN,
+        ) === prevDateStr,
+    );
+    if (
+      prevBar != null &&
+      Number.isFinite(prevBar.close) &&
+      prevBar.close > 0
+    ) {
+      return prevBar.close;
+    }
+
+    return null;
+  }
+
+  async refreshHistoricalFrontRatio(
+    params: QmtRefreshFrontRatioParams,
+  ): Promise<number> {
+    if (!this.isSupportedPeriod(params.period)) {
+      throw new HttpException(
+        `Unsupported QMT period: ${params.period}`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (params.startDate.getTime() > params.endDate.getTime()) {
+      return 0;
+    }
+
+    const windows = this.buildRefreshWindows(
+      params.period,
+      params.startDate,
+      params.endDate,
+    );
+    let totalSavedBars = 0;
+
+    for (const window of windows) {
+      const bars = await this.fetchK({
+        code: params.security.code,
+        formatCode: params.formatCode,
+        period: params.period,
+        startDate: window.startDate,
+        endDate: window.endDate,
+      });
+      if (bars.length > 0) {
+        await this.saveK(bars, params.security, params.period);
+        totalSavedBars += bars.length;
+      }
+    }
+
+    return totalSavedBars;
+  }
+
+  private buildRefreshWindows(
+    period: Period,
+    startDate: Date,
+    endDate: Date,
+  ): Array<{ startDate: Date; endDate: Date }> {
+    if (period >= Period.DAY) {
+      return [{ startDate, endDate }];
+    }
+
+    const chunkDays =
+      period === Period.ONE_MIN
+        ? QMT_ONE_MIN_REFRESH_CHUNK_DAYS
+        : QMT_INTRADAY_REFRESH_CHUNK_DAYS;
+    const windowMs = chunkDays * MILLISECONDS_PER_DAY;
+    const windows: Array<{ startDate: Date; endDate: Date }> = [];
+    let cursorMs = startDate.getTime();
+    const endMs = endDate.getTime();
+
+    while (cursorMs <= endMs) {
+      const chunkEndMs = Math.min(endMs, cursorMs + windowMs - 1);
+      windows.push({
+        startDate: new Date(cursorMs),
+        endDate: new Date(chunkEndMs),
+      });
+      cursorMs = chunkEndMs + 1;
+    }
+
+    return windows;
   }
 
   isSupportedPeriod(period: Period): boolean {

@@ -3,6 +3,8 @@ import { DataSource, K, Period, Security } from '@app/shared-data';
 import { isValidDate } from '@app/utils';
 import { EntityManager, In } from 'typeorm';
 
+export const K_SAVE_BATCH_SIZE = 500;
+
 export const K_UPSERT_COLUMNS = [
   'open',
   'high',
@@ -56,6 +58,10 @@ export async function saveBaseK(
   source: DataSource,
   period: Period,
 ): Promise<Map<number, K>> {
+  if (data.length === 0) {
+    return new Map<number, K>();
+  }
+
   assertFiniteRequiredPrices(data);
 
   const kEntities = data.map((d) =>
@@ -86,25 +92,38 @@ export async function saveBaseK(
     amount: k.amount,
   }));
 
-  await manager
-    .createQueryBuilder()
-    .insert()
-    .into(K)
-    .values(kValues)
-    .orUpdate(K_UPSERT_COLUMNS, K_CONFLICT_COLUMNS)
-    .updateEntity(false)
-    .execute();
+  const savedMap = new Map<number, K>();
 
-  const savedKs = await manager.find(K, {
-    where: {
-      security: { id: security.id },
-      source,
-      period,
-      timestamp: In(data.map((d) => d.timestamp)),
-    },
-  });
+  for (let offset = 0; offset < kValues.length; offset += K_SAVE_BATCH_SIZE) {
+    const batchValues = kValues.slice(offset, offset + K_SAVE_BATCH_SIZE);
+    const batchTimestamps = data
+      .slice(offset, offset + K_SAVE_BATCH_SIZE)
+      .map((d) => d.timestamp);
 
-  return new Map(savedKs.map((k) => [k.timestamp.getTime(), k]));
+    await manager
+      .createQueryBuilder()
+      .insert()
+      .into(K)
+      .values(batchValues)
+      .orUpdate(K_UPSERT_COLUMNS, K_CONFLICT_COLUMNS)
+      .updateEntity(false)
+      .execute();
+
+    const savedKs = await manager.find(K, {
+      where: {
+        security: { id: security.id },
+        source,
+        period,
+        timestamp: In(batchTimestamps),
+      },
+    });
+
+    for (const k of savedKs) {
+      savedMap.set(k.timestamp.getTime(), k);
+    }
+  }
+
+  return savedMap;
 }
 
 function assertCanonicalQuantity(value: string | null): string | null {

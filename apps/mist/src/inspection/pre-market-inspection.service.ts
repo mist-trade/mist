@@ -2,19 +2,27 @@ import { createHmac } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Between } from 'typeorm';
+import { Repository, Between, Not } from 'typeorm';
 import {
+  DataSource,
   K,
   Period,
   RealtimeSubscriptionAssignment,
   Security,
+  SecuritySourceConfig,
   SecurityStatus,
+  SecurityType,
 } from '@app/shared-data';
-import { toErrorMessage } from '@app/utils';
+import { isValidSecuritySourceFormatCode, toErrorMessage } from '@app/utils';
 import { TimezoneService } from '@app/timezone';
 
+import { QmtSource } from '../sources/qmt/qmt-source.service';
 import {
   BEIJING_DATE_SUFFIX,
+  DIVIDEND_FEISHU_TITLES,
+  DIVIDEND_INSPECTION_CONFIG,
+  DIVIDEND_INSPECTION_STATUS,
+  DIVIDEND_SKIP_REASONS,
   INSPECTION_STATUS,
   PRE_MARKET_INSPECTION_CONFIG,
 } from './pre-market-inspection.constants';
@@ -42,12 +50,78 @@ export interface PreMarketInspectionReport {
   readonly sentToFeishu: boolean;
 }
 
+export type DividendInspectionStatus =
+  (typeof DIVIDEND_INSPECTION_STATUS)[keyof typeof DIVIDEND_INSPECTION_STATUS];
+
+export interface DividendRefreshItem {
+  readonly code: string;
+  readonly formatCode: string;
+  readonly mysqlPrevClose: number;
+  readonly providerPreClose: number;
+  readonly relativeDeviation: number;
+  readonly refreshedPeriods: readonly Period[];
+  readonly refreshedBars: number;
+}
+
+export interface DividendSkippedItem {
+  readonly code: string;
+  readonly reason: string;
+}
+
+export interface DividendFailureItem {
+  readonly code: string;
+  readonly formatCode: string;
+  readonly error: string;
+}
+
+export interface DividendInspectionReport {
+  readonly targetDate: string;
+  readonly previousTradingDay: string | null;
+  readonly status: DividendInspectionStatus;
+  readonly checkedCount: number;
+  readonly refreshed: readonly DividendRefreshItem[];
+  readonly skipped: readonly DividendSkippedItem[];
+  readonly failed: readonly DividendFailureItem[];
+  readonly sentToFeishu: boolean;
+}
+
 const REQUIRED_INTRADAY_PERIODS: Period[] = [
   Period.DAY,
   Period.ONE_MIN,
   Period.FIVE_MIN,
   Period.THIRTY_MIN,
 ];
+
+const DIVIDEND_ENV_KEYS = Object.freeze({
+  QMT_BASE_URL: 'QMT_BASE_URL',
+  OO_ALERT_FEISHU_WEBHOOK: 'OO_ALERT_FEISHU_WEBHOOK',
+  NOTIFICATION_FEISHU_WEBHOOK: 'NOTIFICATION_FEISHU_WEBHOOK',
+  OO_ALERT_FEISHU_SECRET: 'OO_ALERT_FEISHU_SECRET',
+  NOTIFICATION_FEISHU_SECRET: 'NOTIFICATION_FEISHU_SECRET',
+} as const);
+
+const DIVIDEND_QUERY_CONSTANTS = Object.freeze({
+  SECURITY_RELATION: 'security',
+  BRIDGE_FIELD: 'bridge',
+  READY_FIELD: 'ready',
+  K_ALIAS: 'k',
+  SELECT_PERIOD: 'k.period',
+  PERIOD_ALIAS: 'period',
+  SELECT_MIN_TS: 'MIN(k.timestamp)',
+  MIN_TS_ALIAS: 'minTimestamp',
+  WHERE_SECURITY_ID: 'k.securityId = :securityId',
+  WHERE_SOURCE: 'k.source = :source',
+  ORDER_ASC: 'ASC',
+  ORDER_DESC: 'DESC',
+  SQL_DATETIME_PATTERN: /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?$/,
+  ISO_TIME_SEPARATOR: 'T',
+  BEIJING_OFFSET: '+08:00',
+  FEISHU_TEXT_TAG: 'text',
+  BRIDGE_NOT_READY_REASON: 'bridge.ready=false',
+  UNKNOWN_REASON: 'unknown',
+  EMPTY_PERIODS_LABEL: '无',
+  PERIOD_JOIN_SEPARATOR: ', ',
+} as const);
 
 @Injectable()
 export class PreMarketInspectionService {
@@ -62,7 +136,419 @@ export class PreMarketInspectionService {
     private readonly assignmentRepo: Repository<RealtimeSubscriptionAssignment>,
     private readonly timezoneService: TimezoneService,
     private readonly configService: ConfigService,
+    @InjectRepository(SecuritySourceConfig)
+    private readonly securitySourceConfigRepo: Repository<SecuritySourceConfig>,
+    private readonly qmtSource: QmtSource,
   ) {}
+
+  /**
+   * Main entrypoint for 09:00 pre-market ex-dividend inspection & front_ratio refresh.
+   */
+  async runDividendCheck(now?: Date): Promise<DividendInspectionReport> {
+    const checkTime = now ?? this.timezoneService.getCurrentBeijingTime();
+    const targetDate = this.timezoneService.formatDate(checkTime);
+    const previousTradingDay =
+      await this.timezoneService.resolvePreviousTradingDay(checkTime);
+
+    if (!previousTradingDay) {
+      this.logger.log(
+        `[DividendInspection] event=skipped_no_prev_trading_day targetDate=${targetDate}`,
+      );
+      return {
+        targetDate,
+        previousTradingDay: null,
+        status: DIVIDEND_INSPECTION_STATUS.SKIPPED_NO_PREVIOUS_TRADING_DAY,
+        checkedCount: 0,
+        refreshed: [],
+        skipped: [],
+        failed: [],
+        sentToFeishu: false,
+      };
+    }
+
+    const prevDateStr = this.timezoneService.formatDate(previousTradingDay);
+    const qmtHealth = await this.probeQmtHealthReady();
+    if (!qmtHealth.ready) {
+      const degradedReport: DividendInspectionReport = {
+        targetDate,
+        previousTradingDay: prevDateStr,
+        status: DIVIDEND_INSPECTION_STATUS.DEGRADED_QMT_UNAVAILABLE,
+        checkedCount: 0,
+        refreshed: [],
+        skipped: [],
+        failed: [],
+        sentToFeishu: false,
+      };
+      const sentToFeishu = await this.deliverDividendFeishuAlert(
+        degradedReport,
+        qmtHealth.reason,
+      );
+      this.logger.warn(
+        `[DividendInspection] event=degraded_qmt_unavailable targetDate=${targetDate} reason="${qmtHealth.reason ?? DIVIDEND_QUERY_CONSTANTS.UNKNOWN_REASON}" sentToFeishu=${sentToFeishu}`,
+      );
+      return { ...degradedReport, sentToFeishu };
+    }
+
+    const qmtConfigs = await this.securitySourceConfigRepo.find({
+      relations: [DIVIDEND_QUERY_CONSTANTS.SECURITY_RELATION],
+      where: {
+        source: DataSource.QMT,
+        enabled: true,
+        security: {
+          status: SecurityStatus.ACTIVE,
+          type: Not(SecurityType.INDEX),
+        },
+      },
+    });
+
+    const startOfPrevDay = new Date(
+      `${prevDateStr}${BEIJING_DATE_SUFFIX.START_OF_DAY}`,
+    );
+    const endOfPrevDay = new Date(
+      `${prevDateStr}${BEIJING_DATE_SUFFIX.END_OF_DAY}`,
+    );
+
+    const refreshed: DividendRefreshItem[] = [];
+    const skipped: DividendSkippedItem[] = [];
+    const failed: DividendFailureItem[] = [];
+    let checkedCount = 0;
+
+    for (const config of qmtConfigs) {
+      const security = config.security;
+      if (
+        !security ||
+        security.status !== SecurityStatus.ACTIVE ||
+        !config.enabled
+      ) {
+        continue;
+      }
+
+      const code = security.code;
+      const formatCode = (config.formatCode ?? '').trim();
+
+      if (security.type === SecurityType.INDEX) {
+        skipped.push({ code, reason: DIVIDEND_SKIP_REASONS.INDEX_SECURITY });
+        continue;
+      }
+
+      if (!isValidSecuritySourceFormatCode(DataSource.QMT, formatCode)) {
+        skipped.push({
+          code,
+          reason: DIVIDEND_SKIP_REASONS.INVALID_FORMAT_CODE,
+        });
+        continue;
+      }
+
+      try {
+        const prevBar = await this.kRepo.findOne({
+          where: {
+            security: { id: security.id },
+            source: DataSource.QMT,
+            period: Period.DAY,
+            timestamp: Between(startOfPrevDay, endOfPrevDay),
+          },
+          order: { timestamp: DIVIDEND_QUERY_CONSTANTS.ORDER_DESC },
+        });
+        const mysqlPrevClose = prevBar ? Number(prevBar.close) : Number.NaN;
+        if (!Number.isFinite(mysqlPrevClose) || mysqlPrevClose <= 0) {
+          skipped.push({
+            code,
+            reason: DIVIDEND_SKIP_REASONS.MISSING_MYSQL_PREV_CLOSE,
+          });
+          continue;
+        }
+
+        const providerPreClose = await this.qmtSource.fetchPreClose({
+          code,
+          formatCode,
+          previousTradingDay,
+          targetDate: checkTime,
+        });
+        if (
+          providerPreClose == null ||
+          !Number.isFinite(providerPreClose) ||
+          providerPreClose <= 0
+        ) {
+          skipped.push({
+            code,
+            reason: DIVIDEND_SKIP_REASONS.MISSING_PROVIDER_PRE_CLOSE,
+          });
+          continue;
+        }
+
+        const relativeDeviation =
+          Math.abs(providerPreClose - mysqlPrevClose) / mysqlPrevClose;
+        checkedCount += 1;
+
+        if (
+          relativeDeviation <= DIVIDEND_INSPECTION_CONFIG.DEVIATION_THRESHOLD
+        ) {
+          continue;
+        }
+
+        const storedPeriods = await this.loadStoredQmtPeriodBoundaries(
+          security.id,
+        );
+        const refreshedPeriods: Period[] = [];
+        let refreshedBars = 0;
+
+        for (const { period, minTimestamp } of storedPeriods) {
+          if (!this.qmtSource.isSupportedPeriod(period)) {
+            continue;
+          }
+          const savedCount = await this.qmtSource.refreshHistoricalFrontRatio({
+            security,
+            formatCode,
+            period,
+            startDate: minTimestamp,
+            endDate: endOfPrevDay,
+          });
+          refreshedPeriods.push(period);
+          refreshedBars += savedCount;
+        }
+
+        refreshed.push({
+          code,
+          formatCode,
+          mysqlPrevClose,
+          providerPreClose,
+          relativeDeviation,
+          refreshedPeriods,
+          refreshedBars,
+        });
+      } catch (error) {
+        const message = toErrorMessage(error);
+        this.logger.error(
+          `[DividendInspection] Security failed code=${code} formatCode=${formatCode} error="${message}"`,
+        );
+        failed.push({ code, formatCode, error: message });
+      }
+    }
+
+    const status =
+      failed.length > 0
+        ? DIVIDEND_INSPECTION_STATUS.PARTIAL_FAILED
+        : DIVIDEND_INSPECTION_STATUS.PASSED;
+
+    const baseReport: DividendInspectionReport = {
+      targetDate,
+      previousTradingDay: prevDateStr,
+      status,
+      checkedCount,
+      refreshed,
+      skipped,
+      failed,
+      sentToFeishu: false,
+    };
+
+    const shouldNotifyFeishu =
+      status === DIVIDEND_INSPECTION_STATUS.PARTIAL_FAILED ||
+      refreshed.length > 0;
+
+    if (!shouldNotifyFeishu) {
+      this.logger.log(
+        `[DividendInspection] event=completed_silent targetDate=${targetDate} previousTradingDay=${prevDateStr} status=${status} checked=${checkedCount} skipped=${skipped.length}`,
+      );
+      return baseReport;
+    }
+
+    const sentToFeishu = await this.deliverDividendFeishuAlert(baseReport);
+    this.logger.log(
+      `[DividendInspection] event=completed_notified targetDate=${targetDate} previousTradingDay=${prevDateStr} status=${status} checked=${checkedCount} refreshed=${refreshed.length} failed=${failed.length} sentToFeishu=${sentToFeishu}`,
+    );
+    return { ...baseReport, sentToFeishu };
+  }
+
+  private async probeQmtHealthReady(): Promise<{
+    ready: boolean;
+    reason?: string;
+  }> {
+    const qmtBase =
+      this.configService.get<string>(DIVIDEND_ENV_KEYS.QMT_BASE_URL) ??
+      PRE_MARKET_INSPECTION_CONFIG.DEFAULT_QMT_BASE_URL;
+    try {
+      const res = await fetch(
+        `${qmtBase}${DIVIDEND_INSPECTION_CONFIG.HEALTH_PROBE_PATH}`,
+        {
+          signal: AbortSignal.timeout(
+            PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
+          ),
+        },
+      );
+      if (!res.ok) {
+        return { ready: false, reason: `HTTP ${res.status}` };
+      }
+      const body = (await res.json()) as Record<string, unknown>;
+      const bridge = (body[DIVIDEND_QUERY_CONSTANTS.BRIDGE_FIELD] ??
+        {}) as Record<string, unknown>;
+      if (bridge[DIVIDEND_QUERY_CONSTANTS.READY_FIELD] === false) {
+        return {
+          ready: false,
+          reason: DIVIDEND_QUERY_CONSTANTS.BRIDGE_NOT_READY_REASON,
+        };
+      }
+      return { ready: true };
+    } catch (error) {
+      return { ready: false, reason: toErrorMessage(error) };
+    }
+  }
+
+  private async loadStoredQmtPeriodBoundaries(
+    securityId: number,
+  ): Promise<Array<{ period: Period; minTimestamp: Date }>> {
+    const rows = await this.kRepo
+      .createQueryBuilder(DIVIDEND_QUERY_CONSTANTS.K_ALIAS)
+      .select(
+        DIVIDEND_QUERY_CONSTANTS.SELECT_PERIOD,
+        DIVIDEND_QUERY_CONSTANTS.PERIOD_ALIAS,
+      )
+      .addSelect(
+        DIVIDEND_QUERY_CONSTANTS.SELECT_MIN_TS,
+        DIVIDEND_QUERY_CONSTANTS.MIN_TS_ALIAS,
+      )
+      .where(DIVIDEND_QUERY_CONSTANTS.WHERE_SECURITY_ID, { securityId })
+      .andWhere(DIVIDEND_QUERY_CONSTANTS.WHERE_SOURCE, {
+        source: DataSource.QMT,
+      })
+      .groupBy(DIVIDEND_QUERY_CONSTANTS.SELECT_PERIOD)
+      .orderBy(
+        DIVIDEND_QUERY_CONSTANTS.SELECT_PERIOD,
+        DIVIDEND_QUERY_CONSTANTS.ORDER_ASC,
+      )
+      .getRawMany<{
+        period: Period | string | number;
+        minTimestamp: Date | string | null;
+      }>();
+
+    const boundaries: Array<{ period: Period; minTimestamp: Date }> = [];
+    for (const row of rows) {
+      const period = Number(row.period) as Period;
+      const minTimestamp = this.parseRawTimestamp(row.minTimestamp);
+      if (Number.isInteger(period) && minTimestamp != null) {
+        boundaries.push({ period, minTimestamp });
+      }
+    }
+    return boundaries;
+  }
+
+  private parseRawTimestamp(
+    raw: Date | string | null | undefined,
+  ): Date | null {
+    if (raw instanceof Date) {
+      return Number.isNaN(raw.getTime()) ? null : raw;
+    }
+    if (typeof raw !== 'string') {
+      return null;
+    }
+    const text = raw.trim();
+    if (!text) {
+      return null;
+    }
+    if (DIVIDEND_QUERY_CONSTANTS.SQL_DATETIME_PATTERN.test(text)) {
+      const normalized = `${text.replace(' ', DIVIDEND_QUERY_CONSTANTS.ISO_TIME_SEPARATOR)}${DIVIDEND_QUERY_CONSTANTS.BEIJING_OFFSET}`;
+      const parsed = new Date(normalized);
+      return Number.isNaN(parsed.getTime()) ? null : parsed;
+    }
+    const parsed = new Date(text);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
+  private async deliverDividendFeishuAlert(
+    report: DividendInspectionReport,
+    degradedReason?: string,
+  ): Promise<boolean> {
+    const webhook =
+      this.configService.get<string>(
+        DIVIDEND_ENV_KEYS.OO_ALERT_FEISHU_WEBHOOK,
+      ) ||
+      this.configService.get<string>(
+        DIVIDEND_ENV_KEYS.NOTIFICATION_FEISHU_WEBHOOK,
+      );
+    if (!webhook) {
+      return false;
+    }
+    const secret =
+      this.configService.get<string>(
+        DIVIDEND_ENV_KEYS.OO_ALERT_FEISHU_SECRET,
+      ) ||
+      this.configService.get<string>(
+        DIVIDEND_ENV_KEYS.NOTIFICATION_FEISHU_SECRET,
+      ) ||
+      '';
+    return this.postFeishuPost(
+      webhook,
+      secret,
+      this.buildDividendFeishuPost(report, degradedReason),
+    );
+  }
+
+  private buildDividendFeishuPost(
+    report: DividendInspectionReport,
+    degradedReason?: string,
+  ): {
+    title: string;
+    content: ReadonlyArray<readonly { tag: 'text'; text: string }[]>;
+  } {
+    const title =
+      report.status === DIVIDEND_INSPECTION_STATUS.DEGRADED_QMT_UNAVAILABLE
+        ? DIVIDEND_FEISHU_TITLES.DEGRADED
+        : report.status === DIVIDEND_INSPECTION_STATUS.PARTIAL_FAILED
+          ? DIVIDEND_FEISHU_TITLES.PARTIAL_FAILED
+          : DIVIDEND_FEISHU_TITLES.REFRESHED;
+
+    const rows: string[] = [
+      `巡检日期：${report.targetDate} | 前交易日：${report.previousTradingDay ?? DIVIDEND_QUERY_CONSTANTS.EMPTY_PERIODS_LABEL} | 状态：${report.status}`,
+      `校验标的：${report.checkedCount} | 重刷标的：${report.refreshed.length} | 跳过：${report.skipped.length} | 失败：${report.failed.length}`,
+    ];
+
+    if (report.status === DIVIDEND_INSPECTION_STATUS.DEGRADED_QMT_UNAVAILABLE) {
+      rows.push(
+        `⚠️ QMT /health 探测未就绪或超时 (${degradedReason ?? DIVIDEND_QUERY_CONSTANTS.UNKNOWN_REASON})，已熔断跳过全池除权对比，请检查 QMT 终端后手动触发 POST /v1/inspection/dividend-check。`,
+      );
+    }
+
+    for (const item of report.refreshed) {
+      const deviationPct = (
+        item.relativeDeviation * DIVIDEND_INSPECTION_CONFIG.PERCENT_MULTIPLIER
+      ).toFixed(DIVIDEND_INSPECTION_CONFIG.PERCENT_DECIMALS);
+      const mysqlPrice = item.mysqlPrevClose.toFixed(
+        DIVIDEND_INSPECTION_CONFIG.PRICE_DECIMALS,
+      );
+      const providerPrice = item.providerPreClose.toFixed(
+        DIVIDEND_INSPECTION_CONFIG.PRICE_DECIMALS,
+      );
+      const periodsLabel =
+        item.refreshedPeriods.length > 0
+          ? item.refreshedPeriods.join(
+              DIVIDEND_QUERY_CONSTANTS.PERIOD_JOIN_SEPARATOR,
+            )
+          : DIVIDEND_QUERY_CONSTANTS.EMPTY_PERIODS_LABEL;
+      rows.push(
+        `🔄 ${item.code} (${item.formatCode})：偏差 ${deviationPct}% (MySQL ${mysqlPrice} vs QMT ${providerPrice})，重刷周期 [${periodsLabel}]，共 ${item.refreshedBars} 根`,
+      );
+    }
+
+    for (const failure of report.failed) {
+      rows.push(`❌ ${failure.code} (${failure.formatCode})：${failure.error}`);
+    }
+
+    return {
+      title,
+      content: rows.flatMap((text, index) => {
+        const paragraph = [
+          { tag: DIVIDEND_QUERY_CONSTANTS.FEISHU_TEXT_TAG, text },
+        ] as const;
+        return index === rows.length - 1
+          ? [paragraph]
+          : [
+              paragraph,
+              [
+                { tag: DIVIDEND_QUERY_CONSTANTS.FEISHU_TEXT_TAG, text: '' },
+              ] as const,
+            ];
+      }),
+    };
+  }
 
   /**
    * Main entrypoint for 09:05 pre-market inspection.
