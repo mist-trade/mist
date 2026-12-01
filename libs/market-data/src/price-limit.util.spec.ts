@@ -43,9 +43,15 @@ describe('isEtfSecurity', () => {
     expect(isEtfSecurity('563000.SH')).toBe(true); // 56x ETF
     expect(isEtfSecurity('568800')).toBe(true); // 新型 568 ETF
     expect(isEtfSecurity('519000')).toBe(true); // 519 ETF
+    expect(isEtfSecurity('520000')).toBe(true); // 52x ETF
+    expect(isEtfSecurity('520500.SH')).toBe(true); // 港股通 520 ETF
+    expect(isEtfSecurity('520880.SH')).toBe(true); // 520 ETF
+    expect(isEtfSecurity('529000')).toBe(true); // 529 ETF
     expect(isEtfSecurity('588000')).toBe(true); // 科创 50 ETF
     expect(isEtfSecurity('589000.SH')).toBe(true); // 589 ETF
     expect(isEtfSecurity('159915')).toBe(true); // 创业板 ETF
+    expect(isEtfSecurity('500001')).toBe(false);
+    expect(isEtfSecurity('530001')).toBe(false);
     expect(isEtfSecurity('600519')).toBe(false);
     expect(isEtfSecurity('000001')).toBe(false);
   });
@@ -134,6 +140,26 @@ describe('calculatePriceLimits', () => {
     expect(limits.limitUp).toBe(11.61);
     expect(limits.limitDown).toBe(9.5);
   });
+
+  it('calculates 3-decimal ETF limits using deterministic half-up rounding', () => {
+    expect(calculatePriceLimits(0.501, '510300.SH')).toEqual({
+      limitUp: 0.551,
+      limitDown: 0.451,
+    });
+    // IEEE-754 float regression: 0.565 * 1.1 = 0.6215000000000001 -> 0.622, 0.565 * 0.9 = 0.5085 -> 0.509
+    expect(calculatePriceLimits(0.565, '520500.SH')).toEqual({
+      limitUp: 0.622,
+      limitDown: 0.509,
+    });
+    expect(calculatePriceLimits(1.234, '159915.SZ')).toEqual({
+      limitUp: 1.357,
+      limitDown: 1.111,
+    });
+    expect(calculatePriceLimits(1.5, '520880.SH')).toEqual({
+      limitUp: 1.65,
+      limitDown: 1.35,
+    });
+  });
 });
 
 describe('isOneWordLimitUp', () => {
@@ -166,6 +192,15 @@ describe('isOneWordLimitUp', () => {
     const bar = makeBar(11.0, 11.0, 11.0, 11.0, '600519');
     expect(isOneWordLimitUp(bar, 0)).toBe(false);
   });
+
+  it('validates 3-decimal ETF one-word limit up for 520500.SH', () => {
+    expect(
+      isOneWordLimitUp(makeBar(0.622, 0.622, 0.622, 0.622, '520500.SH'), 0.565),
+    ).toBe(true);
+    expect(
+      isOneWordLimitUp(makeBar(0.621, 0.621, 0.621, 0.621, '520500.SH'), 0.565),
+    ).toBe(false);
+  });
 });
 
 describe('isOneWordLimitDown', () => {
@@ -187,5 +222,17 @@ describe('isOneWordLimitDown', () => {
   it('returns false when four prices are equal but price is above limit down', () => {
     const bar = makeBar(9.5, 9.5, 9.5, 9.5, '600519');
     expect(isOneWordLimitDown(bar, 10.0)).toBe(false);
+  });
+
+  it('validates 3-decimal ETF one-word limit down for 520500.SH', () => {
+    expect(
+      isOneWordLimitDown(
+        makeBar(0.509, 0.509, 0.509, 0.509, '520500.SH'),
+        0.565,
+      ),
+    ).toBe(true);
+    expect(
+      isOneWordLimitDown(makeBar(0.51, 0.51, 0.51, 0.51, '520500.SH'), 0.565),
+    ).toBe(false);
   });
 });

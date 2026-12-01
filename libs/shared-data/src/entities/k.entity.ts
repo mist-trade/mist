@@ -55,7 +55,7 @@ export class K {
   @Column({
     type: 'decimal',
     precision: 20,
-    scale: 2,
+    scale: 4,
     comment: '开盘价',
   })
   open: number = Number.NaN;
@@ -63,7 +63,7 @@ export class K {
   @Column({
     type: 'decimal',
     precision: 20,
-    scale: 2,
+    scale: 4,
     comment: '最高价',
   })
   high: number = Number.NaN;
@@ -71,7 +71,7 @@ export class K {
   @Column({
     type: 'decimal',
     precision: 20,
-    scale: 2,
+    scale: 4,
     comment: '最低价',
   })
   low: number = Number.NaN;
@@ -79,7 +79,7 @@ export class K {
   @Column({
     type: 'decimal',
     precision: 20,
-    scale: 2,
+    scale: 4,
     comment: '收盘价',
   })
   close: number = Number.NaN;

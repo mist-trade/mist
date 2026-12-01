@@ -137,6 +137,23 @@ describe('database schema safety', () => {
     expect(audit).toContain('CAST(`amount` AS decimal(36,8))');
   });
 
+  it('expands K OHLC price columns to DECIMAL(20,4) with migration 040', () => {
+    const migration = readRepoFile(
+      'deploy/database/migrations/040_expand_k_price_decimal4.sql',
+    );
+    const entity = readRepoFile('libs/shared-data/src/entities/k.entity.ts');
+
+    expect(migration).toContain('ALTER TABLE `k`');
+    for (const column of ['open', 'high', 'low', 'close']) {
+      expect(migration).toContain(
+        `MODIFY COLUMN \`${column}\` decimal(20,4) NOT NULL`,
+      );
+    }
+    expect(entity.match(/precision:\s*20/g)).toHaveLength(4);
+    expect(entity.match(/scale:\s*4/g)).toHaveLength(4);
+    expect(entity).not.toContain('scale: 2');
+  });
+
   it('removes retired K extension fullCode columns with migration 008', () => {
     const migration = readRepoFile(
       'deploy/database/migrations/008_remove_k_extension_full_code.sql',

@@ -3,11 +3,11 @@
 > 执行顺序严格锁定为 **`S0-04 → S0-01 → S0-02 → S0-03`**。所有命令均在 `/Users/moyui/sean/mist/mist` 目录下执行；严禁修改 `mist-alpha-private/`。
 
 ## 1. S0-04：`price-limit.util.ts` 52 段 ETF 正则与 3 位 BigInt Half-Up 涨跌停
-- [ ] 1.1 在 `libs/market-data/src/price-limit.util.ts`（L9、L21）将 `ETF_SECURITY_PATTERN` 扩展为 `/^(51\d|52\d|56\d|58[89]|159)\d{3}$/` 并同步更新 `isEtfSecurity` JSDoc。
-- [ ] 1.2 在 `libs/market-data/src/price-limit.util.ts`（L72-84）新增顶层大写常量（`DEFAULT_PRICE_LIMIT_FACTOR`、`ETF_PRICE_LIMIT_FACTOR`、`PRICE_LIMIT_INPUT_SCALE`、`PRICE_LIMIT_RATIO_SCALE`、`DEFAULT_PRICE_LIMIT_DIVISOR`、`ETF_PRICE_LIMIT_DIVISOR`、`HALF_UP_DIVISOR`）与 `roundPriceLimitHalfUp()`，改造 `calculatePriceLimits()` 对 ETF 按 3 位、对非 ETF 按 2 位精确 half-up 取整；保持 `getPriceLimitRatio()` 不变。
-- [ ] 1.3 在 `libs/market-data/src/price-limit.util.spec.ts` 补充 `520000`/`520500.SH`/`520880.SH`/`529000` 正例与 `500001`/`530001` 负例，补充 `0.501` / `0.565`（IEEE-754 关键回归：`0.622 / 0.509`） / `1.234` / `1.500` 的 ETF 涨跌停边界及一字涨跌停精确判定用例。
-- [ ] 1.4 在 `libs/strategy/src/trading/fees.spec.ts` 补充 `'520500.SH'` 卖出 `stampDutyLi === 0n` 回归用例。
-- [ ] 1.5 运行 S0-04 验收门禁：
+- [x] 1.1 在 `libs/market-data/src/price-limit.util.ts`（L9、L21）将 `ETF_SECURITY_PATTERN` 扩展为 `/^(51\d|52\d|56\d|58[89]|159)\d{3}$/` 并同步更新 `isEtfSecurity` JSDoc。
+- [x] 1.2 在 `libs/market-data/src/price-limit.util.ts`（L72-84）新增顶层大写常量（`DEFAULT_PRICE_LIMIT_FACTOR`、`ETF_PRICE_LIMIT_FACTOR`、`PRICE_LIMIT_INPUT_SCALE`、`PRICE_LIMIT_RATIO_SCALE`、`DEFAULT_PRICE_LIMIT_DIVISOR`、`ETF_PRICE_LIMIT_DIVISOR`、`HALF_UP_DIVISOR`）与 `roundPriceLimitHalfUp()`，改造 `calculatePriceLimits()` 对 ETF 按 3 位、对非 ETF 按 2 位精确 half-up 取整；保持 `getPriceLimitRatio()` 不变。
+- [x] 1.3 在 `libs/market-data/src/price-limit.util.spec.ts` 补充 `520000`/`520500.SH`/`520880.SH`/`529000` 正例与 `500001`/`530001` 负例，补充 `0.501` / `0.565`（IEEE-754 关键回归：`0.622 / 0.509`） / `1.234` / `1.500` 的 ETF 涨跌停边界及一字涨跌停精确判定用例。
+- [x] 1.4 在 `libs/strategy/src/trading/fees.spec.ts` 补充 `'520500.SH'` 卖出 `stampDutyLi === 0n` 回归用例。
+- [x] 1.5 运行 S0-04 验收门禁：
   ```bash
   pnpm exec jest --runInBand --watchman=false \
     libs/market-data/src/price-limit.util.spec.ts \
@@ -17,12 +17,12 @@
   ```
 
 ## 2. S0-01：MySQL `k` 表价格列扩容为 `DECIMAL(20,4)` 与安全门禁对齐
-- [ ] 2.1 新增前向迁移文件 `deploy/database/migrations/040_expand_k_price_decimal4.sql`，将 `k.(open, high, low, close)` 扩容为 `decimal(20,4) NOT NULL` 并保留原有中文 `COMMENT`。
-- [ ] 2.2 更新 `libs/shared-data/src/entities/k.entity.ts`（L58、L66、L74、L82），将 `open`/`high`/`low`/`close` 四个 `@Column` 的 `scale` 从 `2` 改为 `4`。
-- [ ] 2.3 在 `deploy/database/migrations/README.md` 末尾补充 `## 040 — expand_k_price_decimal4` 迁移说明与维护窗口提示。
-- [ ] 2.4 在 `apps/mist/src/database-schema-safety.spec.ts` 新增迁移 `040` 与 `k.entity.ts` 4 列 `DECIMAL(20,4)` 对齐校验用例。
-- [ ] 2.5 在 `apps/mist/src/k-decimal.mysql.spec.ts` 新增 `k` 表 OHLC `decimal(20,4) NO` 列元数据断言及临时表 4 位小数往返测试（`'0.5010'`、`'1.2345'`、`'3900.0000'`、`'0.0000'`）。
-- [ ] 2.6 运行 S0-01 验收门禁：
+- [x] 2.1 新增前向迁移文件 `deploy/database/migrations/040_expand_k_price_decimal4.sql`，将 `k.(open, high, low, close)` 扩容为 `decimal(20,4) NOT NULL` 并保留原有中文 `COMMENT`。
+- [x] 2.2 更新 `libs/shared-data/src/entities/k.entity.ts`（L58、L66、L74、L82），将 `open`/`high`/`low`/`close` 四个 `@Column` 的 `scale` 从 `2` 改为 `4`。
+- [x] 2.3 在 `deploy/database/migrations/README.md` 末尾补充 `## 040 — expand_k_price_decimal4` 迁移说明与维护窗口提示。
+- [x] 2.4 在 `apps/mist/src/database-schema-safety.spec.ts` 新增迁移 `040` 与 `k.entity.ts` 4 列 `DECIMAL(20,4)` 对齐校验用例。
+- [x] 2.5 在 `apps/mist/src/k-decimal.mysql.spec.ts` 新增 `k` 表 OHLC `decimal(20,4) NO` 列元数据断言及临时表 4 位小数往返测试（`'0.5010'`、`'1.2345'`、`'3900.0000'`、`'0.0000'`）。
+- [x] 2.6 运行 S0-01 验收门禁：
   ```bash
   pnpm exec jest --runInBand --watchman=false \
     apps/mist/src/database-schema-safety.spec.ts \

@@ -6,10 +6,18 @@ export interface PriceLimits {
   readonly limitDown: number;
 }
 
-export const ETF_SECURITY_PATTERN = /^(51\d|56\d|58[89]|159)\d{3}$/;
+export const ETF_SECURITY_PATTERN = /^(51\d|52\d|56\d|58[89]|159)\d{3}$/;
 export const CHINEXT_STAR_SECURITY_PATTERN = /^(30[01]|68[89])\d{3}$/;
 export const BSE_SECURITY_PATTERN = /^(43|83|87|92)\d{4}$/;
 export const ST_SECURITY_PATTERN = /ST/i;
+
+const DEFAULT_PRICE_LIMIT_FACTOR = 100;
+const ETF_PRICE_LIMIT_FACTOR = 1_000;
+const PRICE_LIMIT_INPUT_SCALE = 1_000_000;
+const PRICE_LIMIT_RATIO_SCALE = 10_000;
+const DEFAULT_PRICE_LIMIT_DIVISOR = 100_000_000n; // 10^(6 + 4 - 2)
+const ETF_PRICE_LIMIT_DIVISOR = 10_000_000n; // 10^(6 + 4 - 3)
+const HALF_UP_DIVISOR = 2n;
 
 function extractSixDigitCode(code: string): string {
   const trimmed = code.trim().toUpperCase();
@@ -18,7 +26,7 @@ function extractSixDigitCode(code: string): string {
 }
 
 /**
- * 判定标的是否为 ETF 基金 (上交所 510-518/560-563/588, 深交所 159)
+ * 判定标的是否为 ETF 基金 (上交所 51x/52x/56x/588-589, 深交所 159)
  */
 export function isEtfSecurity(code: string): boolean {
   return ETF_SECURITY_PATTERN.test(extractSixDigitCode(code));
@@ -69,8 +77,27 @@ export function getPriceLimitRatio(
   return TRADING_RULES.MAIN_BOARD_LIMIT_RATIO;
 }
 
+function roundPriceLimitHalfUp(
+  prevClose: number,
+  multiplier: number,
+  isEtf: boolean,
+): number {
+  if (!Number.isFinite(prevClose) || prevClose <= 0) {
+    return 0;
+  }
+  const prevScaled = BigInt(Math.round(prevClose * PRICE_LIMIT_INPUT_SCALE));
+  const multiplierScaled = BigInt(
+    Math.round(multiplier * PRICE_LIMIT_RATIO_SCALE),
+  );
+  const divisor = isEtf ? ETF_PRICE_LIMIT_DIVISOR : DEFAULT_PRICE_LIMIT_DIVISOR;
+  const factor = isEtf ? ETF_PRICE_LIMIT_FACTOR : DEFAULT_PRICE_LIMIT_FACTOR;
+  const roundedUnits =
+    (prevScaled * multiplierScaled + divisor / HALF_UP_DIVISOR) / divisor;
+  return Number(roundedUnits) / factor;
+}
+
 /**
- * 计算 A 股标的当日法定涨跌停价格（四舍五入保留两位小数）
+ * 计算 A 股标的当日法定涨跌停价格（股票/指数四舍五入保留两位小数，ETF 保留三位小数）
  */
 export function calculatePriceLimits(
   prevClose: number,
@@ -78,8 +105,9 @@ export function calculatePriceLimits(
   securityName?: string,
 ): PriceLimits {
   const ratio = getPriceLimitRatio(securityCode, securityName);
-  const limitUp = Math.round(prevClose * (1 + ratio) * 100) / 100;
-  const limitDown = Math.round(prevClose * (1 - ratio) * 100) / 100;
+  const isEtf = Boolean(securityCode && isEtfSecurity(securityCode));
+  const limitUp = roundPriceLimitHalfUp(prevClose, 1 + ratio, isEtf);
+  const limitDown = roundPriceLimitHalfUp(prevClose, 1 - ratio, isEtf);
   return { limitUp, limitDown };
 }
 
