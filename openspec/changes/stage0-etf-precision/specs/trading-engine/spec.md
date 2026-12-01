@@ -1,9 +1,9 @@
 ## MODIFIED Requirements
 
 ### Requirement: Position State Machine Full-Liquidation Alignment And Broker Execution Guards
-- `PositionStateMachine` SHALL omit retired partial-exit APIs (`exitRatio`, `calculateExitQuantity`, `getExitRatio`, `PositionStateMachineOptions`), keeping liquidation quantity strictly owned by the unified TradingEngine / Broker execution boundary.
-- `SimulatedBroker.onBar` SHALL reject order matching cleanly on non-finite/non-positive `bar.open <= 0`, enforce `bar.open < order.limitPrice` gating for `LIMIT` `SELL` orders (symmetric to `LIMIT` `BUY`), and settle prior un-settled trading day frozen shares idempotently across day transitions.
-- `ETF_SECURITY_PATTERN` SHALL include both established and newer SH/SZ ETF code families including the `52xxxx` cross-border / Hong Kong Connect ETF segment (`/^(51\d|52\d|56\d|58[89]|159)\d{3}$/`).
+- `PositionStateMachine` SHALL omit retired partial-exit APIs, keeping liquidation quantity owned by the TradingEngine / Broker boundary.
+- `SimulatedBroker.onBar` SHALL reject non-finite/non-positive `bar.open`, enforce `bar.open < order.limitPrice` for `LIMIT` `SELL`, and unlock T+1 frozen shares idempotently across day transitions.
+- `ETF_SECURITY_PATTERN` SHALL include established and newer SH/SZ ETF families including `52xxxx`.
 
 #### Scenario: LIMIT SELL waits when bar opens below limitPrice and invalid open skips fills
 - **WHEN** a `LIMIT` `SELL` order with `limitPrice = 12.0` encounters `bar.open = 11.8` or an invalid bar with `bar.open <= 0`
@@ -14,7 +14,7 @@
 - **THEN** frozen shares MUST unlock cleanly on Day 2 transition without double-unlocking if `settleDayClose(Day 1)` was already invoked
 
 #### Scenario: 52-segment Hong Kong Connect ETF is recognized as ETF and exempt from sell stamp duty
-- **WHEN** `isEtfSecurity('520500.SH')` and `calculateExecutionFeesLi('SELL', yuanToLi(0.565), 10000, '520500.SH')` are evaluated
+- **WHEN** `isEtfSecurity('520500.SH')` (matching `/^(51\d|52\d|56\d|58[89]|159)\d{3}$/`) and `calculateExecutionFeesLi('SELL', yuanToLi(0.565), 10000, '520500.SH')` are evaluated
 - **THEN** `isEtfSecurity` MUST return `true`
 - **AND** `stampDutyLi` MUST equal `0n`
 

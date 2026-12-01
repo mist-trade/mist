@@ -26,15 +26,15 @@
 ## ADDED Requirements
 
 ### Requirement: KPriceProjector And K-To-StrategyBar Mappers Shall Preserve ETF 3-4 Decimal Precision
-`KPriceProjector(value, options?)` SHALL accept 2–4 fractional-digit MySQL decimal strings (`/^(?:0|[1-9][0-9]{0,17})\.[0-9]{2,4}$/`), preserve the frozen upper clamp `MAX_DECIMAL_PRICE = 999999999999999999.99`, default to lossless 4-decimal projection when `options.securityCode` and `options.maxScale` are omitted, and apply security-aware precision gating (4 decimals for `isEtfSecurity(securityCode)`, 2 decimals for non-ETF securities) when `securityCode` is explicitly provided. `mapKToStrategyBar(k, options?)` SHALL guard `typeof options === 'object' && options !== null` so `Array.prototype.map(mapKToStrategyBar)` safely ignores numeric array indices.
+`KPriceProjector(value, options?)` SHALL accept 2–4 fractional-digit MySQL decimal strings, preserve the upper clamp `MAX_DECIMAL_PRICE`, default to lossless 4-decimal projection when `options` omits `securityCode` and `maxScale`, and apply security-aware precision gating (4 decimals for ETF, 2 decimals for non-ETF) when `securityCode` is provided. `mapKToStrategyBar` SHALL guard `options` so `Array.prototype.map` ignores array indices.
 
 #### Scenario: ETF 3-4 decimal prices pass losslessly while non-ETF explicit projection normalizes to 2 decimals
-- **WHEN** `KPriceProjector` projects `'0.501'`, `'0.5010'`, and `'1.2345'` with no options or `{ securityCode: '520500.SH' }`
+- **WHEN** `KPriceProjector` projects `'0.501'`, `'0.5010'`, and `'1.2345'` matching `/^(?:0|[1-9][0-9]{0,17})\.[0-9]{2,4}$/` with no options or `{ securityCode: '520500.SH' }` (`isEtfSecurity === true`)
 - **THEN** it MUST return `0.501`, `0.501`, and `1.2345` without truncation
 - **AND** `KPriceProjector('10.556', { securityCode: '600519.SH' })` MUST return `10.56`
-- **AND** `KPriceProjector('999999999999999999.99')` MUST continue clamping to `999999999999999999.99`
+- **AND** `KPriceProjector('999999999999999999.99')` MUST continue clamping to `MAX_DECIMAL_PRICE = 999999999999999999.99`
 
 #### Scenario: Array map callback safely invokes mapKToStrategyBar without index collision
 - **WHEN** `rows.map(mapKToStrategyBar)` runs over `K` entities without a joined `security` relation
-- **THEN** numeric array indices passed as the second callback argument MUST be ignored cleanly
+- **THEN** `typeof options === 'object' && options !== null` MUST guard against numeric array indices passed as the second callback argument
 - **AND** explicit `mapKToStrategyBar(row, { securityCode: '520500.SH' })` MUST set `bar.securityCode = '520500.SH'` and preserve 4-decimal OHLC values
