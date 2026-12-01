@@ -35,14 +35,14 @@
   ```
 
 ## 3. S0-02：`KPriceProjector` / `k-strategy-bar-mapper` 3–4 位精度放开与 Redis 契约回归
-- [ ] 3.1 重构 `libs/market-data/src/k-price-projector.ts`（L1-62）：放宽 `MYSQL_FIXED_SCALE_PRICE` 为 `/^(?:0|[1-9][0-9]{0,17})\.[0-9]{2,4}$/`，保持 `MAX_DECIMAL_PRICE = 999999999999999999.99`，新增 `KPriceProjectorOptions`（缺省按 4 位无损，显式传 `securityCode` 时 ETF 4 位 / 非 ETF 2 位），使用顶层大写常量满足 `check:magic`。
-- [ ] 3.2 更新 `libs/market-data/src/k-strategy-bar-mapper.ts`（L57-98）：`createCanonicalStrategyBar` 向 `KPriceProjector` 透传 `{ securityCode: input.securityCode }`；`mapKToStrategyBar(k, options?)` 新增 `MapKToStrategyBarOptions` 并以 `typeof options === 'object' && options !== null` 防御 `.map(mapKToStrategyBar)` 误传下标。
-- [ ] 3.3 更新 `libs/market-data/src/index.ts`（L1-2、L25-29）导出 `KPriceProjectorOptions`、`StrategyPriceScale`、`MapKToStrategyBarOptions`。
-- [ ] 3.4 更新 `libs/market-data/src/market-data-pipeline.ts`（L44-105、L67、L154）：`mapKToStrategyBarInternal` 提取 `k.security?.code` 透传给 `KPriceProjector` 并回填至返回的 `StrategyBar`。
-- [ ] 3.5 更新 `apps/backtest/src/backtest-market-data.adapter.ts`（L100、L148），在 `loadReplayWindow` / `readReplayPage` 的 provider 分支调用 `mapKToStrategyBar(row, { securityCode: criteria.securityCode })`。
-- [ ] 3.6 更新 `tools/strategy-dev/runner.ts`（L94-119 及 L184、L197、L217、L244）与 `tools/strategy-dev/server.ts`（L274-301），向 `KPriceProjector` 与 `StrategyBar` 透传 `securityCode`；同步更新 `libs/market-data/README.md`（L11、L49）。
-- [ ] 3.7 补充单测：`libs/market-data/src/k-price-projector.spec.ts` 新增 `0.501` / `0.5010` / `1.2345` / `10.5000` 及分证券类型门控用例；`libs/market-data/src/source-mapping.guard.spec.ts` 新增 `.map(mapKToStrategyBar)` 防下标误传与 `520500.SH` 4 位透传用例；`libs/contracts/src/realtime/realtime-candle-redis.contract.spec.ts` 新增 3–4 位小数 JSON 往返解码用例（不改契约生产代码）。
-- [ ] 3.8 运行 S0-02 验收门禁：
+- [x] 3.1 重构 `libs/market-data/src/k-price-projector.ts`（L1-62）：放宽 `MYSQL_FIXED_SCALE_PRICE` 为 `/^(?:0|[1-9][0-9]{0,17})\.[0-9]{2,4}$/`，保持 `MAX_DECIMAL_PRICE = 999999999999999999.99`，新增 `KPriceProjectorOptions`（缺省按 4 位无损，显式传 `securityCode` 时 ETF 4 位 / 非 ETF 2 位），使用顶层大写常量满足 `check:magic`。
+- [x] 3.2 更新 `libs/market-data/src/k-strategy-bar-mapper.ts`（L57-98）：`createCanonicalStrategyBar` 向 `KPriceProjector` 透传 `{ securityCode: input.securityCode }`；`mapKToStrategyBar(k, options?)` 新增 `MapKToStrategyBarOptions` 并以 `typeof options === 'object' && options !== null` 防御 `.map(mapKToStrategyBar)` 误传下标。
+- [x] 3.3 更新 `libs/market-data/src/index.ts`（L1-2、L25-29）导出 `KPriceProjectorOptions`、`StrategyPriceScale`、`MapKToStrategyBarOptions`。
+- [x] 3.4 更新 `libs/market-data/src/market-data-pipeline.ts`（L44-105、L67、L154）：`mapKToStrategyBarInternal` 提取 `k.security?.code` 透传给 `KPriceProjector` 并回填至返回的 `StrategyBar`。
+- [x] 3.5 更新 `apps/backtest/src/backtest-market-data.adapter.ts`（L100、L148），在 `loadReplayWindow` / `readReplayPage` 的 provider 分支调用 `mapKToStrategyBar(row, { securityCode: criteria.securityCode })`。
+- [x] 3.6 更新 `tools/strategy-dev/runner.ts`（L94-119 及 L184、L197、L217、L244）与 `tools/strategy-dev/server.ts`（L274-301），向 `KPriceProjector` 与 `StrategyBar` 透传 `securityCode`；同步更新 `libs/market-data/README.md`（L11、L49）。
+- [x] 3.7 补充单测：`libs/market-data/src/k-price-projector.spec.ts` 新增 `0.501` / `0.5010` / `1.2345` / `10.5000` 及分证券类型门控用例；`libs/market-data/src/source-mapping.guard.spec.ts` 新增 `.map(mapKToStrategyBar)` 防下标误传与 `520500.SH` 4 位透传用例；`libs/contracts/src/realtime/realtime-candle-redis.contract.spec.ts` 新增 3–4 位小数 JSON 往返解码用例（不改契约生产代码）。
+- [x] 3.8 运行 S0-02 验收门禁：
   ```bash
   pnpm exec jest --runInBand --watchman=false \
     libs/market-data/src/k-price-projector.spec.ts \
@@ -55,11 +55,11 @@
   ```
 
 ## 4. S0-03：`OpenCandleAggregator.toSealed()` 按证券类型定点封存
-- [ ] 4.1 在 `apps/mist/src/realtime/candle/open-candle-aggregator.ts` 从 `@app/market-data/price-limit.util` 精准导入 `isEtfSecurity`，定义顶层大写定点常量（`DEFAULT_SEALED_PRICE_SCALE`、`ETF_SEALED_PRICE_SCALE`、`DEFAULT_SEALED_PRICE_FACTOR`、`ETF_SEALED_PRICE_FACTOR`、`SEALED_PRICE_MICRO_SCALE`、`DEFAULT_SEALED_MICRO_DIVISOR`、`ETF_SEALED_MICRO_DIVISOR`、`HALF_UP_DIVISOR`）与 BigInt half-up `roundToPriceScale(value, isEtf)`。
-- [ ] 4.2 改造 `toSealed(state)`（L607-666）：根据 `isEtfSecurity(state.providerSymbol)` 路由 VWAP `roundToScale(priceScale)`（ETF 为 `3`、非 ETF 为 `2`）并将 `open/high/low/close` 改为 `roundToPriceScale(..., isEtf)`，删除硬编码的 `vwapCents` / `toCents`。
-- [ ] 4.3 更新 `apps/mist/src/realtime/candle/open-candle-aggregator.spec.ts`：`snap()` 增加可选 `providerSymbol`，新增 `520500.SH` 3 位 OHLC 封存与 `510300.SH` 3 位 VWAP 钳位用例（保持 `000001.SH` 2 位断言不动）。
-- [ ] 4.4 更新 `apps/mist/src/realtime/candle/fixed-point-candle-contract.spec.ts`：引入 `assertScaleExact(sealed, 100 | 1_000)`，新增 TDX `520500.SH`（`0.501`）与 QMT `159915.SZ`（`1.234` + 3 位 VWAP 钳位）全链路契约用例。
-- [ ] 4.5 运行 S0-03 验收门禁：
+- [x] 4.1 在 `apps/mist/src/realtime/candle/open-candle-aggregator.ts` 从 `@app/market-data/price-limit.util` 精准导入 `isEtfSecurity`，定义顶层大写定点常量（`DEFAULT_SEALED_PRICE_SCALE`、`ETF_SEALED_PRICE_SCALE`、`SEALED_PRICE_MICRO_DIGITS`）与基于 `@app/decimal`（`Decimal8.roundToScale` 底层 BigInt half-up）的 `roundToPriceScale(value, isEtf)`（满足 `decimal-boundary.guard.spec.ts` 禁止直接写 `BigInt()` 重复算术守卫）。
+- [x] 4.2 改造 `toSealed(state)`（L607-666）：根据 `isEtfSecurity(state.providerSymbol)` 路由 VWAP `roundToScale(priceScale)`（ETF 为 `3`、非 ETF 为 `2`）并将 `open/high/low/close` 改为 `roundToPriceScale(..., isEtf)`，删除硬编码的 `vwapCents` / `toCents`。
+- [x] 4.3 更新 `apps/mist/src/realtime/candle/open-candle-aggregator.spec.ts`：`snap()` 增加可选 `providerSymbol`，新增 `520500.SH` 3 位 OHLC 封存与 `510300.SH` 3 位 VWAP 钳位用例（保持 `000001.SH` 2 位断言不动）。
+- [x] 4.4 更新 `apps/mist/src/realtime/candle/fixed-point-candle-contract.spec.ts`：引入 `assertScaleExact(sealed, 100 | 1_000)`，新增 TDX `520500.SH`（`0.501`）与 QMT `159915.SZ`（`1.234` + 3 位 VWAP 钳位）全链路契约用例。
+- [x] 4.5 运行 S0-03 验收门禁：
   ```bash
   pnpm exec jest --runInBand --watchman=false \
     apps/mist/src/realtime/candle/open-candle-aggregator.spec.ts \
@@ -71,7 +71,7 @@
   ```
 
 ## 5. 全量交付收口门禁（S0-04 ~ S0-03 全部完成后执行）
-- [ ] 5.1 执行全仓静态检查、魔法数字守卫、跨仓契约门禁与完整单测套件：
+- [x] 5.1 执行全仓静态检查、魔法数字守卫、跨仓契约门禁与完整单测套件：
   ```bash
   pnpm run typecheck
   pnpm run lint:check

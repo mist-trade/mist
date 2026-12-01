@@ -1,5 +1,9 @@
 export { KPriceProjector } from './k-price-projector';
-export type { StrategyPriceInput } from './k-price-projector';
+export type {
+  KPriceProjectorOptions,
+  StrategyPriceInput,
+  StrategyPriceScale,
+} from './k-price-projector';
 export {
   VENDOR_CSV_COLUMNS,
   VendorImportError,
@@ -26,7 +30,10 @@ export {
   assertOhlcTopology,
   createCanonicalStrategyBar,
 } from './k-strategy-bar-mapper';
-export type { CanonicalStrategyBarInput } from './k-strategy-bar-mapper';
+export type {
+  CanonicalStrategyBarInput,
+  MapKToStrategyBarOptions,
+} from './k-strategy-bar-mapper';
 export type {
   StrategyBar,
   StrategyBarType,

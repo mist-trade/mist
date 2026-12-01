@@ -76,4 +76,29 @@ describe('source mapping guard', () => {
       /unsupported historical strategy source/,
     );
   });
+
+  it('ignores array index when passed as [k].map(mapKToStrategyBar)', () => {
+    const bars = [kRow(DataSource.QMT)].map(mapKToStrategyBar);
+    expect(bars).toHaveLength(1);
+    expect(bars[0].source).toBe(DataSource.QMT);
+    expect(bars[0].securityCode).toBe('000001');
+  });
+
+  it('propagates explicit securityCode and retains 4 decimals for ETF 520500.SH', () => {
+    const etfRow = {
+      ...kRow(DataSource.QMT),
+      security: undefined,
+      open: '1.2345' as unknown as number,
+      high: '1.2345' as unknown as number,
+      low: '1.2345' as unknown as number,
+      close: '1.2345' as unknown as number,
+    } as unknown as K;
+
+    const bar = mapKToStrategyBar(etfRow, { securityCode: '520500.SH' });
+    expect(bar.securityCode).toBe('520500.SH');
+    expect(bar.open).toBe(1.2345);
+    expect(bar.high).toBe(1.2345);
+    expect(bar.low).toBe(1.2345);
+    expect(bar.close).toBe(1.2345);
+  });
 });

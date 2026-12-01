@@ -97,7 +97,11 @@ export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
       take: criteria.requiredBars,
     });
     return {
-      bars: rows.reverse().map(mapKToStrategyBar),
+      bars: rows
+        .reverse()
+        .map((row) =>
+          mapKToStrategyBar(row, { securityCode: criteria.securityCode }),
+        ),
     };
   }
 
@@ -145,7 +149,9 @@ export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
       .limit(BACKTEST_REPLAY_PAGE_SIZE);
 
     const rows = await query.getMany();
-    const bars = rows.map(mapKToStrategyBar);
+    const bars = rows.map((row) =>
+      mapKToStrategyBar(row, { securityCode: criteria.securityCode }),
+    );
     return {
       bars,
       nextAfterTimestamp:

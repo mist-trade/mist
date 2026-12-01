@@ -63,18 +63,32 @@ function mapKToStrategyBarInternal(k: K): StrategyBar | null {
       : null;
     if (!timestamp) return null;
 
-    // Open/High/Low/Close: K entity stores as string "10.00", TypeORM returns string
-    // Convert via KPriceProjector: string must be DECIMAL(20,2) canonical, number must be finite
-    // Most cases are string + toFixed(2), so we just project
+    const securityCode = (
+      k.security as unknown as { code?: string } | undefined
+    )?.code;
+
+    // Open/High/Low/Close: K entity stores as string "10.00" / "0.5010", TypeORM returns string
+    // Convert via KPriceProjector: string must be DECIMAL(20,4) canonical, number must be finite
+    // ETF preserves up to 4 decimals; stocks/indices normalize to 2 decimals
     let open: number;
     let high: number;
     let low: number;
     let close: number;
     try {
-      open = KPriceProjector(k.open as unknown as string | number);
-      high = KPriceProjector(k.high as unknown as string | number);
-      low = KPriceProjector(k.low as unknown as string | number);
-      close = KPriceProjector(k.close as unknown as string | number);
+      const priceOptions = { securityCode };
+      open = KPriceProjector(
+        k.open as unknown as string | number,
+        priceOptions,
+      );
+      high = KPriceProjector(
+        k.high as unknown as string | number,
+        priceOptions,
+      );
+      low = KPriceProjector(k.low as unknown as string | number, priceOptions);
+      close = KPriceProjector(
+        k.close as unknown as string | number,
+        priceOptions,
+      );
     } catch {
       return null;
     }
@@ -88,6 +102,7 @@ function mapKToStrategyBarInternal(k: K): StrategyBar | null {
 
     return Object.freeze({
       securityId: securityId as number,
+      ...(securityCode ? { securityCode } : {}),
       source,
       period,
       timestamp,
@@ -151,7 +166,7 @@ function mapSource(source: string): StrategyBar['source'] | null {
  *
  * 單一全域平台，歷史/實時/展示/指標/回測/信號 全部走同一份程式碼。
  * 順序不變量：先單根精度門控，再 StrategySeriesImputer 補齊，最後產生視圖。
- * - 非法 bar（OHLC 非 DECIMAL 20,2 / 非 finite）整根 dropped，不作補齊錨點
+ * - 非法 bar（OHLC 非 DECIMAL 20,4 / 非 finite）整根 dropped，不作補齊錨點
  * - 合法 bar 進入 Imputer，根據 isOhlcAnchor / isQuantityAnchor 產生 backfilled/forwardFilled/unavailable
  * - 歷史/實時同一實作：hydrated 歷史 segment 雙向定死，append 窗口單向 forwardFill，跨日重置
  */

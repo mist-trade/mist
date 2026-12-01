@@ -72,4 +72,32 @@ describe('KPriceProjector — 阈值冻结', () => {
     expect(KPriceProjector('0.00')).toBe(0);
     expect(KPriceProjector(0)).toBe(0);
   });
+
+  it.each([
+    ['0.501', 0.501],
+    ['0.5010', 0.501],
+    ['1.2345', 1.2345],
+    ['10.5000', 10.5],
+  ] as const)(
+    'retains 3-4 decimals losslessly when options are omitted (%s -> %p)',
+    (input, expected) => {
+      expect(KPriceProjector(input)).toBe(expected);
+    },
+  );
+
+  it.each(['510300.SH', '520500.SH', '159915.SZ'])(
+    'retains 3-4 decimals for ETF securityCode %s',
+    (securityCode) => {
+      expect(KPriceProjector('0.501', { securityCode })).toBe(0.501);
+      expect(KPriceProjector('1.2345', { securityCode })).toBe(1.2345);
+    },
+  );
+
+  it.each(['600519.SH', '000001.SH'])(
+    'normalizes 3-4 decimal inputs to 2 decimals for stock/index securityCode %s',
+    (securityCode) => {
+      expect(KPriceProjector('10.5000', { securityCode })).toBe(10.5);
+      expect(KPriceProjector('10.556', { securityCode })).toBe(10.56);
+    },
+  );
 });

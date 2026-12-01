@@ -278,16 +278,19 @@ function toStrategyBar(
   source: StrategyMarketSource = DEFAULT_DEV_MARKET_SOURCE,
   securityCode?: string,
 ): StrategyBar {
+  const resolvedSecurityCode =
+    securityCode || rawK.symbol || DEFAULT_DEV_SECURITY_CODE;
+  const priceOptions = { securityCode: resolvedSecurityCode };
   return Object.freeze({
     securityId,
-    securityCode: securityCode || rawK.symbol || DEFAULT_DEV_SECURITY_CODE,
+    securityCode: resolvedSecurityCode,
     source,
     period,
     timestamp: new Date(rawK.time || rawK.timestamp),
-    open: KPriceProjector(rawK.open),
-    high: KPriceProjector(rawK.high),
-    low: KPriceProjector(rawK.low),
-    close: KPriceProjector(rawK.close),
+    open: KPriceProjector(rawK.open, priceOptions),
+    high: KPriceProjector(rawK.high, priceOptions),
+    low: KPriceProjector(rawK.low, priceOptions),
+    close: KPriceProjector(rawK.close, priceOptions),
     volume:
       rawK.volume !== null && rawK.volume !== undefined
         ? normalizeExternalDecimalText(String(rawK.volume))

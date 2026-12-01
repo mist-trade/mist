@@ -57,10 +57,11 @@ export interface CanonicalStrategyBarInput {
 export function createCanonicalStrategyBar(
   input: CanonicalStrategyBarInput,
 ): StrategyBar {
-  const open = KPriceProjector(input.open);
-  const high = KPriceProjector(input.high);
-  const low = KPriceProjector(input.low);
-  const close = KPriceProjector(input.close);
+  const priceOptions = { securityCode: input.securityCode };
+  const open = KPriceProjector(input.open, priceOptions);
+  const high = KPriceProjector(input.high, priceOptions);
+  const low = KPriceProjector(input.low, priceOptions);
+  const close = KPriceProjector(input.close, priceOptions);
   assertOhlcTopology(open, high, low, close);
 
   return Object.freeze({
@@ -79,11 +80,31 @@ export function createCanonicalStrategyBar(
   });
 }
 
-export function mapKToStrategyBar(k: K): StrategyBar {
+export interface MapKToStrategyBarOptions {
+  readonly securityCode?: string;
+}
+
+export function mapKToStrategyBar(
+  k: K,
+  options?: MapKToStrategyBarOptions,
+): StrategyBar;
+export function mapKToStrategyBar(
+  k: K,
+  index: number,
+  array?: readonly K[],
+): StrategyBar;
+export function mapKToStrategyBar(
+  k: K,
+  options?: MapKToStrategyBarOptions | number,
+): StrategyBar {
   const securityId = selectedSecurityId(k);
+  const explicitSecurityCode =
+    typeof options === 'object' && options !== null
+      ? options.securityCode
+      : undefined;
   return createCanonicalStrategyBar({
     securityId,
-    securityCode: k.security?.code,
+    securityCode: k.security?.code ?? explicitSecurityCode,
     source: mapSource(k.source),
     period: k.period,
     timestamp: k.timestamp,
