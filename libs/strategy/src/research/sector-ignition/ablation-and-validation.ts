@@ -45,6 +45,7 @@ import type {
   ExitConfig,
   GateCheckResult,
   GoNoGoGateResult,
+  MarketRegimeByDate,
   Phase3AblationAndValidationResult,
   Phase3VariantResult,
   PrecomputedSecurityContext,
@@ -60,7 +61,7 @@ import {
 
 export const PORTFOLIO_REFERENCE_SLOTS = 10;
 
-const PORTFOLIO_ANNUAL_RISK_FREE_RATE = 0;
+export const PORTFOLIO_ANNUAL_RISK_FREE_RATE = 0;
 const PHASE3_POSITIVE_PROFIT_FACTOR_FLOOR = 1.0;
 const VARIANT_ID_V00_BASELINE = 'V00_BASELINE';
 const VARIANT_ID_V10_S3_OFF = 'V10_S3_OFF';
@@ -531,14 +532,16 @@ function selectWinningExitVariant(
   };
 }
 
-interface PartitionCalendarIndex {
+export interface PartitionCalendarIndex {
   readonly tradingDays: readonly string[];
   readonly dayToIndex: ReadonlyMap<string, number>;
 }
 
-interface PartitionExecutionRaw {
+export interface PartitionExecutionRaw {
   readonly portfolioSeedCashYuan: number;
   readonly tradingDays: readonly string[];
+  readonly dailyCompoundPnl: Float64Array;
+  readonly dailySimplePnl: Float64Array;
   readonly compoundNavWithSeed: Float64Array;
   readonly simpleNavWithSeed: Float64Array;
   readonly compoundDailyReturns: Float64Array;
@@ -553,7 +556,7 @@ interface PartitionExecutionRaw {
   readonly limitDownDelayedCount: number;
 }
 
-function buildPartitionCalendarIndex(
+export function buildPartitionCalendarIndex(
   seriesList: readonly DailySecuritySeries[],
   evalStartDate: string,
   evalEndDate: string,
@@ -575,11 +578,11 @@ function buildPartitionCalendarIndex(
   return { tradingDays, dayToIndex };
 }
 
-function buildPortfolioNavAndReturnSeries(
+export function buildPortfolioNavAndReturnSeries(
   portfolioSeedCashYuan: number,
   dayCount: number,
-  dailyCompoundPnl: Float64Array,
-  dailySimplePnl: Float64Array,
+  dailyCompoundPnl: ArrayLike<number>,
+  dailySimplePnl: ArrayLike<number>,
 ): {
   readonly compoundNavWithSeed: Float64Array;
   readonly simpleNavWithSeed: Float64Array;
@@ -626,7 +629,7 @@ function buildPortfolioNavAndReturnSeries(
   };
 }
 
-function executePartitionRaw(params: {
+export function executePartitionRaw(params: {
   readonly seriesList: readonly DailySecuritySeries[];
   readonly precomputedContexts: readonly PrecomputedSecurityContext[];
   readonly entryConfig: EntryRuleConfig;
@@ -638,6 +641,7 @@ function executePartitionRaw(params: {
   readonly feeConfig: FeeConfigLi | undefined;
   readonly calendar: PartitionCalendarIndex;
   readonly retainTradeRuns: boolean;
+  readonly marketRegimeByDate?: MarketRegimeByDate;
 }): PartitionExecutionRaw {
   const {
     seriesList,
@@ -651,6 +655,7 @@ function executePartitionRaw(params: {
     feeConfig,
     calendar,
     retainTradeRuns,
+    marketRegimeByDate,
   } = params;
 
   const seedCashYuan = liToYuan(seedCashLi);
@@ -676,6 +681,7 @@ function executePartitionRaw(params: {
       feeConfig,
       computeRiskMetrics: false,
       precomputed,
+      ...(marketRegimeByDate !== undefined ? { marketRegimeByDate } : {}),
       pnlSink: {
         dailyCompoundPnl,
         dailySimplePnl,
@@ -718,6 +724,8 @@ function executePartitionRaw(params: {
   return {
     portfolioSeedCashYuan,
     tradingDays: calendar.tradingDays,
+    dailyCompoundPnl,
+    dailySimplePnl,
     compoundNavWithSeed: navAndReturns.compoundNavWithSeed,
     simpleNavWithSeed: navAndReturns.simpleNavWithSeed,
     compoundDailyReturns: navAndReturns.compoundDailyReturns,
@@ -733,7 +741,7 @@ function executePartitionRaw(params: {
   };
 }
 
-function materializePortfolioFromBatchRisk(
+export function materializePortfolioFromBatchRisk(
   raw: PartitionExecutionRaw,
   risk: BatchDualPortfolioRiskResult,
 ): AggregatedBacktestPortfolio {

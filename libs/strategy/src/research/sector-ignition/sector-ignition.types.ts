@@ -359,6 +359,53 @@ export type ExitStage = 'S1' | 'S2' | 'S3';
 export type StopExecutionMode = 'INTRADAY_TOUCH' | 'CLOSE_CONFIRM';
 export type S2TrailMode = 'ATR_CHANDELIER' | 'EMA_LINE';
 export type S3TrackAMode = 'OFF' | 'PARTIAL_HALF' | 'FULL_EXIT';
+export type S3RegimeGateMode = 'ALWAYS' | 'NON_BULL_ONLY';
+export type BinaryMarketRegime = 'BULL' | 'NON_BULL';
+export type RawMarketRegimeLabel =
+  | 'BULL'
+  | 'POST_BULL_OSCILLATION'
+  | 'BEAR'
+  | 'POST_BEAR_OSCILLATION'
+  | 'NEUTRAL';
+
+export interface DailyMarketRegimeEntry {
+  readonly regime: BinaryMarketRegime;
+  readonly rawRegime: RawMarketRegimeLabel;
+  readonly schmittState: 'BULL' | 'BEAR';
+  readonly carriedForward?: boolean;
+}
+
+export type MarketRegimeByDate = Readonly<
+  Record<string, DailyMarketRegimeEntry>
+>;
+
+export type MarketRegimeLoadStatus =
+  | 'LOADED_LIVE'
+  | 'LOADED_CACHE'
+  | 'LOADED_JSON'
+  | 'SKIPPED_BY_FLAG'
+  | 'DEGRADED_PLUGIN_UNAVAILABLE'
+  | 'DEGRADED_PROXY_MISSING'
+  | 'DEGRADED_ERROR';
+
+export interface MarketRegimeLoadMeta {
+  readonly status: MarketRegimeLoadStatus;
+  readonly proxyCode: string;
+  readonly sourceKind: 'mysql' | 'json' | 'none';
+  readonly pluginId?: string;
+  readonly pluginVersion?: string;
+  readonly watermark?: string;
+  readonly cacheHit: boolean;
+  readonly cacheLookupMs: number;
+  readonly loadElapsedMs: number;
+  readonly loadedBarsCount: number;
+  readonly evaluatedDaysCount: number;
+  readonly bullDaysCount: number;
+  readonly nonBullDaysCount: number;
+  readonly carriedForwardDaysCount: number;
+  readonly missingRegimeDaysCount: number;
+  readonly note?: string;
+}
 
 export interface ExitConfig {
   readonly variantId: string;
@@ -376,6 +423,7 @@ export interface ExitConfig {
   readonly s3ClimaxTrailMult: number;
   readonly s3StopExecution: StopExecutionMode;
   readonly cooldownTradingDays: number;
+  readonly s3RegimeGateMode?: S3RegimeGateMode;
 }
 
 export interface SectorIgnitionExitState {
@@ -523,4 +571,120 @@ export interface Phase3AblationAndValidationResult {
   readonly temporalOosAggregate: BacktestPerformanceMetrics;
   readonly holdoutOosAggregate: BacktestPerformanceMetrics;
   readonly goNoGo: GoNoGoGateResult;
+}
+
+export type ExitReasonBucket =
+  | 'S1_STOP'
+  | 'S1_TIME_STOP'
+  | 'S2_TRAIL'
+  | 'S3_TRACK_A'
+  | 'S3_TRACK_B'
+  | 'OTHER';
+
+export interface AnnualPerformanceRow {
+  readonly year: string;
+  readonly pool: string;
+  readonly bullDaysRatio: number | null;
+  readonly closedTrades: number;
+  readonly winRate: number;
+  readonly simpleProfitFactor: number;
+  readonly simpleMeanTradeReturn: number;
+  readonly compoundTotalReturn: number;
+  readonly compoundMaxDrawdown: number;
+  readonly compoundSharpe: number;
+  readonly compoundSortino: number;
+}
+
+export interface ExitReasonBucketRow {
+  readonly partition: string;
+  readonly bucket: ExitReasonBucket;
+  readonly closedTrades: number;
+  readonly tradeShare: number;
+  readonly winRate: number;
+  readonly simpleMeanTradeReturn: number;
+  readonly averageHoldingDays: number;
+  readonly totalNetPnlYuan: number;
+  readonly simplePnlContribPct: number;
+}
+
+export interface ExitReasonPartitionSummary {
+  readonly partition: string;
+  readonly totalTrades: number;
+  readonly otherBucketCount: number;
+  readonly totalNetPnlYuan: number;
+  readonly totalSimplePnlContribPct: number;
+  readonly buckets: readonly ExitReasonBucketRow[];
+}
+
+export type RegimeSegmentId =
+  | 'IS_2019_2021'
+  | 'IS_2022_2024'
+  | 'HOLDOUT_OOS'
+  | 'TEMPORAL_OOS';
+
+export type RegimeSliceKind = 'ALL' | 'BULL' | 'NON_BULL';
+
+export type RegimeComparisonConfigId =
+  | 'V14_COOLDOWN_5D'
+  | 'V10_S3_OFF'
+  | 'V14_S3_OFF'
+  | 'V14_REGIME_SWITCH';
+
+export interface RegimeSliceComparisonRow {
+  readonly segmentId: RegimeSegmentId;
+  readonly segmentLabel: string;
+  readonly slice: RegimeSliceKind;
+  readonly configId: RegimeComparisonConfigId;
+  readonly closedTrades: number;
+  readonly winRate: number;
+  readonly simpleProfitFactor: number;
+  readonly simpleMeanTradeReturn: number;
+  readonly simplePnlContribPct: number;
+  readonly dailySimpleRetContribPct: number | null;
+  readonly compoundTotalReturn: number | null;
+  readonly compoundMaxDrawdown: number | null;
+  readonly compoundSortino: number | null;
+}
+
+export type SymmetryCheckId =
+  | 'IS_BULL_SYMMETRY'
+  | 'TEMPORAL_OOS_BULL_SYMMETRY'
+  | 'HOLDOUT_OOS_BULL_SYMMETRY'
+  | 'IS_NON_BULL_S3_RETENTION';
+
+export interface SymmetryCheckDetail {
+  readonly checkId: SymmetryCheckId;
+  readonly segmentId: RegimeSegmentId;
+  readonly slice: RegimeSliceKind;
+  readonly leftConfigId: RegimeComparisonConfigId;
+  readonly rightConfigId: RegimeComparisonConfigId;
+  readonly leftSimpleProfitFactor: number;
+  readonly rightSimpleProfitFactor: number;
+  readonly passed: boolean;
+  readonly detail: string;
+}
+
+export type SymmetryFalsificationVerdict =
+  | 'SYMMETRIC_SUPPORTED'
+  | 'FALSIFIED_IS_OOS_DIVERGENCE'
+  | 'INCONCLUSIVE_INSUFFICIENT_SAMPLES';
+
+export interface SymmetryFalsificationSummary {
+  readonly verdict: SymmetryFalsificationVerdict;
+  readonly minTradesPerSlice: number;
+  readonly sampleCounts: Readonly<Record<string, number>>;
+  readonly checks: readonly SymmetryCheckDetail[];
+  readonly summary: string;
+}
+
+export interface Phase3AttributionReport {
+  readonly schemaVersion: 'sector_ignition_attribution_v1';
+  readonly lockedEntryVariantId: string;
+  readonly winningExitVariantId: string;
+  readonly regimeMeta?: MarketRegimeLoadMeta;
+  readonly annualPerformance: readonly AnnualPerformanceRow[];
+  readonly exitReasonPartitions: readonly ExitReasonPartitionSummary[];
+  readonly otherBucketTotalCount: number;
+  readonly regimeComparisonRows: readonly RegimeSliceComparisonRow[];
+  readonly symmetryFalsification?: SymmetryFalsificationSummary;
 }

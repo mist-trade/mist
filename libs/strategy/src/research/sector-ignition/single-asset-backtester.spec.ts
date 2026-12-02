@@ -12,6 +12,7 @@ import type {
   DailySecuritySeries,
   EntryRuleConfig,
   ExitConfig,
+  MarketRegimeByDate,
 } from './sector-ignition.types';
 
 function makeDailySeries(params: {
@@ -807,5 +808,174 @@ describe('SI-05 single-asset-backtester', () => {
     expect(r02.trades[0].exitPriceLi).toBe(yuanToLi(0.96).toString());
     expect(r00.trades[0].exitDate).toBe('2024-07-08');
     expect(r00.trades[0].exitReason).toBe('S1_TIME_STOP');
+  });
+
+  it('enforces causal mid-trade regime switching (BULL->NON_BULL->BULL), Step 2 regime invariance, and ALWAYS bit-identity', () => {
+    // 09-02: baseline
+    // 09-03: POCKET_PIVOT signal (anchor=1.00, atr0=0.04 => S2>=1.048, S3>=1.14)
+    // 09-04 (fill day, BULL): spikes to close=1.15, high=1.16 -> under NON_BULL_ONLY stays S2 (stop=1.16-2.2*0.04=1.072), whereas ALWAYS jumps to S3 (stop=1.124)
+    // 09-05 (BULL): low=1.10 (S3 would stop at 1.124! S2 survives because stop=1.072!), closes=1.16 -> stays S2
+    // 09-06 (NON_BULL): low=1.14, close=1.17, high=1.18 -> promotes S2 -> S3 (stop=1.18-0.9*0.04=1.144)
+    // 09-09 (BULL): open=1.16, low=1.14 -> Step 2 hits S3 frozen stop 1.144 (even though 09-09 is BULL, S3 was NOT downgraded!)
+    const series = makeDailySeries({
+      bars: [
+        {
+          date: '2024-09-02',
+          open: 0.96,
+          high: 0.97,
+          low: 0.95,
+          close: 0.96,
+          volume: 700_000,
+        },
+        {
+          date: '2024-09-03',
+          open: 0.96,
+          high: 1.005,
+          low: 0.955,
+          close: 1.0,
+          volume: 1_500_000,
+          clv: 0.9,
+        },
+        {
+          date: '2024-09-04',
+          open: 1.0,
+          high: 1.16,
+          low: 0.995,
+          close: 1.15,
+          volume: 900_000,
+          clv: 0.85,
+        },
+        {
+          date: '2024-09-05',
+          open: 1.15,
+          high: 1.17,
+          low: 1.1,
+          close: 1.16,
+          volume: 900_000,
+          clv: 0.8,
+        },
+        {
+          date: '2024-09-06',
+          open: 1.16,
+          high: 1.18,
+          low: 1.14,
+          close: 1.17,
+          volume: 900_000,
+          clv: 0.8,
+        },
+        {
+          date: '2024-09-09',
+          open: 1.16,
+          high: 1.17,
+          low: 1.14,
+          close: 1.15,
+          volume: 900_000,
+          clv: 0.5,
+        },
+      ],
+    });
+
+    const regimeMap: MarketRegimeByDate = {
+      '2024-09-02': {
+        regime: 'BULL',
+        rawRegime: 'BULL',
+        schmittState: 'BULL',
+      },
+      '2024-09-03': {
+        regime: 'BULL',
+        rawRegime: 'BULL',
+        schmittState: 'BULL',
+      },
+      '2024-09-04': {
+        regime: 'BULL',
+        rawRegime: 'BULL',
+        schmittState: 'BULL',
+      },
+      '2024-09-05': {
+        regime: 'BULL',
+        rawRegime: 'BULL',
+        schmittState: 'BULL',
+      },
+      '2024-09-06': {
+        regime: 'NON_BULL',
+        rawRegime: 'BEAR',
+        schmittState: 'BEAR',
+      },
+      '2024-09-09': {
+        regime: 'BULL',
+        rawRegime: 'BULL',
+        schmittState: 'BULL',
+      },
+    };
+
+    const alwaysWithoutRegime = runSingleAssetBacktest(
+      series,
+      POCKET_PIVOT_ENTRY,
+      EXIT_BASELINE_CONFIG,
+      {
+        evalStartDate: '2024-09-02',
+        evalEndDate: '2024-09-09',
+        slippageRatio: 0,
+      },
+    );
+    const alwaysWithRegime = runSingleAssetBacktest(
+      series,
+      POCKET_PIVOT_ENTRY,
+      { ...EXIT_BASELINE_CONFIG, s3RegimeGateMode: 'ALWAYS' },
+      {
+        evalStartDate: '2024-09-02',
+        evalEndDate: '2024-09-09',
+        slippageRatio: 0,
+        marketRegimeByDate: regimeMap,
+      },
+    );
+    expect(alwaysWithRegime).toEqual(alwaysWithoutRegime);
+    // ALWAYS jumped to S3 on 09-04 and stopped out on 09-05 @ 1.124
+    expect(alwaysWithoutRegime.trades[0].exitDate).toBe('2024-09-05');
+    expect(alwaysWithoutRegime.trades[0].exitReason).toBe(
+      'S3_INTRADAY_TOUCH_STOP',
+    );
+
+    const switchedConfig: ExitConfig = {
+      ...EXIT_BASELINE_CONFIG,
+      s3RegimeGateMode: 'NON_BULL_ONLY',
+    };
+    const switchedRun = runSingleAssetBacktest(
+      series,
+      POCKET_PIVOT_ENTRY,
+      switchedConfig,
+      {
+        evalStartDate: '2024-09-02',
+        evalEndDate: '2024-09-09',
+        slippageRatio: 0,
+        marketRegimeByDate: regimeMap,
+      },
+    );
+    expect(switchedRun.trades).toHaveLength(1);
+    expect(switchedRun.trades[0].exitDate).toBe('2024-09-09');
+    expect(switchedRun.trades[0].exitPriceLi).toBe(yuanToLi(1.144).toString());
+    expect(switchedRun.trades[0].exitReason).toBe('S3_INTRADAY_TOUCH_STOP');
+
+    // Step 2 intraday stop invariance: mutating day-T (09-09) regime to NON_BULL MUST NOT alter Step 2 exit
+    const perturbedDayTRegime: MarketRegimeByDate = {
+      ...regimeMap,
+      '2024-09-09': {
+        regime: 'NON_BULL',
+        rawRegime: 'BEAR',
+        schmittState: 'BEAR',
+      },
+    };
+    const switchedPerturbed = runSingleAssetBacktest(
+      series,
+      POCKET_PIVOT_ENTRY,
+      switchedConfig,
+      {
+        evalStartDate: '2024-09-02',
+        evalEndDate: '2024-09-09',
+        slippageRatio: 0,
+        marketRegimeByDate: perturbedDayTRegime,
+      },
+    );
+    expect(switchedPerturbed).toEqual(switchedRun);
   });
 });

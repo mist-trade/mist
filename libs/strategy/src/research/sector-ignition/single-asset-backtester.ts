@@ -47,6 +47,7 @@ import type {
   ExitConfig,
   ExitOrderAction,
   ExitStage,
+  MarketRegimeByDate,
   PrecomputedEntrySignal,
   PrecomputedSecurityContext,
   SectorIgnitionEntryAnchor,
@@ -81,6 +82,7 @@ export interface SingleAssetBacktestOptions {
   readonly annualRiskFreeRate?: number;
   readonly precomputed?: PrecomputedSecurityContext;
   readonly pnlSink?: SingleAssetPnlSink;
+  readonly marketRegimeByDate?: MarketRegimeByDate;
 }
 
 interface PendingSellOrder {
@@ -577,6 +579,7 @@ export function runSingleAssetBacktest(
   const computeRiskMetrics = options?.computeRiskMetrics !== false;
   const precomputed = options?.precomputed;
   const pnlSink = options?.pnlSink;
+  const marketRegimeByDate = options?.marketRegimeByDate;
 
   if (
     precomputed !== undefined &&
@@ -915,11 +918,13 @@ export function runSingleAssetBacktest(
       totalShares > 0 &&
       pendingSell === null
     ) {
+      const marketRegime = marketRegimeByDate?.[dayStr]?.regime;
       const eodResult = evaluateDailyEodExit({
         state: position.exitState,
         anchor: position.signal,
         config: exitConfig,
         isFillDay,
+        ...(marketRegime !== undefined ? { marketRegime } : {}),
         bar: {
           open: series.open[d],
           high: series.high[d],
