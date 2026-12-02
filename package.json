@@ -194,6 +194,7 @@
       "^@app/indicators$": "<rootDir>/libs/indicators/src/index.ts",
       "^@app/visual-command$": "<rootDir>/libs/visual-command/src/index.ts",
       "^@app/market-data$": "<rootDir>/libs/market-data/src/index.ts",
+      "^@app/market-data/panel$": "<rootDir>/libs/market-data/src/panel/index.ts",
       "^@app/market-data/(.*)$": "<rootDir>/libs/market-data/src/$1"
     }
   }

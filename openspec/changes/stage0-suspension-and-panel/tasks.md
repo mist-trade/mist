@@ -41,13 +41,13 @@
 
 ## 3. S0-11：面板数据适配层（`libs/market-data/src/panel/` → `@app/market-data/panel`）
 
-- [ ] 3.1 注册精确子路径映射：在 `tsconfig.json` 的 `compilerOptions.paths` 新增 `"@app/market-data/panel": ["libs/market-data/src/panel/index.ts"]`（置于 `@app/market-data/*` 之前），在 `package.json` 的 `jest.moduleNameMapper` 新增 `"^@app/market-data/panel$": "<rootDir>/libs/market-data/src/panel/index.ts"`（置于 `^@app/market-data/(.*)$` 之前），保持 `nest-cli.json` 与 `libs/market-data/src/index.ts` 零改动。
-- [ ] 3.2 创建 `libs/market-data/src/panel/panel.constants.ts` 与 `libs/market-data/src/panel/panel-data.port.ts`：定义全部常量（列名、内部临时列名、周期、`PANEL_DEFAULT_SOURCE_PRIORITY`、`PANEL_TRADABLE_DEFAULTS`、`PANEL_BIT_PACKING`、`PANEL_CACHE_DEFAULTS`、`PANEL_MYSQL_DEFAULTS`）与统一契约接口（`PanelDataPort`、`PanelSourceSelection`、`PanelFeatureSpec`、`DailyPanelQuery`、`IntradayHoldingRange`、`IntradayBarsQuery`、`TradableMaskOptions`、`PanelSecurityMetadata`、`PanelFrame`、`PanelColumnsView`）。
-- [ ] 3.3 创建 `libs/market-data/src/panel/panel-feature.engine.ts` 与 `libs/market-data/src/panel/panel-feature.engine.spec.ts`：按方案 B 实现 `buildPanelDataFrame`（永久保留 `securityCode` 字符串列 + 内部 `_secIdx` Int32 窗口键并于返回前 `.drop`）、`computePanelFeatures`（单次 `LazyDataFrame` 批算 `ema`/`atr`/`cyc`/`rolling_*`/`return_n`/`listed_days`/`cs_rank`/`cs_zscore`）、`computeTradableMask`（未上市/上市不足 N 天/停牌/正量额/20 日均额/可选同赛道仅合法候选排名及 `trackCount < 65_536` `RangeError` fail-closed 断言）与 `materializePanelFrame`；在单测中覆盖手工数值对齐（误差 `< 1e-6`）、停牌龙头不挤占同赛道次席、轨道数超界抛错及 150 ETF × 2,400 日（360,000 行）性能基准用例（`PANEL_STRICT_PERF_GATE=true` 锁定 `< 500ms`）。
-- [ ] 3.4 创建 `libs/market-data/src/panel/panel-feature-cache.ts` 与 `libs/market-data/src/panel/panel-feature-cache.spec.ts`：实现本地可删 `.data/panel-cache` Parquet + `.meta.json` 缓存、`computePanelCacheKey` 10 维确定性 SHA-256 失效键、临时文件原子 rename 写入、损坏/篡改自愈删除回退重算与 `clear()`；补齐命中、各维度失效、损坏自愈与删除重建单测。
-- [ ] 3.5 创建 `libs/market-data/src/panel/mysql-panel-data.adapter.ts` 与 `libs/market-data/src/panel/mysql-panel-data.adapter.spec.ts`：实现 `resolveRequestedCodeMap`（经 `@app/utils` `normalizeSecurityCode` 6 位查库并回映调用方代码格式，冲突别名 fail-closed 抛 `TypeError`）、`buildInPlaceholders`（全部 `IN` 显式展开 `?, ?, ...` 展平绑定）、`formatShanghaiWallClock`（东八区墙钟 `'YYYY-MM-DD HH:mm:ss'`）、`WeakSet` 连接级 `SET time_zone = '+08:00'`、`rowsAsArray: true` 裸读 `k LEFT JOIN k_extensions_qmt q ON q.k_id = k.id AND k.source = 'qmt'`、`priority`/`provider`/`policy` 三态源读取、聚合水位探测联动 Parquet 缓存、以及 `loadIntradayBars` 持仓区间合并 + 64 区间分批懒加载与 `createCanonicalStrategyBar` 投影；用 Mock `PanelMysqlQueryExecutor` 完成全分支单测。
-- [ ] 3.6 创建 `libs/market-data/src/panel/local-fixture-panel-data.adapter.ts`、`libs/market-data/src/panel/local-fixture-panel-data.adapter.spec.ts`、`libs/market-data/src/panel/index.ts` 与 `libs/market-data/src/panel/panel-boundary.guard.spec.ts`：实现零 DB 的 `fromRecords` / `fromDirectory`（JSON/Parquet）、调用方 `securityCode` 双向回映、复用意图一致的特征/掩码/缓存/5m 裁剪管线；守卫单测断言 `libs/market-data/src/index.ts` 零重导 `./panel` / `mysql2` / `nodejs-polars` 且 `@app/market-data/panel` 映射配置准确。
-- [ ] 3.7 运行 S0-11 定向单元测试与边界守卫并确认全绿：
+- [x] 3.1 注册精确子路径映射：在 `tsconfig.json` 的 `compilerOptions.paths` 新增 `"@app/market-data/panel": ["libs/market-data/src/panel/index.ts"]`（置于 `@app/market-data/*` 之前），在 `package.json` 的 `jest.moduleNameMapper` 新增 `"^@app/market-data/panel$": "<rootDir>/libs/market-data/src/panel/index.ts"`（置于 `^@app/market-data/(.*)$` 之前），保持 `nest-cli.json` 与 `libs/market-data/src/index.ts` 零改动。
+- [x] 3.2 创建 `libs/market-data/src/panel/panel.constants.ts` 与 `libs/market-data/src/panel/panel-data.port.ts`：定义全部常量（列名、内部临时列名、周期、`PANEL_DEFAULT_SOURCE_PRIORITY`、`PANEL_TRADABLE_DEFAULTS`、`PANEL_BIT_PACKING`、`PANEL_CACHE_DEFAULTS`、`PANEL_MYSQL_DEFAULTS`）与统一契约接口（`PanelDataPort`、`PanelSourceSelection`、`PanelFeatureSpec`、`DailyPanelQuery`、`IntradayHoldingRange`、`IntradayBarsQuery`、`TradableMaskOptions`、`PanelSecurityMetadata`、`PanelFrame`、`PanelColumnsView`）。
+- [x] 3.3 创建 `libs/market-data/src/panel/panel-feature.engine.ts` 与 `libs/market-data/src/panel/panel-feature.engine.spec.ts`：按方案 B 实现 `buildPanelDataFrame`（永久保留 `securityCode` 字符串列 + 内部 `_secIdx` Int32 窗口键并于返回前 `.drop`）、`computePanelFeatures`（单次 `LazyDataFrame` 批算 `ema`/`atr`/`cyc`/`rolling_*`/`return_n`/`listed_days`/`cs_rank`/`cs_zscore`）、`computeTradableMask`（未上市/上市不足 N 天/停牌/正量额/20 日均额/可选同赛道仅合法候选排名及 `trackCount < 65_536` `RangeError` fail-closed 断言）与 `materializePanelFrame`；在单测中覆盖手工数值对齐（误差 `< 1e-6`）、停牌龙头不挤占同赛道次席、轨道数超界抛错及 150 ETF × 2,400 日（360,000 行）性能基准用例（`PANEL_STRICT_PERF_GATE=true` 锁定 `< 500ms`）。
+- [x] 3.4 创建 `libs/market-data/src/panel/panel-feature-cache.ts` 与 `libs/market-data/src/panel/panel-feature-cache.spec.ts`：实现本地可删 `.data/panel-cache` Parquet + `.meta.json` 缓存、`computePanelCacheKey` 10 维确定性 SHA-256 失效键、临时文件原子 rename 写入、损坏/篡改自愈删除回退重算与 `clear()`；补齐命中、各维度失效、损坏自愈与删除重建单测。
+- [x] 3.5 创建 `libs/market-data/src/panel/mysql-panel-data.adapter.ts` 与 `libs/market-data/src/panel/mysql-panel-data.adapter.spec.ts`：实现 `resolveRequestedCodeMap`（经 `@app/utils` `normalizeSecurityCode` 6 位查库并回映调用方代码格式，冲突别名 fail-closed 抛 `TypeError`）、`buildInPlaceholders`（全部 `IN` 显式展开 `?, ?, ...` 展平绑定）、`formatShanghaiWallClock`（东八区墙钟 `'YYYY-MM-DD HH:mm:ss'`）、`WeakSet` 连接级 `SET time_zone = '+08:00'`、`rowsAsArray: true` 裸读 `k LEFT JOIN k_extensions_qmt q ON q.k_id = k.id AND k.source = 'qmt'`、`priority`/`provider`/`policy` 三态源读取、聚合水位探测联动 Parquet 缓存、以及 `loadIntradayBars` 持仓区间合并 + 64 区间分批懒加载与 `createCanonicalStrategyBar` 投影；用 Mock `PanelMysqlQueryExecutor` 完成全分支单测。
+- [x] 3.6 创建 `libs/market-data/src/panel/local-fixture-panel-data.adapter.ts`、`libs/market-data/src/panel/local-fixture-panel-data.adapter.spec.ts`、`libs/market-data/src/panel/index.ts` 与 `libs/market-data/src/panel/panel-boundary.guard.spec.ts`：实现零 DB 的 `fromRecords` / `fromDirectory`（JSON/Parquet）、调用方 `securityCode` 双向回映、复用意图一致的特征/掩码/缓存/5m 裁剪管线；守卫单测断言 `libs/market-data/src/index.ts` 零重导 `./panel` / `mysql2` / `nodejs-polars` 且 `@app/market-data/panel` 映射配置准确。
+- [x] 3.7 运行 S0-11 定向单元测试与边界守卫并确认全绿：
   ```bash
   pnpm exec jest --runInBand --watchman=false \
     libs/market-data/src/panel/panel-feature.engine.spec.ts \
@@ -60,13 +60,13 @@
 
 ## 4. 性能基线与全量收口门禁（S0-09、S0-10、S0-11 全部完成后执行）
 
-- [ ] 4.1 运行 150 ETF × 10 年（360,000 行）`< 0.5 秒` 严格性能基线门禁并确认通过：
+- [x] 4.1 运行 150 ETF × 10 年（360,000 行）`< 0.5 秒` 严格性能基线门禁并确认通过：
   ```bash
   PANEL_STRICT_PERF_GATE=true pnpm exec jest --runInBand --watchman=false \
     libs/market-data/src/panel/panel-feature.engine.spec.ts \
     -t "150 ETF"
   ```
-- [ ] 4.2 顺序执行全部 7 条全量收口门禁命令，确认全部零错误零回归通过：
+- [x] 4.2 顺序执行全部 7 条全量收口门禁命令，确认全部零错误零回归通过：
   ```bash
   pnpm run check:magic
   pnpm run typecheck
