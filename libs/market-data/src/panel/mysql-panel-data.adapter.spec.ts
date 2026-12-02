@@ -238,7 +238,7 @@ describe('mysql-panel-data.adapter', () => {
 
       expect(executor.calls).toHaveLength(2);
       // Securities query normalized codes and flattened bindings
-      expect(executor.calls[0].sql).toContain('WHERE `code` IN (?, ?)');
+      expect(executor.calls[0].sql).toContain('WHERE s.`code` IN (?, ?)');
       expect(executor.calls[0].values).toEqual(['510500', '159915']);
       // Daily query checks LEFT JOIN and FIELD priority ordering
       const dailyCall = executor.calls[1];
@@ -355,6 +355,128 @@ describe('mysql-panel-data.adapter', () => {
       expect(policyExecutor.calls[1].sql).toContain('k.timestamp < ?');
       expect(policyExecutor.calls[2].sql).toContain('k.timestamp <= ?');
     });
+
+    it('auto-hydrates listDate, trackGroup, assetClass, themeGroup via LEFT JOIN etf_metadata, merges caller overrides, and invalidates cache', async () => {
+      const d1Ms = Date.UTC(2024, 0, 1, 16, 0, 0);
+      const d2Ms = Date.UTC(2024, 0, 2, 16, 0, 0);
+      const d3Ms = Date.UTC(2024, 0, 3, 16, 0, 0);
+      let dbTrackGroup = 'NAME:中证全指证券公司';
+      const cache = new PanelFeatureCache(tmpDir);
+
+      const executor = new MockQueryExecutor((opts) => {
+        if (opts.sql.includes('LEFT JOIN `etf_metadata`')) {
+          return [
+            [
+              10,
+              '512880',
+              '2024-01-04',
+              dbTrackGroup,
+              'SECTOR_ETF',
+              'BROKER_FIN',
+            ],
+            [20, '510300', '2012-05-28', 'CSI300', 'BROAD_ETF', 'BROAD_INDEX'],
+            [30, '000001', null, null, null, null],
+          ];
+        }
+        if (opts.sql.includes('SELECT COUNT(*)')) {
+          return [[6, d1Ms, d3Ms, d3Ms]];
+        }
+        return [
+          [10, 'qmt', d1Ms, 1, 1.1, 0.9, 1.0, 1000, 100_000_000, 0],
+          [10, 'qmt', d2Ms, 1, 1.1, 0.9, 1.0, 1000, 100_000_000, 0],
+          [10, 'qmt', d3Ms, 1, 1.1, 0.9, 1.0, 1000, 100_000_000, 0],
+          [20, 'qmt', d1Ms, 3.5, 3.6, 3.4, 3.5, 1000, 200_000_000, 0],
+          [20, 'qmt', d2Ms, 3.5, 3.6, 3.4, 3.5, 1000, 200_000_000, 0],
+          [20, 'qmt', d3Ms, 3.5, 3.6, 3.4, 3.5, 1000, 200_000_000, 0],
+          [30, 'qmt', d1Ms, 3000, 3010, 2990, 3005, 1000, 300_000_000, 0],
+          [30, 'qmt', d2Ms, 3000, 3010, 2990, 3005, 1000, 300_000_000, 0],
+          [30, 'qmt', d3Ms, 3000, 3010, 2990, 3005, 1000, 300_000_000, 0],
+        ];
+      });
+
+      const adapter = new MySqlPanelDataAdapter({ executor, cache });
+      const frame = await adapter.loadDailyPanel({
+        securityCodes: ['512880.SH', '510300.SH', '000001.SH'],
+        startDate: new Date(d1Ms),
+        endDate: new Date(d3Ms),
+        tradableMask: {
+          minListedTradingDays: 1,
+          avgAmountWindow: 1,
+          minAvgAmount: 50_000_000,
+          allowedAssetClasses: ['SECTOR_ETF'],
+        },
+        cache: { enabled: true },
+      });
+
+      expect(executor.calls[0].sql).toContain('LEFT JOIN `etf_metadata`');
+      const cols = frame.toColumns();
+      // 512880.SH (SECTOR_ETF, listDate 2024-01-04): false on d1(01-02)/d2(01-03), true on d3(01-04)
+      // 510300.SH (BROAD_ETF) & 000001.SH (null metadata): filtered out by allowedAssetClasses=['SECTOR_ETF']
+      expect(cols.tradableMask).toEqual([
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+      ]);
+
+      // DB metadata change invalidates cache key cleanly
+      dbTrackGroup = '399975.SZ';
+      const frameAfterMetaUpdate = await adapter.loadDailyPanel({
+        securityCodes: ['512880.SH', '510300.SH', '000001.SH'],
+        startDate: new Date(d1Ms),
+        endDate: new Date(d3Ms),
+        tradableMask: {
+          minListedTradingDays: 1,
+          avgAmountWindow: 1,
+          minAvgAmount: 50_000_000,
+          allowedAssetClasses: ['SECTOR_ETF'],
+        },
+        cache: { enabled: true },
+      });
+      expect(frameAfterMetaUpdate.cacheHit).toBe(false);
+      expect(frameAfterMetaUpdate.cacheKey).not.toBe(frame.cacheKey);
+
+      // Caller override wins per-field while preserving unprovided DB fields
+      const overriddenFrame = await adapter.loadDailyPanel({
+        securityCodes: ['512880.SH', '510300.SH', '000001.SH'],
+        startDate: new Date(d1Ms),
+        endDate: new Date(d3Ms),
+        tradableMask: {
+          minListedTradingDays: 1,
+          avgAmountWindow: 1,
+          minAvgAmount: 50_000_000,
+          allowedAssetClasses: ['SECTOR_ETF'],
+        },
+        securityMetaByCode: new Map([
+          ['512880.SH', { listDate: '2024-01-01' }],
+        ]),
+      });
+      expect(overriddenFrame.toColumns().tradableMask.slice(0, 3)).toEqual([
+        true,
+        true,
+        true,
+      ]);
+    });
+
+    it('rejects unknown asset_class values returned by etf_metadata fail-closed', async () => {
+      const executor = new MockQueryExecutor(() => [
+        [10, '512880', '2024-01-01', 'CSI', 'UNKNOWN_BUCKET', 'OTHER'],
+      ]);
+      const adapter = new MySqlPanelDataAdapter({ executor });
+
+      await expect(
+        adapter.loadDailyPanel({
+          securityCodes: ['512880.SH'],
+          startDate: new Date(Date.UTC(2024, 0, 1)),
+          endDate: new Date(Date.UTC(2024, 0, 5)),
+        }),
+      ).rejects.toThrow(TypeError);
+    });
   });
 
   describe('MySqlPanelDataAdapter.loadIntradayBars', () => {
@@ -438,6 +560,7 @@ describe('mysql-panel-data.adapter', () => {
       });
 
       expect(executor.calls).toHaveLength(2);
+      expect(executor.calls[0].sql).not.toContain('etf_metadata');
       const sqlCall = executor.calls[1];
       // Overlapping [D1, D5] and [D4, D8] merged into single predicate [D1, D8]
       expect(sqlCall.sql.match(/k\.security_id = \?/g)).toHaveLength(1);

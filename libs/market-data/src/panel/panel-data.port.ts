@@ -1,6 +1,9 @@
+import type { EtfAssetClass } from '@app/shared-data';
 import type pl from 'nodejs-polars';
 import type { SplicePolicy } from '../canonical/splice-policy.types';
 import type { StrategyBar, StrategyHistorySource } from '../strategy-bar';
+
+export type PanelAssetClass = `${EtfAssetClass}`;
 
 export type PanelSourceSelection =
   | {
@@ -83,6 +86,8 @@ export type PanelFeatureSpec =
 export interface PanelSecurityMetadata {
   readonly listDate?: string; // YYYY-MM-DD (Asia/Shanghai)
   readonly trackGroup?: string;
+  readonly assetClass?: PanelAssetClass;
+  readonly themeGroup?: string;
 }
 
 export interface TradableMaskOptions {
@@ -92,6 +97,7 @@ export interface TradableMaskOptions {
   readonly requirePositiveTurnover?: boolean;
   readonly trackGroupBySecurity?: ReadonlyMap<string, string>;
   readonly maxSecuritiesPerTrack?: number;
+  readonly allowedAssetClasses?: readonly PanelAssetClass[];
 }
 
 export interface PanelCacheOptions {

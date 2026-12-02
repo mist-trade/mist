@@ -1,6 +1,7 @@
 export * from './entities';
 export type { BacktestNavPoint } from './entities/backtest-run.entity';
 export * from './enums/data-source.enum';
+export * from './enums/etf-asset-class.enum';
 export * from './data-source-families';
 export * from './entity-graph';
 export * from './enums/period.enum';

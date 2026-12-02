@@ -12,11 +12,13 @@ import { StrategyAlertEvent } from './strategy-alert-event.entity';
 import { StrategyDefinition } from './strategy-definition.entity';
 import { StrategySignal } from './strategy-signal.entity';
 import { StrategyVersion } from './strategy-version.entity';
+import { EtfMetadata } from './etf-metadata.entity';
 
 const creationTargets = [
   Security,
   SecuritySourceConfig,
   RealtimeSubscriptionAssignment,
+  EtfMetadata,
   K,
   KExtensionEf,
   KExtensionTdx,
@@ -33,6 +35,7 @@ const mutableTargets = [
   Security,
   SecuritySourceConfig,
   RealtimeSubscriptionAssignment,
+  EtfMetadata,
   K,
   KExtensionEf,
   KExtensionTdx,

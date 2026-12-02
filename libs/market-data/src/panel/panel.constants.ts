@@ -18,6 +18,7 @@ export const PANEL_INTERNAL_COLUMNS = Object.freeze({
   SEC_IDX: '_secIdx',
   TS_TRACK_KEY: '_tsTrackKey',
   LIST_DATE_MS: '_listDateMs',
+  ASSET_CLASS_ALLOWED: '_assetClassAllowed',
   BASE_TRADABLE: '_baseTradable',
   ELIGIBLE_AMOUNT: '_eligibleAmount',
   TRACK_RANK: '_trackRank',
@@ -57,8 +58,22 @@ export const PANEL_BIT_PACKING = Object.freeze({
   TRACK_KEY_MULTIPLIER: 65_536n,
 } as const);
 
+export const PANEL_ASSET_CLASSES = Object.freeze([
+  'SECTOR_ETF',
+  'BROAD_ETF',
+  'BOND_ETF',
+  'MONEY_ETF',
+  'COMMODITY_ETF',
+  'CROSS_BORDER_ETF',
+  'OTHER_ETF',
+] as const);
+
+export const PANEL_ASSET_CLASS_SET: ReadonlySet<string> = new Set(
+  PANEL_ASSET_CLASSES,
+);
+
 export const PANEL_CACHE_DEFAULTS = Object.freeze({
-  SCHEMA_VERSION: 'v1',
+  SCHEMA_VERSION: 'v2',
   RELATIVE_DIR: '.data/panel-cache',
   PARQUET_EXT: '.parquet',
   META_EXT: '.meta.json',
@@ -135,6 +150,8 @@ export const PANEL_SQL_FRAGMENTS = Object.freeze({
   UPPER_EXCLUSIVE_OP: '<',
   SELECT_SECURITIES_PREFIX:
     'SELECT `id`, `code` FROM `securities` WHERE `code` IN (',
+  SELECT_SECURITIES_WITH_META_PREFIX:
+    "SELECT s.`id`, s.`code`, DATE_FORMAT(m.`list_date`, '%Y-%m-%d'), m.`tracking_index_code`, m.`asset_class`, m.`theme_group` FROM `securities` s LEFT JOIN `etf_metadata` m ON m.`security_id` = s.`id` WHERE s.`code` IN (",
   SELECT_SECURITIES_SUFFIX: ')',
   SELECT_DAILY_PREFIX:
     "SELECT k.security_id, k.source, CAST(UNIX_TIMESTAMP(k.timestamp) AS SIGNED) * 1000 AS ts_ms, CAST(k.open AS DOUBLE), CAST(k.high AS DOUBLE), CAST(k.low AS DOUBLE), CAST(k.close AS DOUBLE), CAST(COALESCE(k.volume, 0) AS DOUBLE), CAST(COALESCE(k.amount, 0) AS DOUBLE), q.suspend_flag FROM k LEFT JOIN k_extensions_qmt q ON q.k_id = k.id AND k.source = 'qmt' WHERE k.security_id IN (",

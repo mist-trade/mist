@@ -17,5 +17,6 @@ export * from './backtest-signal-result.entity';
 export * from './backtest-trade-result.entity';
 export * from './market-macro-indicator.entity';
 export * from './collector-sync-event.entity';
+export * from './etf-metadata.entity';
 export * from './strategy-signal-parity.interface';
 export * from './virtual-fill-event.entity';

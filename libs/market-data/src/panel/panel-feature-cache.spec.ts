@@ -48,7 +48,15 @@ function baseKeyInput(): PanelCacheKeyInput {
       trackGroupBySecurity: new Map([['510300.SH', 'BROAD']]),
     },
     securityMetaByCode: new Map([
-      ['510300.SH', { listDate: '2012-05-28', trackGroup: 'BROAD' }],
+      [
+        '510300.SH',
+        {
+          listDate: '2012-05-28',
+          trackGroup: 'BROAD',
+          assetClass: 'BROAD_ETF',
+          themeGroup: 'BROAD_INDEX',
+        },
+      ],
     ]),
     dataWatermark: '2:1704153600000:1704153600000:1704153600000',
   };
@@ -138,6 +146,55 @@ describe('panel-feature-cache', () => {
           dataWatermark: '3:1704153600000:1704240000000:1704240000000',
         }),
       ).not.toBe(base);
+      expect(
+        computePanelCacheKey({
+          ...baseKeyInput(),
+          securityMetaByCode: new Map([
+            [
+              '510300.SH',
+              {
+                listDate: '2012-05-28',
+                trackGroup: 'BROAD',
+                assetClass: 'SECTOR_ETF',
+                themeGroup: 'BROAD_INDEX',
+              },
+            ],
+          ]),
+        }),
+      ).not.toBe(base);
+      expect(
+        computePanelCacheKey({
+          ...baseKeyInput(),
+          securityMetaByCode: new Map([
+            [
+              '510300.SH',
+              {
+                listDate: '2012-05-28',
+                trackGroup: 'BROAD',
+                assetClass: 'BROAD_ETF',
+                themeGroup: 'SEMI_TECH',
+              },
+            ],
+          ]),
+        }),
+      ).not.toBe(base);
+
+      const withAllowedA = computePanelCacheKey({
+        ...baseKeyInput(),
+        tradableMask: {
+          ...baseKeyInput().tradableMask,
+          allowedAssetClasses: ['BROAD_ETF', 'SECTOR_ETF'],
+        },
+      });
+      const withAllowedReordered = computePanelCacheKey({
+        ...baseKeyInput(),
+        tradableMask: {
+          ...baseKeyInput().tradableMask,
+          allowedAssetClasses: ['SECTOR_ETF', 'BROAD_ETF'],
+        },
+      });
+      expect(withAllowedA).not.toBe(base);
+      expect(withAllowedA).toBe(withAllowedReordered);
     });
   });
 

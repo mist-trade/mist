@@ -12,6 +12,7 @@ import type {
   StrategyMarketSource,
 } from '../strategy-bar';
 import {
+  PANEL_ASSET_CLASS_SET,
   PANEL_CACHE_DEFAULTS,
   PANEL_MYSQL_DEFAULTS,
   PANEL_PERIODS,
@@ -21,8 +22,10 @@ import {
 import type {
   DailyPanelQuery,
   IntradayBarsQuery,
+  PanelAssetClass,
   PanelDataPort,
   PanelFrame,
+  PanelSecurityMetadata,
   PanelSourceSelection,
 } from './panel-data.port';
 import { computePanelCacheKey, PanelFeatureCache } from './panel-feature-cache';
@@ -99,6 +102,7 @@ interface MatchedSecurity {
   readonly secIdx: number;
   readonly requestedCode: string;
   readonly canonicalCode: string;
+  readonly dbMeta?: PanelSecurityMetadata;
 }
 
 interface IntradayPredicateItem {
@@ -245,6 +249,7 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
     const matched = await this.resolveMatchedSecurities(
       resolution.entries,
       resolution.canonicalCodes,
+      true,
     );
     if (matched.length === 0) {
       return materializePanelFrame({
@@ -256,6 +261,10 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
       });
     }
 
+    const resolvedSecurityMetaByCode = this.mergeSecurityMetadata(
+      matched,
+      query.securityMetaByCode,
+    );
     const matchedCodes = matched.map((m) => m.requestedCode);
     const startWall = formatShanghaiWallClock(query.startDate);
     const endWall = formatShanghaiWallClock(query.endDate);
@@ -290,7 +299,7 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
         sourceSelection,
         features: query.features ?? [],
         tradableMask: query.tradableMask,
-        securityMetaByCode: query.securityMetaByCode,
+        securityMetaByCode: resolvedSecurityMetaByCode,
         dataWatermark,
       });
 
@@ -326,7 +335,7 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
       raw,
       features: query.features,
       tradableMask: query.tradableMask,
-      securityMetaByCode: query.securityMetaByCode,
+      securityMetaByCode: resolvedSecurityMetaByCode,
       cacheHit: false,
       cacheKey,
       dataWatermark: resolvedWatermark,
@@ -376,6 +385,7 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
     const matched = await this.resolveMatchedSecurities(
       resolution.entries,
       resolution.canonicalCodes,
+      false,
     );
     if (matched.length === 0) {
       return new Map();
@@ -462,11 +472,101 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
     }
   }
 
+  private parseDbSecurityMeta(
+    rawListDate: unknown,
+    rawTrackGroup: unknown,
+    rawAssetClass: unknown,
+    rawThemeGroup: unknown,
+  ): PanelSecurityMetadata | undefined {
+    const listDate =
+      typeof rawListDate === 'string' && rawListDate.trim().length > 0
+        ? rawListDate.trim()
+        : undefined;
+    const trackGroup =
+      typeof rawTrackGroup === 'string' && rawTrackGroup.trim().length > 0
+        ? rawTrackGroup.trim()
+        : undefined;
+    let assetClass: PanelAssetClass | undefined;
+    if (typeof rawAssetClass === 'string') {
+      const trimmed = rawAssetClass.trim();
+      if (trimmed.length > 0) {
+        if (!PANEL_ASSET_CLASS_SET.has(trimmed)) {
+          throw new TypeError(`Unknown etf_metadata.asset_class "${trimmed}"`);
+        }
+        assetClass = trimmed as PanelAssetClass;
+      }
+    }
+    const themeGroup =
+      typeof rawThemeGroup === 'string' && rawThemeGroup.trim().length > 0
+        ? rawThemeGroup.trim()
+        : undefined;
+
+    if (
+      listDate === undefined &&
+      trackGroup === undefined &&
+      assetClass === undefined &&
+      themeGroup === undefined
+    ) {
+      return undefined;
+    }
+
+    return {
+      ...(listDate !== undefined ? { listDate } : {}),
+      ...(trackGroup !== undefined ? { trackGroup } : {}),
+      ...(assetClass !== undefined ? { assetClass } : {}),
+      ...(themeGroup !== undefined ? { themeGroup } : {}),
+    };
+  }
+
+  private mergeSecurityMetadata(
+    matched: readonly MatchedSecurity[],
+    callerMeta?: ReadonlyMap<string, PanelSecurityMetadata>,
+  ): ReadonlyMap<string, PanelSecurityMetadata> | undefined {
+    const merged = new Map<string, PanelSecurityMetadata>();
+
+    for (const sec of matched) {
+      const db = sec.dbMeta;
+      const caller = callerMeta?.get(sec.requestedCode);
+      const listDate = caller?.listDate ?? db?.listDate;
+      const trackGroup = caller?.trackGroup ?? db?.trackGroup;
+      const assetClass = caller?.assetClass ?? db?.assetClass;
+      const themeGroup = caller?.themeGroup ?? db?.themeGroup;
+
+      if (
+        listDate !== undefined ||
+        trackGroup !== undefined ||
+        assetClass !== undefined ||
+        themeGroup !== undefined
+      ) {
+        merged.set(sec.requestedCode, {
+          ...(listDate !== undefined ? { listDate } : {}),
+          ...(trackGroup !== undefined ? { trackGroup } : {}),
+          ...(assetClass !== undefined ? { assetClass } : {}),
+          ...(themeGroup !== undefined ? { themeGroup } : {}),
+        });
+      }
+    }
+
+    if (callerMeta) {
+      for (const [code, meta] of callerMeta.entries()) {
+        if (!merged.has(code)) {
+          merged.set(code, meta);
+        }
+      }
+    }
+
+    return merged.size > 0 ? merged : undefined;
+  }
+
   private async resolveMatchedSecurities(
     entries: readonly { requestedCode: string; canonicalCode: string }[],
     canonicalCodes: readonly string[],
+    includeMetadata: boolean,
   ): Promise<MatchedSecurity[]> {
-    const sql = `${PANEL_SQL_FRAGMENTS.SELECT_SECURITIES_PREFIX}${buildInPlaceholders(canonicalCodes.length)}${PANEL_SQL_FRAGMENTS.SELECT_SECURITIES_SUFFIX}`;
+    const selectPrefix = includeMetadata
+      ? PANEL_SQL_FRAGMENTS.SELECT_SECURITIES_WITH_META_PREFIX
+      : PANEL_SQL_FRAGMENTS.SELECT_SECURITIES_PREFIX;
+    const sql = `${selectPrefix}${buildInPlaceholders(canonicalCodes.length)}${PANEL_SQL_FRAGMENTS.SELECT_SECURITIES_SUFFIX}`;
     const rows = await this.executor.queryRows({
       sql,
       values: canonicalCodes,
@@ -474,19 +574,42 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
     });
 
     const idByCanonical = new Map<string, number>();
+    const dbMetaByCanonical = new Map<string, PanelSecurityMetadata>();
     for (const row of rows) {
-      idByCanonical.set(String(row[1]), Number(row[0]));
+      const [
+        rawId,
+        rawCode,
+        rawListDate,
+        rawTrackGroup,
+        rawAssetClass,
+        rawThemeGroup,
+      ] = row;
+      const canonicalCode = String(rawCode);
+      idByCanonical.set(canonicalCode, Number(rawId));
+      if (includeMetadata) {
+        const parsedMeta = this.parseDbSecurityMeta(
+          rawListDate,
+          rawTrackGroup,
+          rawAssetClass,
+          rawThemeGroup,
+        );
+        if (parsedMeta) {
+          dbMetaByCanonical.set(canonicalCode, parsedMeta);
+        }
+      }
     }
 
     const matched: MatchedSecurity[] = [];
     for (const entry of entries) {
       const securityId = idByCanonical.get(entry.canonicalCode);
       if (securityId !== undefined) {
+        const dbMeta = dbMetaByCanonical.get(entry.canonicalCode);
         matched.push({
           securityId,
           secIdx: matched.length,
           requestedCode: entry.requestedCode,
           canonicalCode: entry.canonicalCode,
+          ...(dbMeta ? { dbMeta } : {}),
         });
       }
     }

@@ -1,3 +1,4 @@
+import { EtfAssetClass } from '@app/shared-data';
 import {
   buildPanelDataFrame,
   computePanelFeatures,
@@ -619,6 +620,94 @@ describe('panel-feature.engine', () => {
       expect(() =>
         computeTradableMask(df, { maxSecuritiesPerTrack: 0 }),
       ).toThrow(RangeError);
+      expect(() =>
+        computeTradableMask(df, { allowedAssetClasses: [] }),
+      ).toThrow(RangeError);
+      expect(() =>
+        materializePanelFrame({
+          raw: createEmptyRawColumnarData([]),
+          tradableMask: { allowedAssetClasses: [] },
+        }),
+      ).toThrow(RangeError);
+    });
+
+    it('filters allowedAssetClasses before same-track ranking and accepts both literals and EtfAssetClass', () => {
+      const raw = buildMultiSecurityRaw([
+        {
+          code: '510300.SH',
+          days: [
+            {
+              dayOffset: 0,
+              open: 1,
+              high: 1,
+              low: 1,
+              close: 1,
+              volume: 1000,
+              amount: 900_000_000,
+            },
+          ],
+        },
+        {
+          code: '512880.SH',
+          days: [
+            {
+              dayOffset: 0,
+              open: 1,
+              high: 1,
+              low: 1,
+              close: 1,
+              volume: 1000,
+              amount: 100_000_000,
+            },
+          ],
+        },
+        {
+          code: '511010.SH',
+          days: [
+            {
+              dayOffset: 0,
+              open: 1,
+              high: 1,
+              low: 1,
+              close: 1,
+              volume: 1000,
+              amount: 200_000_000,
+            },
+          ],
+        },
+      ]);
+
+      const meta = new Map<string, PanelSecurityMetadata>([
+        ['510300.SH', { assetClass: 'BROAD_ETF', trackGroup: 'SHARED_TRACK' }],
+        ['512880.SH', { assetClass: 'SECTOR_ETF', trackGroup: 'SHARED_TRACK' }],
+        ['511010.SH', { assetClass: 'BOND_ETF', trackGroup: 'OTHER_TRACK' }],
+      ]);
+
+      const masked = computeTradableMask(
+        buildPanelDataFrame(raw),
+        {
+          minListedTradingDays: 1,
+          avgAmountWindow: 1,
+          minAvgAmount: 50_000_000,
+          maxSecuritiesPerTrack: 1,
+          allowedAssetClasses: [EtfAssetClass.SECTOR_ETF],
+        },
+        meta,
+      );
+
+      const rows = masked.toRecords() as Array<{
+        securityCode: string;
+        tradableMask: boolean;
+      }>;
+      expect(
+        rows.find((r) => r.securityCode === '510300.SH')?.tradableMask,
+      ).toBe(false);
+      expect(
+        rows.find((r) => r.securityCode === '512880.SH')?.tradableMask,
+      ).toBe(true);
+      expect(
+        rows.find((r) => r.securityCode === '511010.SH')?.tradableMask,
+      ).toBe(false);
     });
   });
 

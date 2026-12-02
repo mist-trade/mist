@@ -47,11 +47,14 @@ describe('isEtfSecurity', () => {
     expect(isEtfSecurity('520500.SH')).toBe(true); // 港股通 520 ETF
     expect(isEtfSecurity('520880.SH')).toBe(true); // 520 ETF
     expect(isEtfSecurity('529000')).toBe(true); // 529 ETF
+    expect(isEtfSecurity('530001')).toBe(true); // 530 ETF
+    expect(isEtfSecurity('530060.SH')).toBe(true); // 2026 沪市 530 ETF
+    expect(isEtfSecurity('551800.SH')).toBe(true); // 2026 沪市 551 债券 ETF
     expect(isEtfSecurity('588000')).toBe(true); // 科创 50 ETF
     expect(isEtfSecurity('589000.SH')).toBe(true); // 589 ETF
     expect(isEtfSecurity('159915')).toBe(true); // 创业板 ETF
     expect(isEtfSecurity('500001')).toBe(false);
-    expect(isEtfSecurity('530001')).toBe(false);
+    expect(isEtfSecurity('540001')).toBe(false);
     expect(isEtfSecurity('600519')).toBe(false);
     expect(isEtfSecurity('000001')).toBe(false);
   });
@@ -158,6 +161,14 @@ describe('calculatePriceLimits', () => {
     expect(calculatePriceLimits(1.5, '520880.SH')).toEqual({
       limitUp: 1.65,
       limitDown: 1.35,
+    });
+    expect(calculatePriceLimits(1.015, '530060.SH')).toEqual({
+      limitUp: 1.117,
+      limitDown: 0.914,
+    });
+    expect(calculatePriceLimits(100.125, '551800.SH')).toEqual({
+      limitUp: 110.138,
+      limitDown: 90.113,
     });
   });
 });

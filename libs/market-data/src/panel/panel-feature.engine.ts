@@ -618,29 +618,58 @@ function resolveTrackPlan(
   return { hasExplicitTracks, trackIdxBySecIdx };
 }
 
+function resolveAllowedAssetClassSet(
+  options?: TradableMaskOptions,
+): ReadonlySet<string> | null {
+  if (options?.allowedAssetClasses === undefined) {
+    return null;
+  }
+  if (options.allowedAssetClasses.length === 0) {
+    throw new RangeError('tradableMask.allowedAssetClasses must not be empty');
+  }
+  return new Set<string>(options.allowedAssetClasses);
+}
+
 function buildMaskAuxArrays(
   securityCodes: readonly string[],
   secIdx: Int32Array,
   timestampMs: BigInt64Array,
   trackPlan: ResolvedTrackPlan,
+  options?: TradableMaskOptions,
   securityMetaByCode?: ReadonlyMap<string, PanelSecurityMetadata>,
 ): {
   readonly listDateMs: BigInt64Array;
   readonly tsTrackKey: BigInt64Array | null;
+  readonly assetClassAllowed: Uint8Array | null;
 } {
+  const allowedAssetClassSet = resolveAllowedAssetClassSet(options);
   const rowCount = secIdx.length;
   const listDateMsBySec = new BigInt64Array(securityCodes.length);
+  const allowedBySec = allowedAssetClassSet
+    ? new Uint8Array(securityCodes.length)
+    : null;
   for (let i = 0; i < securityCodes.length; i += 1) {
     const meta = securityMetaByCode?.get(securityCodes[i]);
     listDateMsBySec[i] =
       meta?.listDate !== undefined
         ? parseShanghaiMidnightMs(meta.listDate)
         : PANEL_MASK_SENTINELS.NO_LIST_DATE_MS;
+    if (allowedBySec && allowedAssetClassSet) {
+      allowedBySec[i] =
+        meta?.assetClass !== undefined &&
+        allowedAssetClassSet.has(meta.assetClass)
+          ? 1
+          : 0;
+    }
   }
 
   const listDateMs = new BigInt64Array(rowCount);
+  const assetClassAllowed = allowedBySec ? new Uint8Array(rowCount) : null;
   for (let i = 0; i < rowCount; i += 1) {
     listDateMs[i] = listDateMsBySec[secIdx[i]];
+    if (assetClassAllowed && allowedBySec) {
+      assetClassAllowed[i] = allowedBySec[secIdx[i]];
+    }
   }
 
   let tsTrackKey: BigInt64Array | null = null;
@@ -655,7 +684,7 @@ function buildMaskAuxArrays(
     }
   }
 
-  return { listDateMs, tsTrackKey };
+  return { listDateMs, tsTrackKey, assetClassAllowed };
 }
 
 function appendTradableMaskPipeline(
@@ -720,6 +749,12 @@ function appendTradableMaskPipeline(
     baseTradableExpr = baseTradableExpr
       .and(pl.col(PANEL_COLUMNS.VOLUME).gt(PANEL_MASK_SENTINELS.ZERO_FLOAT))
       .and(pl.col(PANEL_COLUMNS.AMOUNT).gt(PANEL_MASK_SENTINELS.ZERO_FLOAT));
+  }
+
+  if (options?.allowedAssetClasses !== undefined) {
+    baseTradableExpr = baseTradableExpr.and(
+      pl.col(PANEL_INTERNAL_COLUMNS.ASSET_CLASS_ALLOWED),
+    );
   }
 
   const withBase = withStats.withColumns(
@@ -850,15 +885,34 @@ export function computeTradableMask(
     secIdx,
     timestampMs,
     trackPlan,
+    options,
     securityMetaByCode,
   );
 
   const extraSeries: pl.Series[] = [
-    pl.Series(PANEL_INTERNAL_COLUMNS.LIST_DATE_MS, aux.listDateMs),
+    pl.Series(
+      PANEL_INTERNAL_COLUMNS.LIST_DATE_MS,
+      aux.listDateMs.length === 0 ? [] : aux.listDateMs,
+      pl.Int64,
+    ),
   ];
   if (aux.tsTrackKey !== null) {
     extraSeries.push(
-      pl.Series(PANEL_INTERNAL_COLUMNS.TS_TRACK_KEY, aux.tsTrackKey),
+      pl.Series(
+        PANEL_INTERNAL_COLUMNS.TS_TRACK_KEY,
+        aux.tsTrackKey.length === 0 ? [] : aux.tsTrackKey,
+        pl.Int64,
+      ),
+    );
+  }
+  if (aux.assetClassAllowed !== null) {
+    extraSeries.push(
+      aux.assetClassAllowed.length === 0
+        ? pl.Series(PANEL_INTERNAL_COLUMNS.ASSET_CLASS_ALLOWED, [], pl.Bool)
+        : typedSeries(
+            PANEL_INTERNAL_COLUMNS.ASSET_CLASS_ALLOWED,
+            aux.assetClassAllowed,
+          ).cast(pl.Bool),
     );
   }
   const dfPrepared = dfWithSecIdx.withColumns(...extraSeries);
@@ -977,6 +1031,7 @@ export function materializePanelFrame(
     raw.secIdx,
     raw.timestampMs,
     trackPlan,
+    tradableMask,
     securityMetaByCode,
   );
 
@@ -995,6 +1050,16 @@ export function materializePanelFrame(
         raw.rowCount === 0 ? [] : aux.tsTrackKey,
         pl.Int64,
       ),
+    );
+  }
+  if (aux.assetClassAllowed !== null) {
+    auxSeries.push(
+      raw.rowCount === 0
+        ? pl.Series(PANEL_INTERNAL_COLUMNS.ASSET_CLASS_ALLOWED, [], pl.Bool)
+        : typedSeries(
+            PANEL_INTERNAL_COLUMNS.ASSET_CLASS_ALLOWED,
+            aux.assetClassAllowed,
+          ).cast(pl.Bool),
     );
   }
   const dfWithAux = baseDf.withColumns(...auxSeries);
