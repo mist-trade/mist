@@ -6,3 +6,4 @@ export * from './entry-mfe-evaluator';
 export * from './exit-state-machine';
 export * from './single-asset-backtester';
 export * from './ablation-and-validation';
+export * from './attribution';

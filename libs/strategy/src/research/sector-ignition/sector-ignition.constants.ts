@@ -1,7 +1,11 @@
 import type {
   EntryRuleConfig,
   ExitConfig,
+  ExitReasonBucket,
   ForwardHorizonDays,
+  RegimeComparisonConfigId,
+  RegimeSegmentId,
+  RegimeSliceKind,
   ResearchPanelFeatureSpec,
 } from './sector-ignition.types';
 
@@ -611,3 +615,197 @@ export const V1_DAILY_DEGRADATIONS: readonly string[] = [
   'Test MySQL contains 0 rows of period=5 bars; V1 validation executes purely on daily bars with next-day open fills (no intraday 5m stop penetration).',
   'Day-1 09:30-09:45 gap-down observation window and 5m confirmation bar rules are verified offline via unit tests and LocalFixturePanelDataAdapter.loadIntradayBars.',
 ];
+
+export const ATTRIBUTION_SCHEMA_VERSION =
+  'sector_ignition_attribution_v1' as const;
+
+export const S3_REGIME_GATE_MODES = Object.freeze({
+  ALWAYS: 'ALWAYS',
+  NON_BULL_ONLY: 'NON_BULL_ONLY',
+} as const);
+
+export const BINARY_MARKET_REGIMES = Object.freeze({
+  BULL: 'BULL',
+  NON_BULL: 'NON_BULL',
+} as const);
+
+export const RAW_MARKET_REGIME_LABELS = Object.freeze({
+  BULL: 'BULL',
+  POST_BULL_OSCILLATION: 'POST_BULL_OSCILLATION',
+  BEAR: 'BEAR',
+  POST_BEAR_OSCILLATION: 'POST_BEAR_OSCILLATION',
+  NEUTRAL: 'NEUTRAL',
+} as const);
+
+export const EXIT_REASON_BUCKETS = Object.freeze({
+  S1_STOP: 'S1_STOP',
+  S1_TIME_STOP: 'S1_TIME_STOP',
+  S2_TRAIL: 'S2_TRAIL',
+  S3_TRACK_A: 'S3_TRACK_A',
+  S3_TRACK_B: 'S3_TRACK_B',
+  OTHER: 'OTHER',
+} as const);
+
+export const CANONICAL_EXIT_REASON_BUCKETS: readonly ExitReasonBucket[] =
+  Object.freeze([
+    EXIT_REASON_BUCKETS.S1_STOP,
+    EXIT_REASON_BUCKETS.S1_TIME_STOP,
+    EXIT_REASON_BUCKETS.S2_TRAIL,
+    EXIT_REASON_BUCKETS.S3_TRACK_A,
+    EXIT_REASON_BUCKETS.S3_TRACK_B,
+  ]);
+
+export const EXIT_REASON_TO_BUCKET_MAP: Readonly<
+  Record<string, ExitReasonBucket>
+> = Object.freeze({
+  S1_INTRADAY_GAP_STOP: EXIT_REASON_BUCKETS.S1_STOP,
+  S1_INTRADAY_TOUCH_STOP: EXIT_REASON_BUCKETS.S1_STOP,
+  S1_CLOSE_STOP: EXIT_REASON_BUCKETS.S1_STOP,
+  S1_TIME_STOP: EXIT_REASON_BUCKETS.S1_TIME_STOP,
+  S2_INTRADAY_GAP_STOP: EXIT_REASON_BUCKETS.S2_TRAIL,
+  S2_INTRADAY_TOUCH_STOP: EXIT_REASON_BUCKETS.S2_TRAIL,
+  S2_CLOSE_STOP: EXIT_REASON_BUCKETS.S2_TRAIL,
+  S2_EMA_BREAK: EXIT_REASON_BUCKETS.S2_TRAIL,
+  S3_TRACK_A_HALF: EXIT_REASON_BUCKETS.S3_TRACK_A,
+  S3_TRACK_A_FULL: EXIT_REASON_BUCKETS.S3_TRACK_A,
+  S3_TRACK_A_FULL_LOT_UPGRADE: EXIT_REASON_BUCKETS.S3_TRACK_A,
+  S3_INTRADAY_GAP_STOP: EXIT_REASON_BUCKETS.S3_TRACK_B,
+  S3_INTRADAY_TOUCH_STOP: EXIT_REASON_BUCKETS.S3_TRACK_B,
+  S3_CLOSE_STOP: EXIT_REASON_BUCKETS.S3_TRACK_B,
+});
+
+export const ATTRIBUTION_PARTITION_LABELS = Object.freeze({
+  IS: 'IS (80% Tracks)',
+  TEMPORAL_OOS: 'Temporal OOS (All Tracks)',
+  HOLDOUT_OOS: 'Holdout OOS (20% Tracks)',
+} as const);
+
+export const ATTRIBUTION_SEGMENT_IDS = Object.freeze({
+  IS_2019_2021: 'IS_2019_2021',
+  IS_2022_2024: 'IS_2022_2024',
+  HOLDOUT_OOS: 'HOLDOUT_OOS',
+  TEMPORAL_OOS: 'TEMPORAL_OOS',
+} as const);
+
+export const ATTRIBUTION_SEGMENT_ORDER: readonly RegimeSegmentId[] =
+  Object.freeze([
+    ATTRIBUTION_SEGMENT_IDS.IS_2019_2021,
+    ATTRIBUTION_SEGMENT_IDS.IS_2022_2024,
+    ATTRIBUTION_SEGMENT_IDS.HOLDOUT_OOS,
+    ATTRIBUTION_SEGMENT_IDS.TEMPORAL_OOS,
+  ]);
+
+export const ATTRIBUTION_SEGMENT_BOUNDS = Object.freeze({
+  IS_2019_2021: Object.freeze({
+    startDate: '2019-01-01',
+    endDate: '2021-12-31',
+    label: 'IS 2019-2021 (Bull)',
+  }),
+  IS_2022_2024: Object.freeze({
+    startDate: '2022-01-01',
+    endDate: '2024-12-31',
+    label: 'IS 2022-2024 (Bear/Range)',
+  }),
+  HOLDOUT_OOS: Object.freeze({
+    label: 'Holdout OOS (20% Tracks)',
+  }),
+  TEMPORAL_OOS: Object.freeze({
+    label: 'Temporal OOS (2025-2026)',
+  }),
+} as const);
+
+export const REGIME_SLICE_KINDS = Object.freeze({
+  ALL: 'ALL',
+  BULL: 'BULL',
+  NON_BULL: 'NON_BULL',
+} as const);
+
+export const REGIME_SLICE_ORDER: readonly RegimeSliceKind[] = Object.freeze([
+  REGIME_SLICE_KINDS.ALL,
+  REGIME_SLICE_KINDS.BULL,
+  REGIME_SLICE_KINDS.NON_BULL,
+]);
+
+export const REGIME_COMPARISON_CONFIG_IDS = Object.freeze({
+  V14_COOLDOWN_5D: 'V14_COOLDOWN_5D',
+  V10_S3_OFF: 'V10_S3_OFF',
+  V14_S3_OFF: 'V14_S3_OFF',
+  V14_REGIME_SWITCH: 'V14_REGIME_SWITCH',
+} as const);
+
+export const REGIME_COMPARISON_CONFIG_ORDER: readonly RegimeComparisonConfigId[] =
+  Object.freeze([
+    REGIME_COMPARISON_CONFIG_IDS.V14_COOLDOWN_5D,
+    REGIME_COMPARISON_CONFIG_IDS.V10_S3_OFF,
+    REGIME_COMPARISON_CONFIG_IDS.V14_S3_OFF,
+    REGIME_COMPARISON_CONFIG_IDS.V14_REGIME_SWITCH,
+  ]);
+
+export const ATTRIBUTION_COOLDOWN_5D = 5;
+
+export const V14_COOLDOWN_5D_CONFIG: ExitConfig = Object.freeze({
+  ...EXIT_BASELINE_CONFIG,
+  variantId: REGIME_COMPARISON_CONFIG_IDS.V14_COOLDOWN_5D,
+  cooldownTradingDays: ATTRIBUTION_COOLDOWN_5D,
+});
+
+export const V10_S3_OFF_CONFIG: ExitConfig = Object.freeze({
+  ...EXIT_BASELINE_CONFIG,
+  variantId: REGIME_COMPARISON_CONFIG_IDS.V10_S3_OFF,
+  enableS3: false,
+  cooldownTradingDays: 0,
+});
+
+export const V14_S3_OFF_CONFIG: ExitConfig = Object.freeze({
+  ...EXIT_BASELINE_CONFIG,
+  variantId: REGIME_COMPARISON_CONFIG_IDS.V14_S3_OFF,
+  enableS3: false,
+  cooldownTradingDays: ATTRIBUTION_COOLDOWN_5D,
+});
+
+export const V14_REGIME_SWITCH_CONFIG: ExitConfig = Object.freeze({
+  ...EXIT_BASELINE_CONFIG,
+  variantId: REGIME_COMPARISON_CONFIG_IDS.V14_REGIME_SWITCH,
+  cooldownTradingDays: ATTRIBUTION_COOLDOWN_5D,
+  s3RegimeGateMode: S3_REGIME_GATE_MODES.NON_BULL_ONLY,
+});
+
+export const REGIME_COMPARISON_CONFIG_BY_ID: Readonly<
+  Record<RegimeComparisonConfigId, ExitConfig>
+> = Object.freeze({
+  V14_COOLDOWN_5D: V14_COOLDOWN_5D_CONFIG,
+  V10_S3_OFF: V10_S3_OFF_CONFIG,
+  V14_S3_OFF: V14_S3_OFF_CONFIG,
+  V14_REGIME_SWITCH: V14_REGIME_SWITCH_CONFIG,
+});
+
+export const SYMMETRY_MIN_TRADES_PER_SLICE = 20;
+
+export const SYMMETRY_VERDICTS = Object.freeze({
+  SYMMETRIC_SUPPORTED: 'SYMMETRIC_SUPPORTED',
+  FALSIFIED_IS_OOS_DIVERGENCE: 'FALSIFIED_IS_OOS_DIVERGENCE',
+  INCONCLUSIVE_INSUFFICIENT_SAMPLES: 'INCONCLUSIVE_INSUFFICIENT_SAMPLES',
+} as const);
+
+export const SYMMETRY_CHECK_IDS = Object.freeze({
+  IS_BULL_SYMMETRY: 'IS_BULL_SYMMETRY',
+  TEMPORAL_OOS_BULL_SYMMETRY: 'TEMPORAL_OOS_BULL_SYMMETRY',
+  HOLDOUT_OOS_BULL_SYMMETRY: 'HOLDOUT_OOS_BULL_SYMMETRY',
+  IS_NON_BULL_S3_RETENTION: 'IS_NON_BULL_S3_RETENTION',
+} as const);
+
+export const REGIME_DEFAULT_PROXY_CODE = '510300.SH';
+export const REGIME_DEFAULT_START_DATE = '2009-01-01';
+export const REGIME_MAX_WINDOW_BARS = 2500;
+export const REGIME_PLUGIN_ID = 'plugin.regime.shanghai-index';
+export const REGIME_CACHE_SCHEMA_VERSION = 'sector_ignition_regime_cache_v1';
+export const REGIME_DEFAULT_CACHE_SUBDIR = 'mist-regime-cache';
+export const REGIME_LOAD_STATUSES = Object.freeze({
+  LOADED_LIVE: 'LOADED_LIVE',
+  LOADED_CACHE: 'LOADED_CACHE',
+  LOADED_JSON: 'LOADED_JSON',
+  SKIPPED_BY_FLAG: 'SKIPPED_BY_FLAG',
+  DEGRADED_PLUGIN_UNAVAILABLE: 'DEGRADED_PLUGIN_UNAVAILABLE',
+  DEGRADED_PROXY_MISSING: 'DEGRADED_PROXY_MISSING',
+  DEGRADED_ERROR: 'DEGRADED_ERROR',
+} as const);

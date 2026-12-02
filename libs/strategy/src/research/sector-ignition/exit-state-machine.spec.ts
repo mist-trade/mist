@@ -498,4 +498,158 @@ describe('SI-05 exit-state-machine', () => {
       expect(b2.reason).toBe('INTRADAY_5M_STOP_CONFIRM');
     });
   });
+
+  describe('s3RegimeGateMode NON_BULL_ONLY causal EOD gating', () => {
+    const regimeGatedConfig: ExitConfig = {
+      ...EXIT_BASELINE_CONFIG,
+      s3RegimeGateMode: 'NON_BULL_ONLY',
+    };
+
+    it('blocks new S3 promotion on BULL day (promoting S1 -> S2 with wide chandelier) and allows S3 on NON_BULL or missing regime (fail-closed)', () => {
+      const anchor = makeAnchor(); // anchor=1.00, atr0=0.04 => S2=1.048, S3=1.14
+      const s1 = createInitialExitState(anchor, regimeGatedConfig);
+
+      const climaxBar = makeBar({
+        open: 1.05,
+        high: 1.16,
+        low: 1.04,
+        close: 1.15,
+        atr20: 0.04,
+        prevLow: 1.03,
+        volume: 900_000,
+        prevAvgVol20: 800_000,
+        clv: 0.85,
+      });
+
+      // BULL day: S1 promotes to S2 (not S3) and uses wide S2 chandelier (1.16 - 2.2*0.04 = 1.072)
+      const bullEod = evaluateDailyEodExit({
+        state: s1,
+        anchor,
+        config: regimeGatedConfig,
+        isFillDay: false,
+        bar: climaxBar,
+        marketRegime: 'BULL',
+      });
+      expect(bullEod.nextState.currentStage).toBe('S2');
+      expect(bullEod.nextState.unifiedStopPriceLi).toBe(yuanToLi(1.072));
+
+      // Next day still BULL: S2 remains S2 (does NOT jump to S3)
+      const bullStayS2 = evaluateDailyEodExit({
+        state: bullEod.nextState,
+        anchor,
+        config: regimeGatedConfig,
+        isFillDay: false,
+        bar: makeBar({
+          open: 1.15,
+          high: 1.18,
+          low: 1.14,
+          close: 1.17,
+          atr20: 0.04,
+          prevLow: 1.1,
+          closeLag3: 0.99,
+          closeLag5: 0.98,
+        }),
+        marketRegime: 'BULL',
+      });
+      expect(bullStayS2.nextState.currentStage).toBe('S2');
+
+      // Mid-trade BULL -> NON_BULL transition: S2 promotes one-way to S3 and tightens stop
+      const nonBullPromote = evaluateDailyEodExit({
+        state: bullStayS2.nextState,
+        anchor,
+        config: regimeGatedConfig,
+        isFillDay: false,
+        bar: makeBar({
+          open: 1.16,
+          high: 1.18,
+          low: 1.15,
+          close: 1.17,
+          atr20: 0.04,
+          prevLow: 1.14,
+          closeLag3: 0.99,
+          closeLag5: 0.98,
+        }),
+        marketRegime: 'NON_BULL',
+      });
+      expect(nonBullPromote.nextState.currentStage).toBe('S3');
+      // S3 trail: max(1.18 - 0.9*0.04 = 1.144, prevLow=1.14) = 1.144
+      expect(nonBullPromote.nextState.unifiedStopPriceLi).toBe(yuanToLi(1.144));
+
+      // Missing marketRegime under NON_BULL_ONLY fails closed to NON_BULL (S3 enabled)
+      const missingRegimeEod = evaluateDailyEodExit({
+        state: s1,
+        anchor,
+        config: regimeGatedConfig,
+        isFillDay: false,
+        bar: climaxBar,
+      });
+      expect(missingRegimeEod.nextState.currentStage).toBe('S3');
+      expect(missingRegimeEod.nextState.unifiedStopPriceLi).toBe(
+        yuanToLi(1.124),
+      );
+    });
+
+    it('keeps already-S3 positions one-way locked without downgrade when regime switches NON_BULL -> BULL', () => {
+      const anchor = makeAnchor();
+      const s1 = createInitialExitState(anchor, regimeGatedConfig);
+
+      // Day 1 (NON_BULL): enters S3
+      const enteredS3 = evaluateDailyEodExit({
+        state: s1,
+        anchor,
+        config: regimeGatedConfig,
+        isFillDay: false,
+        bar: makeBar({
+          open: 1.05,
+          high: 1.16,
+          low: 1.04,
+          close: 1.15,
+          atr20: 0.04,
+          prevLow: 1.03,
+          volume: 900_000,
+          prevAvgVol20: 800_000,
+          clv: 0.85,
+        }),
+        marketRegime: 'NON_BULL',
+      });
+      expect(enteredS3.nextState.currentStage).toBe('S3');
+
+      // Day 2 (BULL): MUST remain S3 (never downgrade to S2) and monotonic stop >= prior
+      const bullAfterS3 = evaluateDailyEodExit({
+        state: enteredS3.nextState,
+        anchor,
+        config: regimeGatedConfig,
+        isFillDay: false,
+        bar: makeBar({
+          open: 1.15,
+          high: 1.155,
+          low: 1.13,
+          close: 1.14,
+          atr20: 0.05,
+          prevLow: 1.04,
+          closeLag3: 1.15,
+          closeLag5: 1.15,
+          ema12: 1.14,
+        }),
+        marketRegime: 'BULL',
+      });
+      expect(bullAfterS3.nextState.currentStage).toBe('S3');
+      expect(bullAfterS3.nextState.unifiedStopPriceLi).toBeGreaterThanOrEqual(
+        enteredS3.nextState.unifiedStopPriceLi,
+      );
+
+      // Intraday stop trigger strictly uses frozen S3 stage & stop regardless of regime
+      const stopRes = evaluateDailyStopTrigger({
+        state: bullAfterS3.nextState,
+        config: regimeGatedConfig,
+        openLi: yuanToLi(1.13),
+        lowLi: yuanToLi(1.1),
+        sellableShares: 1000,
+        limitDownBlocked: false,
+        slippageRatio: 0,
+      });
+      expect(stopRes.triggered).toBe(true);
+      expect(stopRes.reason).toBe('S3_INTRADAY_TOUCH_STOP');
+    });
+  });
 });

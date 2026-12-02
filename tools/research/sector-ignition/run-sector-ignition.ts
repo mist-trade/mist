@@ -16,6 +16,7 @@ import {
   PHASE2_STUDY_GRID,
   runPhase2EntryStudy,
   runPhase3ExitAblation,
+  runPhase3ReadOnlyAttribution,
   SECTOR_IGNITION_AVG_AMOUNT_WINDOW,
   SECTOR_IGNITION_DEFAULT_END,
   SECTOR_IGNITION_DEFAULT_IN_SAMPLE_END,
@@ -31,11 +32,14 @@ import {
   SECTOR_IGNITION_REQUIRED_FEATURE_ALIASES,
   SECTOR_IGNITION_WARMUP_CALENDAR_DAYS,
   V1_DAILY_DEGRADATIONS,
+  type DailySecuritySeries,
   type EntryRuleConfig,
   type Phase2EntryStudyResult,
   type Phase3AblationAndValidationResult,
+  type Phase3AttributionReport,
   type SectorSecurityMeta,
 } from '../../../libs/strategy/src/research/sector-ignition';
+import { loadMarketRegimeByDate } from './regime-loader';
 import { renderSectorIgnitionReport } from './report-renderer';
 
 const FLAG_PHASE = 'phase';
@@ -49,6 +53,10 @@ const FLAG_CACHE = '--cache';
 const FLAG_OUT_DIR = 'out-dir';
 const FLAG_FIXTURE_DIR = 'fixture-dir';
 const FLAG_ENTRY_VARIANT = 'entry-variant';
+const FLAG_REGIME_PROXY = 'regime-proxy';
+const FLAG_REGIME_JSON = 'regime-json';
+const FLAG_NO_REGIME = '--no-regime';
+const FLAG_REGIME_CACHE_DIR = 'regime-cache-dir';
 
 const MS_PER_SECOND = 1000;
 const TIMING_DECIMALS = 2;
@@ -60,9 +68,11 @@ const PHASE_FULL = 'full';
 const DEFAULT_OUT_DIR = '/tmp/mist-sector-ignition-report';
 const FILE_PHASE2_JSON = 'phase2-entry-mfe.json';
 const FILE_PHASE3_JSON = 'phase3-exit-ablation.json';
+const FILE_ATTRIBUTION_JSON = 'phase3-attribution.json';
 const FILE_REPORT_MD = 'sector-ignition-report.md';
 const FILE_FIXTURE_DAILY_JSON = 'daily.json';
 const FILE_FIXTURE_META_JSON = 'etf_metadata.json';
+const SKIPPED_LABEL = 'SKIPPED';
 
 const ENV_MYSQL_HOST = 'mysql_server_host';
 const ENV_MYSQL_PORT = 'mysql_server_port';
@@ -103,6 +113,10 @@ interface CliOptions {
   readonly outDir: string;
   readonly fixtureDir?: string;
   readonly entryVariantId?: string;
+  readonly regimeProxy?: string;
+  readonly regimeJsonPath?: string;
+  readonly noRegime: boolean;
+  readonly regimeCacheDir?: string;
 }
 
 interface EtfMetadataRow {
@@ -193,6 +207,22 @@ function parseCliArgs(argv: readonly string[]): CliOptions {
     entryVariantRaw !== undefined && entryVariantRaw.trim().length > 0
       ? entryVariantRaw.trim()
       : undefined;
+  const regimeProxyRaw = getArgValue(argv, FLAG_REGIME_PROXY);
+  const regimeProxy =
+    regimeProxyRaw !== undefined && regimeProxyRaw.trim().length > 0
+      ? regimeProxyRaw.trim()
+      : undefined;
+  const regimeJsonRaw = getArgValue(argv, FLAG_REGIME_JSON);
+  const regimeJsonPath =
+    regimeJsonRaw !== undefined && regimeJsonRaw.trim().length > 0
+      ? path.resolve(regimeJsonRaw.trim())
+      : undefined;
+  const noRegime = argv.includes(FLAG_NO_REGIME);
+  const regimeCacheDirRaw = getArgValue(argv, FLAG_REGIME_CACHE_DIR);
+  const regimeCacheDir =
+    regimeCacheDirRaw !== undefined && regimeCacheDirRaw.trim().length > 0
+      ? path.resolve(regimeCacheDirRaw.trim())
+      : undefined;
 
   return {
     phase,
@@ -206,7 +236,28 @@ function parseCliArgs(argv: readonly string[]): CliOptions {
     outDir,
     fixtureDir,
     entryVariantId,
+    regimeProxy,
+    regimeJsonPath,
+    noRegime,
+    regimeCacheDir,
   };
+}
+
+function collectTradingCalendar(
+  seriesList: readonly DailySecuritySeries[],
+  startDate: string,
+  endDate: string,
+): string[] {
+  const days = new Set<string>();
+  for (const s of seriesList) {
+    for (let i = 0; i < s.tradingDays.length; i += 1) {
+      const d = s.tradingDays[i];
+      if (d >= startDate && d <= endDate) {
+        days.add(d);
+      }
+    }
+  }
+  return Array.from(days).sort();
 }
 
 function resolveLockedEntryVariant(variantId: string): EntryRuleConfig {
@@ -433,6 +484,7 @@ async function runCli(): Promise<void> {
     }
 
     let phase3Result: Phase3AblationAndValidationResult | undefined;
+    let attributionResult: Phase3AttributionReport | undefined;
     if (
       options.phase === PHASE_PHASE3 ||
       options.phase === PHASE_FULL ||
@@ -449,6 +501,41 @@ async function runCli(): Promise<void> {
       });
       console.log(
         `[sector-ignition] Timing Phase 3=${formatElapsedSeconds(tPhase3)} (winner=${phase3Result.winningExitConfig.variantId}, verdict=${phase3Result.goNoGo.verdict})`,
+      );
+
+      const tRegime = Date.now();
+      const tradingCalendar = collectTradingCalendar(
+        seriesList,
+        options.startDate,
+        options.endDate,
+      );
+      const regimeLoaded = await loadMarketRegimeByDate({
+        adapter,
+        tradingCalendar,
+        evalStartDate: options.startDate,
+        evalEndDate: options.endDate,
+        proxyCode: options.regimeProxy,
+        regimeJsonPath: options.regimeJsonPath,
+        noRegime: options.noRegime,
+        cacheEnabled: options.cacheEnabled,
+        regimeCacheDir: options.regimeCacheDir,
+      });
+      console.log(
+        `[sector-ignition] Timing loadRegime=${formatElapsedSeconds(tRegime)} (status=${regimeLoaded.meta.status}, proxy=${regimeLoaded.meta.proxyCode}, cacheHit=${regimeLoaded.meta.cacheHit}, cacheLookupMs=${regimeLoaded.meta.cacheLookupMs}ms)`,
+      );
+
+      const tAttribution = Date.now();
+      attributionResult = runPhase3ReadOnlyAttribution(
+        seriesList,
+        phase3Result,
+        {
+          slippageRatio: options.slippageRatio,
+          marketRegimeByDate: regimeLoaded.regimeByDate,
+          regimeMeta: regimeLoaded.meta,
+        },
+      );
+      console.log(
+        `[sector-ignition] Timing phase3Attribution=${formatElapsedSeconds(tAttribution)} (annualRows=${attributionResult.annualPerformance.length}, otherBucket=${attributionResult.otherBucketTotalCount}, verdict=${attributionResult.symmetryFalsification?.verdict ?? SKIPPED_LABEL})`,
       );
     }
 
@@ -471,6 +558,13 @@ async function runCli(): Promise<void> {
         UTF8_ENCODING,
       );
     }
+    if (attributionResult !== undefined) {
+      fs.writeFileSync(
+        path.join(options.outDir, FILE_ATTRIBUTION_JSON),
+        JSON.stringify(attributionResult, null, JSON_INDENT),
+        UTF8_ENCODING,
+      );
+    }
 
     const reportMd = renderSectorIgnitionReport({
       generatedAtIso: new Date().toISOString(),
@@ -486,6 +580,7 @@ async function runCli(): Promise<void> {
       maxPerTrack: options.maxPerTrack,
       phase2: phase2Result,
       phase3: phase3Result,
+      attribution: attributionResult,
     });
 
     fs.writeFileSync(

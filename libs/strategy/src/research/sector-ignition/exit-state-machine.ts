@@ -4,6 +4,7 @@ import { applySlippageLi } from '../../trading/fees';
 import { applyRatioLi, yuanToLi, type Li } from '../../trading/money';
 import { buildInitialDefensePriceLi } from './entry-rules';
 import {
+  BINARY_MARKET_REGIMES,
   EXIT_INTRADAY_5M_GAP_WINDOW_END_MIN,
   EXIT_INTRADAY_5M_GAP_WINDOW_START_MIN,
   EXIT_S2_FLOOR_ATR_OFFSET,
@@ -14,9 +15,11 @@ import {
   EXIT_S3_TRACK_A_MAX_BODY_ATR,
   EXIT_S3_TRACK_A_MAX_CLOSE_ABOVE_OPEN_ATR,
   EXIT_S3_TRACK_A_MAX_CLV,
+  S3_REGIME_GATE_MODES,
   SECTOR_IGNITION_DEFAULT_SLIPPAGE_RATIO,
 } from './sector-ignition.constants';
 import type {
+  BinaryMarketRegime,
   DailyEodExitResult,
   DailyStopTriggerResult,
   ExitConfig,
@@ -102,6 +105,7 @@ export interface DailyEodExitInput {
   readonly config: ExitConfig;
   readonly isFillDay: boolean;
   readonly bar: DailyEodBarInput;
+  readonly marketRegime?: BinaryMarketRegime;
 }
 
 export interface Intraday5mBarInput {
@@ -308,9 +312,9 @@ function evaluateS3Promotion(
   signalAnchorPriceLi: Li,
   atr0Li: Li,
   atr20: number,
-  config: ExitConfig,
+  effectiveEnableS3: boolean,
 ): boolean {
-  if (!config.enableS3 || atr20 <= 0) {
+  if (!effectiveEnableS3 || atr20 <= 0) {
     return false;
   }
   const lag3Hit =
@@ -403,13 +407,19 @@ export function evaluateDailyEodExit(
     typeof anchor.atr0Li === 'bigint' ? anchor.atr0Li : BigInt(anchor.atr0Li);
   const atr20 = isFinitePositiveNumber(bar.atr20) ? bar.atr20 : 0;
 
+  const s3GateMode = config.s3RegimeGateMode ?? S3_REGIME_GATE_MODES.ALWAYS;
+  const effectiveEnableS3 =
+    config.enableS3 &&
+    (s3GateMode === S3_REGIME_GATE_MODES.ALWAYS ||
+      input.marketRegime !== BINARY_MARKET_REGIMES.BULL);
+
   const s3Triggered = evaluateS3Promotion(
     bar,
     closeLi,
     signalAnchorPriceLi,
     atr0Li,
     atr20,
-    config,
+    effectiveEnableS3,
   );
   const s2Triggered =
     closeLi - signalAnchorPriceLi >= applyRatioLi(atr0Li, config.s2PromoteAtr);
