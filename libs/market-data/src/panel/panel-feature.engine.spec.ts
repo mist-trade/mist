@@ -4,6 +4,7 @@ import {
   computePanelFeatures,
   computeTradableMask,
   createEmptyRawColumnarData,
+  createPanelFrame,
   materializePanelFrame,
   parseShanghaiMidnightMs,
   type PanelRawColumnarData,
@@ -82,6 +83,62 @@ function buildMultiSecurityRaw(
     adjFactor,
     isSuspended,
   };
+}
+
+function expectTypedViewsEqual(
+  actual: ReturnType<
+    ReturnType<typeof materializePanelFrame>['toTypedColumns']
+  >,
+  expected: ReturnType<
+    ReturnType<typeof materializePanelFrame>['toTypedColumns']
+  >,
+): void {
+  expect(actual.rowCount).toBe(expected.rowCount);
+  expect(actual.securityCodes).toEqual(expected.securityCodes);
+  expect(Array.from(actual.timestampMs)).toEqual(
+    Array.from(expected.timestampMs),
+  );
+  expect(Array.from(actual.secIdx)).toEqual(Array.from(expected.secIdx));
+  expect(Array.from(actual.securityRunStarts)).toEqual(
+    Array.from(expected.securityRunStarts),
+  );
+  expect(Array.from(actual.securityRunLengths)).toEqual(
+    Array.from(expected.securityRunLengths),
+  );
+  expect(Array.from(actual.securityRunSecIdx)).toEqual(
+    Array.from(expected.securityRunSecIdx),
+  );
+  expect(Array.from(actual.open)).toEqual(Array.from(expected.open));
+  expect(Array.from(actual.high)).toEqual(Array.from(expected.high));
+  expect(Array.from(actual.low)).toEqual(Array.from(expected.low));
+  expect(Array.from(actual.close)).toEqual(Array.from(expected.close));
+  expect(Array.from(actual.volume)).toEqual(Array.from(expected.volume));
+  expect(Array.from(actual.amount)).toEqual(Array.from(expected.amount));
+  if (expected.adjFactor === undefined) {
+    expect(actual.adjFactor).toBeUndefined();
+  } else {
+    expect(actual.adjFactor).toBeDefined();
+    expect(Array.from(actual.adjFactor!)).toEqual(
+      Array.from(expected.adjFactor),
+    );
+  }
+  expect(Array.from(actual.isSuspended)).toEqual(
+    Array.from(expected.isSuspended),
+  );
+  expect(Array.from(actual.tradableMask)).toEqual(
+    Array.from(expected.tradableMask),
+  );
+  expect(Object.keys(actual.extra).sort()).toEqual(
+    Object.keys(expected.extra).sort(),
+  );
+  for (const key of Object.keys(expected.extra)) {
+    const aArr = actual.extra[key];
+    const eArr = expected.extra[key];
+    expect(aArr.length).toBe(eArr.length);
+    for (let i = 0; i < eArr.length; i += 1) {
+      expect(Object.is(aArr[i], eArr[i])).toBe(true);
+    }
+  }
 }
 
 describe('panel-feature.engine', () => {
@@ -931,6 +988,177 @@ describe('panel-feature.engine', () => {
       expect(cols1.extra.ema3).toHaveLength(1);
       expect(cols1.extra.listedTradingDays).toEqual([1]);
       expect(cols1.extra.avgAmount20).toEqual([105]);
+    });
+
+    it('projects TypedArray columns via toTypedColumns, maps null warmup to NaN, reconstructs RLE, and matches toColumns bit-for-bit across cache miss and hit', () => {
+      const raw = buildMultiSecurityRaw([
+        {
+          code: '510300.SH',
+          days: [
+            {
+              dayOffset: 0,
+              open: 10,
+              high: 11,
+              low: 9.8,
+              close: 10.5,
+              volume: 1000,
+              amount: 60_000_000,
+            },
+            {
+              dayOffset: 1,
+              open: 10.5,
+              high: 11.2,
+              low: 10.2,
+              close: 11.0,
+              volume: 1200,
+              amount: 70_000_000,
+              isSuspended: true,
+            },
+          ],
+        },
+        {
+          code: '159915.SZ',
+          days: [
+            {
+              dayOffset: 0,
+              open: 2.0,
+              high: 2.1,
+              low: 1.9,
+              close: 2.05,
+              volume: 500,
+              amount: 55_000_000,
+            },
+            {
+              dayOffset: 1,
+              open: 2.05,
+              high: 2.2,
+              low: 2.0,
+              close: 2.15,
+              volume: 600,
+              amount: 65_000_000,
+            },
+          ],
+        },
+      ]);
+
+      const missFrame = materializePanelFrame({
+        raw,
+        features: [
+          {
+            kind: 'ema',
+            alias: 'ema2',
+            sourceCol: 'close',
+            period: 2,
+            minPeriods: 2,
+          },
+          { kind: 'shift', alias: 'prevClose', sourceCol: 'close', periods: 1 },
+        ],
+        tradableMask: {
+          minListedTradingDays: 1,
+          avgAmountWindow: 1,
+          minAvgAmount: 50_000_000,
+        },
+        dataWatermark: '4:100:200:1',
+      });
+
+      const hitFrame = createPanelFrame({
+        dataFrame: missFrame.dataFrame,
+        securityCodes: missFrame.securityCodes,
+        cacheHit: true,
+        cacheKey: 'cache-hit-key',
+        dataWatermark: missFrame.dataWatermark,
+      });
+
+      const boxed = missFrame.toColumns();
+      const missProjected = missFrame.toTypedColumns({
+        extraColumns: ['ema2', 'prevClose'],
+        includeAdjFactor: false,
+      });
+      const hitProjected = hitFrame.toTypedColumns({
+        extraColumns: ['ema2', 'prevClose'],
+        includeAdjFactor: false,
+      });
+
+      expect(missProjected.adjFactor).toBeUndefined();
+      expect(hitProjected.adjFactor).toBeUndefined();
+      expect(Object.keys(missProjected.extra)).toEqual(['ema2', 'prevClose']);
+      expect(Object.keys(hitProjected.extra)).toEqual(['ema2', 'prevClose']);
+      expect(missProjected.extra.listedTradingDays).toBeUndefined();
+      expect(missProjected.extra.avgAmount20).toBeUndefined();
+
+      expect(missProjected.rowCount).toBe(4);
+      expect(missProjected.open).toBe(raw.open);
+      expect(missProjected.secIdx).toBe(raw.secIdx);
+      expect(Array.from(missProjected.securityRunStarts)).toEqual([0, 2]);
+      expect(Array.from(missProjected.securityRunLengths)).toEqual([2, 2]);
+      expect(Array.from(missProjected.securityRunSecIdx)).toEqual([0, 1]);
+      expectTypedViewsEqual(hitProjected, missProjected);
+
+      // Reconstruct securityCode from RLE and verify element-wise parity with toColumns()
+      for (let r = 0; r < missProjected.securityRunStarts.length; r += 1) {
+        const start = missProjected.securityRunStarts[r];
+        const len = missProjected.securityRunLengths[r];
+        const code =
+          missProjected.securityCodes[missProjected.securityRunSecIdx[r]];
+        for (let k = start; k < start + len; k += 1) {
+          expect(code).toBe(boxed.securityCode[k]);
+        }
+      }
+
+      for (let i = 0; i < boxed.close.length; i += 1) {
+        expect(missProjected.timestampMs[i]).toBe(boxed.timestampMs[i]);
+        expect(missProjected.securityCodes[missProjected.secIdx[i]]).toBe(
+          boxed.securityCode[i],
+        );
+        expect(missProjected.open[i]).toBe(boxed.open[i]);
+        expect(missProjected.high[i]).toBe(boxed.high[i]);
+        expect(missProjected.low[i]).toBe(boxed.low[i]);
+        expect(missProjected.close[i]).toBe(boxed.close[i]);
+        expect(missProjected.volume[i]).toBe(boxed.volume[i]);
+        expect(missProjected.amount[i]).toBe(boxed.amount[i]);
+        expect(missProjected.isSuspended[i]).toBe(boxed.isSuspended[i] ? 1 : 0);
+        expect(missProjected.tradableMask[i]).toBe(
+          boxed.tradableMask[i] ? 1 : 0,
+        );
+
+        for (const alias of ['ema2', 'prevClose'] as const) {
+          const boxedVal = boxed.extra[alias][i];
+          const typedVal = missProjected.extra[alias][i];
+          if (boxedVal === null) {
+            expect(Number.isNaN(typedVal)).toBe(true);
+          } else {
+            expect(typedVal).toBe(boxedVal);
+          }
+        }
+      }
+
+      // Default options include adjFactor and all extra columns
+      const missAll = missFrame.toTypedColumns();
+      const hitAll = hitFrame.toTypedColumns();
+      expect(missAll.adjFactor).toBe(raw.adjFactor);
+      expectTypedViewsEqual(hitAll, missAll);
+      expect(Array.from(missAll.extra.listedTradingDays)).toEqual([1, 2, 1, 2]);
+
+      // Unknown extraColumn fails closed with TypeError
+      expect(() =>
+        missFrame.toTypedColumns({ extraColumns: ['doesNotExist'] }),
+      ).toThrow(TypeError);
+
+      // Empty frame returns zero-length TypedArrays cleanly
+      const emptyFrame = materializePanelFrame({
+        raw: createEmptyRawColumnarData([]),
+        features: [
+          { kind: 'ema', alias: 'ema2', sourceCol: 'close', period: 2 },
+        ],
+      });
+      const emptyTyped = emptyFrame.toTypedColumns({
+        extraColumns: ['ema2'],
+        includeAdjFactor: false,
+      });
+      expect(emptyTyped.rowCount).toBe(0);
+      expect(emptyTyped.timestampMs).toHaveLength(0);
+      expect(emptyTyped.extra.ema2).toHaveLength(0);
+      expect(emptyTyped.adjFactor).toBeUndefined();
     });
   });
 

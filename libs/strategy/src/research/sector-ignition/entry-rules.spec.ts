@@ -16,6 +16,7 @@ import type {
   DailySecuritySeries,
   EntryRuleConfig,
   ResearchPanelColumns,
+  ResearchTypedPanelColumns,
   SectorSecurityMeta,
 } from './sector-ignition.types';
 
@@ -268,6 +269,101 @@ describe('panel-series-builder', () => {
     };
     expect(() => buildDailySecuritySeries(brokenCols, new Map())).toThrow(
       /Missing required panel feature column/,
+    );
+  });
+
+  it('slices contiguous ascending typed columns via zero-copy subarray and handles non-contiguous fallback', () => {
+    const t1 = Date.parse('2024-01-02T15:00:00+08:00');
+    const t2 = Date.parse('2024-01-03T15:00:00+08:00');
+    const t3 = Date.parse('2024-01-04T15:00:00+08:00');
+
+    const buildExtra = (n: number): Record<string, Float64Array> => {
+      const out: Record<string, Float64Array> = {};
+      for (const spec of SECTOR_IGNITION_FEATURE_SPECS) {
+        const arr = new Float64Array(n);
+        arr.fill(1.0);
+        arr[0] = Number.NaN;
+        out[spec.alias] = arr;
+      }
+      return out;
+    };
+
+    // Contiguous strictly ascending runs (512480.SH followed by 159995.SZ; output sorted ASCII)
+    const contiguous: ResearchTypedPanelColumns = {
+      rowCount: 4,
+      timestampMs: Float64Array.from([t1, t2, t1, t2]),
+      securityCodes: ['512480.SH', '159995.SZ'],
+      secIdx: Int32Array.from([0, 0, 1, 1]),
+      securityRunStarts: Int32Array.from([0, 2]),
+      securityRunLengths: Int32Array.from([2, 2]),
+      securityRunSecIdx: Int32Array.from([0, 1]),
+      open: Float64Array.from([1.0, 1.05, 2.0, 2.05]),
+      high: Float64Array.from([1.02, 1.1, 2.05, 2.1]),
+      low: Float64Array.from([0.98, 1.01, 1.98, 2.0]),
+      close: Float64Array.from([1.01, 1.08, 2.02, 2.08]),
+      volume: Float64Array.from([100, 120, 200, 220]),
+      amount: Float64Array.from([101, 130, 404, 450]),
+      isSuspended: Uint8Array.from([0, 1, 0, 0]),
+      tradableMask: Uint8Array.from([1, 1, 1, 0]),
+      extra: buildExtra(4),
+    };
+
+    const zeroCopySeries = buildDailySecuritySeries(contiguous, new Map());
+    expect(zeroCopySeries.map((s) => s.securityCode)).toEqual([
+      '159995.SZ',
+      '512480.SH',
+    ]);
+    expect(zeroCopySeries[0].adjFactor).toBeUndefined();
+    expect(zeroCopySeries[1].adjFactor).toBeUndefined();
+    // Zero-copy subarray shares underlying ArrayBuffer
+    expect((zeroCopySeries[0].close as Float64Array).buffer).toBe(
+      contiguous.close.buffer,
+    );
+    expect((zeroCopySeries[1].close as Float64Array).buffer).toBe(
+      contiguous.close.buffer,
+    );
+    expect((zeroCopySeries[1].ema10 as Float64Array).buffer).toBe(
+      contiguous.extra.ema10.buffer,
+    );
+    expect(Array.from(zeroCopySeries[0].close)).toEqual([2.02, 2.08]);
+    expect(Array.from(zeroCopySeries[1].close)).toEqual([1.01, 1.08]);
+    expect(Number.isNaN(zeroCopySeries[1].ema10[0] as number)).toBe(true);
+
+    // Non-contiguous & unsorted fallback (512480.SH split across 2 runs with t3 before t1)
+    const nonContiguous: ResearchTypedPanelColumns = {
+      rowCount: 3,
+      timestampMs: Float64Array.from([t3, t1, t2]),
+      securityCodes: ['512480.SH', '159995.SZ'],
+      secIdx: Int32Array.from([0, 1, 0]),
+      securityRunStarts: Int32Array.from([0, 1, 2]),
+      securityRunLengths: Int32Array.from([1, 1, 1]),
+      securityRunSecIdx: Int32Array.from([0, 1, 0]),
+      open: Float64Array.from([1.2, 2.0, 1.1]),
+      high: Float64Array.from([1.3, 2.1, 1.2]),
+      low: Float64Array.from([1.1, 1.9, 1.0]),
+      close: Float64Array.from([1.25, 2.05, 1.15]),
+      volume: Float64Array.from([300, 200, 150]),
+      amount: Float64Array.from([375, 410, 172]),
+      adjFactor: Float64Array.from([1.0, 1.5, 1.0]),
+      isSuspended: Uint8Array.from([0, 0, 1]),
+      tradableMask: Uint8Array.from([1, 1, 0]),
+      extra: buildExtra(3),
+    };
+
+    const fallbackSeries = buildDailySecuritySeries(nonContiguous, new Map());
+    expect(fallbackSeries.map((s) => s.securityCode)).toEqual([
+      '159995.SZ',
+      '512480.SH',
+    ]);
+    expect(Array.from(fallbackSeries[1].timestampMs)).toEqual([t2, t3]);
+    expect(Array.from(fallbackSeries[1].close)).toEqual([1.15, 1.25]);
+    expect(Array.from(fallbackSeries[1].isSuspended as Uint8Array)).toEqual([
+      1, 0,
+    ]);
+    expect(Array.from(fallbackSeries[1].adjFactor!)).toEqual([1.0, 1.0]);
+    // Fallback allocates new TypedArrays rather than aliasing unsorted buffer
+    expect((fallbackSeries[1].close as Float64Array).buffer).not.toBe(
+      nonContiguous.close.buffer,
     );
   });
 });

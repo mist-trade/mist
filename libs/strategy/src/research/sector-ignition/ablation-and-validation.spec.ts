@@ -5,6 +5,8 @@ import {
   PORTFOLIO_REFERENCE_SLOTS,
   runPhase3ExitAblation,
 } from './ablation-and-validation';
+import { partitionTrackGroups } from './panel-series-builder';
+import { runSingleAssetBacktest } from './single-asset-backtester';
 import {
   EXIT_BASELINE_CONFIG,
   PHASE2_STUDY_GRID,
@@ -548,5 +550,141 @@ describe('SI-05 ablation-and-validation', () => {
     expect(betterAgg.aggregateMetrics.compoundSortino).toBeGreaterThan(
       worseAgg.aggregateMetrics.compoundSortino,
     );
+  });
+
+  it('derives Axis 1 V02_S1_ENTRY_OPEN and V03_S1_BODY_MID stops independently without anchor leakage and matches unoptimized reference', () => {
+    const dates = [
+      '2024-01-02',
+      '2024-01-03',
+      '2024-01-04',
+      '2024-01-05',
+      '2024-01-08',
+      '2024-01-09',
+      '2024-01-10',
+      '2025-01-02',
+      '2025-01-03',
+      '2025-01-06',
+    ];
+    const makeDivergentSeries = (
+      securityCode: string,
+      trackGroup: string,
+      themeGroup: string,
+    ): DailySecuritySeries => {
+      const len = dates.length;
+      // Bar 1 is POCKET_PIVOT signal: open=0.96, low=0.955, close=1.00, atr=0.04 => bodyMid=0.980
+      // Bar 2 fills @ 1.00; Bar 3 dips low=0.974 (< 0.980 bodyMid); Bar 4 dips low=0.958 (< 0.960 open, > 0.951)
+      const open = [0.96, 0.96, 1.0, 0.99, 0.99, 1.0, 1.01, 1.01, 1.02, 1.03];
+      const high = [0.97, 1.005, 1.02, 1.01, 1.0, 1.03, 1.02, 1.02, 1.03, 1.04];
+      const low = [
+        0.95, 0.955, 0.995, 0.974, 0.958, 0.99, 1.0, 1.0, 1.01, 1.02,
+      ];
+      const close = [
+        0.96, 1.0, 1.01, 1.0, 0.995, 1.02, 1.01, 1.015, 1.025, 1.035,
+      ];
+      const volume = [
+        700_000, 1_500_000, 900_000, 900_000, 900_000, 900_000, 800_000,
+        800_000, 800_000, 800_000,
+      ];
+      return {
+        securityCode,
+        meta: {
+          securityCode,
+          cname: '行业ETF',
+          trackGroup,
+          themeGroup,
+          listDate: '2018-01-01',
+        },
+        length: len,
+        timestampMs: dates.map((d) => Date.parse(`${d}T15:00:00+08:00`)),
+        tradingDays: dates,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        amount: close.map((c, idx) => c * volume[idx]),
+        adjFactor: dates.map(() => 1),
+        isSuspended: dates.map(() => false),
+        tradableMask: dates.map(() => true),
+        ema10: dates.map(() => 0.99),
+        ema12: dates.map(() => 0.985),
+        ema20: dates.map(() => 0.97),
+        sma10: dates.map(() => 0.99),
+        sma12: dates.map(() => 0.985),
+        sma20: dates.map(() => 0.97),
+        clv: dates.map((_, idx) => (idx === 1 ? 0.9 : 0.7)),
+        prevClose: close.map((_, idx) => (idx > 0 ? close[idx - 1] : close[0])),
+        prevHigh: high.map((_, idx) => (idx > 0 ? high[idx - 1] : high[0])),
+        prevLow: low.map((_, idx) => (idx > 0 ? low[idx - 1] : low[0])),
+        prevVol: volume.map((_, idx) =>
+          idx > 0 ? volume[idx - 1] : volume[0],
+        ),
+        closeLag3: close.map((_, idx) => (idx >= 3 ? close[idx - 3] : null)),
+        closeLag5: close.map((_, idx) => (idx >= 5 ? close[idx - 5] : null)),
+        atr20: dates.map(() => 0.04),
+        downBarMaxVol10: dates.map(() => 1_000_000),
+        prevAvgVol20: dates.map(() => 800_000),
+        prevMaxVol20: dates.map(() => 1_500_000),
+        prevMaxClose15: dates.map(() => 1.0),
+        prevMinClose15: dates.map(() => 0.94),
+        prevMinLow10: dates.map(() => 0.93),
+        prevMinLow20: dates.map(() => 0.9),
+        prevEma10: dates.map(() => 0.985),
+        prevSma10: dates.map(() => 0.985),
+      };
+    };
+
+    const seriesList = [
+      makeDivergentSeries('512000.SH', 'T00', 'TECH'),
+      makeDivergentSeries('512001.SH', 'T01', 'TECH'),
+      makeDivergentSeries('512002.SH', 'T02', 'CHIP'),
+    ];
+    const lockedEntry = PHASE2_STUDY_GRID[0];
+    const fastResult = runPhase3ExitAblation(seriesList, lockedEntry, {
+      inSampleStartDate: '2024-01-02',
+      inSampleEndDate: '2024-12-31',
+      oosStartDate: '2025-01-01',
+      endDate: '2025-01-06',
+      slippageRatio: 0,
+      allowFallbackWhenBelowThreshold: true,
+    });
+
+    const v00 = fastResult.ablationVariants.find(
+      (v) => v.config.variantId === 'V00_BASELINE',
+    )!;
+    const v02 = fastResult.ablationVariants.find(
+      (v) => v.config.variantId === 'V02_S1_ENTRY_OPEN',
+    )!;
+    const v03 = fastResult.ablationVariants.find(
+      (v) => v.config.variantId === 'V03_S1_BODY_MID',
+    )!;
+
+    // Distinct stop lines produce distinct returns across V00, V02, and V03
+    expect(v03.aggregateMetrics.simpleTotalReturn).not.toBe(
+      v00.aggregateMetrics.simpleTotalReturn,
+    );
+    expect(v02.aggregateMetrics.simpleTotalReturn).not.toBe(
+      v00.aggregateMetrics.simpleTotalReturn,
+    );
+    expect(v03.aggregateMetrics.simpleTotalReturn).not.toBe(
+      v02.aggregateMetrics.simpleTotalReturn,
+    );
+
+    // Bit-exact reconciliation against unoptimized runSingleAssetBacktest + aggregateBacktestRuns
+    const partitioned = partitionTrackGroups(seriesList);
+    for (const variant of fastResult.ablationVariants) {
+      const legacyRuns = partitioned.inSampleSeries.map((s) =>
+        runSingleAssetBacktest(s, lockedEntry, variant.config, {
+          evalStartDate: '2024-01-02',
+          evalEndDate: '2024-12-31',
+          slippageRatio: 0,
+          computeRiskMetrics: false,
+        }),
+      );
+      const legacyPortfolio = aggregateBacktestRuns(legacyRuns);
+      expect(variant.aggregateMetrics).toEqual(
+        legacyPortfolio.aggregateMetrics,
+      );
+    }
   });
 });

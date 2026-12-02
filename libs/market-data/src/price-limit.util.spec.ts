@@ -9,7 +9,9 @@ import {
   isChiNextOrStarMarket,
   isEtfSecurity,
   isOneWordLimitDown,
+  isOneWordLimitDownRaw,
   isOneWordLimitUp,
+  isOneWordLimitUpRaw,
   isStSecurity,
 } from './price-limit.util';
 
@@ -338,6 +340,194 @@ describe('isChiNextOrStarEtf & 20% ETF price-limit segmentation', () => {
       isOneWordLimitDown(starLimitDown196, 1.0, '科创芯片ETF', {
         toleranceRatio: Number.NaN,
       }),
+    ).toThrow(RangeError);
+  });
+
+  it('matches StrategyBar wrappers identically via allocation-free raw predicates across 10%/20%/tolerance/error cases', () => {
+    const cases: Array<{
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      prevClose: number;
+      code: string;
+      name?: string;
+      ts: number;
+      tol?: number;
+    }> = [
+      // Main-board 10% ETF tick-exact & tolerance
+      {
+        open: 1.1,
+        high: 1.1,
+        low: 1.1,
+        close: 1.1,
+        prevClose: 1.0,
+        code: '512480.SH',
+        name: '半导体ETF',
+        ts: reformDayTs,
+      },
+      {
+        open: 1.096,
+        high: 1.096,
+        low: 1.096,
+        close: 1.096,
+        prevClose: 1.0,
+        code: '512480.SH',
+        name: '半导体ETF',
+        ts: reformDayTs,
+        tol: FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE,
+      },
+      {
+        open: 0.9,
+        high: 0.9,
+        low: 0.9,
+        close: 0.9,
+        prevClose: 1.0,
+        code: '512480.SH',
+        name: '半导体ETF',
+        ts: reformDayTs,
+      },
+      // 588 STAR ETF 20%
+      {
+        open: 1.2,
+        high: 1.2,
+        low: 1.2,
+        close: 1.2,
+        prevClose: 1.0,
+        code: '588200.SH',
+        name: '科创50ETF',
+        ts: preReformTs,
+      },
+      {
+        open: 0.804,
+        high: 0.804,
+        low: 0.804,
+        close: 0.804,
+        prevClose: 1.0,
+        code: '588200.SH',
+        name: '科创芯片ETF',
+        ts: reformDayTs,
+        tol: FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE,
+      },
+      // Segmented ChiNext ETF before & after 2020-08-24
+      {
+        open: 1.1,
+        high: 1.1,
+        low: 1.1,
+        close: 1.1,
+        prevClose: 1.0,
+        code: '159915.SZ',
+        name: '创业板ETF',
+        ts: preReformTs,
+      },
+      {
+        open: 1.1,
+        high: 1.1,
+        low: 1.1,
+        close: 1.1,
+        prevClose: 1.0,
+        code: '159915.SZ',
+        name: '创业板ETF',
+        ts: reformDayTs,
+      },
+      {
+        open: 0.8,
+        high: 0.8,
+        low: 0.8,
+        close: 0.8,
+        prevClose: 1.0,
+        code: '159915.SZ',
+        name: '创业板ETF',
+        ts: reformDayTs,
+      },
+      // Non-one-word & invalid prevClose
+      {
+        open: 1.09,
+        high: 1.1,
+        low: 1.09,
+        close: 1.1,
+        prevClose: 1.0,
+        code: '512480.SH',
+        ts: reformDayTs,
+      },
+      {
+        open: 1.1,
+        high: 1.1,
+        low: 1.1,
+        close: 1.1,
+        prevClose: 0,
+        code: '512480.SH',
+        ts: reformDayTs,
+      },
+    ];
+
+    for (const c of cases) {
+      const bar = makeBar(
+        c.open,
+        c.high,
+        c.low,
+        c.close,
+        c.code,
+        new Date(c.ts),
+      );
+      const opts = c.tol !== undefined ? { toleranceRatio: c.tol } : undefined;
+      expect(
+        isOneWordLimitUpRaw(
+          c.open,
+          c.high,
+          c.low,
+          c.close,
+          c.prevClose,
+          c.code,
+          c.ts,
+          c.name,
+          opts,
+        ),
+      ).toBe(isOneWordLimitUp(bar, c.prevClose, c.name, opts));
+      expect(
+        isOneWordLimitDownRaw(
+          c.open,
+          c.high,
+          c.low,
+          c.close,
+          c.prevClose,
+          c.code,
+          c.ts,
+          c.name,
+          opts,
+        ),
+      ).toBe(isOneWordLimitDown(bar, c.prevClose, c.name, opts));
+    }
+
+    expect(() =>
+      isOneWordLimitUpRaw(
+        1.1,
+        1.1,
+        1.1,
+        1.1,
+        1.0,
+        '512480.SH',
+        reformDayTs,
+        undefined,
+        {
+          toleranceRatio: -0.001,
+        },
+      ),
+    ).toThrow(RangeError);
+    expect(() =>
+      isOneWordLimitDownRaw(
+        0.9,
+        0.9,
+        0.9,
+        0.9,
+        1.0,
+        '512480.SH',
+        reformDayTs,
+        undefined,
+        {
+          toleranceRatio: Number.NaN,
+        },
+      ),
     ).toThrow(RangeError);
   });
 });

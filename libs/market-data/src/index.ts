@@ -151,6 +151,8 @@ export {
   isStSecurity,
   isOneWordLimitUp,
   isOneWordLimitDown,
+  isOneWordLimitUpRaw,
+  isOneWordLimitDownRaw,
   ETF_SECURITY_PATTERN,
   CHINEXT_STAR_SECURITY_PATTERN,
   STAR_ETF_SECURITY_PATTERN,

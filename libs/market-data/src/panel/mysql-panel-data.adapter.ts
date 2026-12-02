@@ -14,6 +14,7 @@ import type {
 import {
   PANEL_ASSET_CLASS_SET,
   PANEL_CACHE_DEFAULTS,
+  PANEL_MYSQL_DAILY_ROW_COLS,
   PANEL_MYSQL_DEFAULTS,
   PANEL_PERIODS,
   PANEL_SOURCE_KINDS,
@@ -33,6 +34,7 @@ import {
   createEmptyRawColumnarData,
   createPanelFrame,
   materializePanelFrame,
+  type PanelRawColumnarData,
 } from './panel-feature.engine';
 import {
   buildRawColumnarData,
@@ -328,18 +330,19 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
       }
     }
 
-    const rows = await this.fetchDailyRows(
-      matched,
-      period,
-      query.startDate.getTime(),
-      query.endDate.getTime(),
-      startWall,
-      endWall,
-      sourceSelection,
-    );
+    const { raw, watermark: resolvedRowWatermark } =
+      await this.fetchDailyRawColumnar(
+        matched,
+        matchedCodes,
+        period,
+        query.startDate.getTime(),
+        query.endDate.getTime(),
+        startWall,
+        endWall,
+        sourceSelection,
+      );
 
-    const resolvedWatermark = dataWatermark ?? resolveSourceWatermark(rows);
-    const raw = buildRawColumnarData(matchedCodes, rows);
+    const resolvedWatermark = dataWatermark ?? resolvedRowWatermark;
     const frame = materializePanelFrame({
       raw,
       features: query.features,
@@ -674,116 +677,151 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
     return `${Number(row[0])}${WATERMARK_SEP}${Number(row[1])}${WATERMARK_SEP}${Number(row[2])}${WATERMARK_SEP}${Number(row[3])}`;
   }
 
-  private async fetchDailyRows(
+  private packSingleQueryRowsDirect(
+    rawRows: readonly (readonly unknown[])[],
     matched: readonly MatchedSecurity[],
-    period: number,
-    startMs: number,
-    endMs: number,
-    startWall: string,
-    endWall: string,
-    sourceSelection: PanelSourceSelection,
-  ): Promise<NormalizedDailyRowInput[]> {
-    const matchedById = new Map<number, MatchedSecurity>();
-    const securityIds: number[] = [];
-    for (const sec of matched) {
-      matchedById.set(sec.securityId, sec);
-      securityIds.push(sec.securityId);
+    matchedById: ReadonlyMap<number, MatchedSecurity>,
+    matchedCodes: readonly string[],
+  ): {
+    readonly raw: PanelRawColumnarData;
+    readonly watermark: string;
+  } | null {
+    const securityCount = matched.length;
+    const countsBySec = new Int32Array(securityCount);
+    const seenSecEnded = new Uint8Array(securityCount);
+    let totalRows = 0;
+    let minTs = Infinity;
+    let maxTs = -Infinity;
+    let lastSecId: number = PANEL_MYSQL_DEFAULTS.DEDUP_UNSET_SENTINEL;
+    let lastSecIdx: number = PANEL_MYSQL_DEFAULTS.DEDUP_UNSET_SENTINEL;
+    let lastTsMs: number = PANEL_MYSQL_DEFAULTS.DEDUP_UNSET_SENTINEL;
+
+    for (let i = 0; i < rawRows.length; i += 1) {
+      const row = rawRows[i];
+      const securityId = Number(row[PANEL_MYSQL_DAILY_ROW_COLS.SECURITY_ID]);
+      const tsMs = Number(row[PANEL_MYSQL_DAILY_ROW_COLS.TIMESTAMP_MS]);
+      const sec = matchedById.get(securityId);
+      if (!sec) {
+        continue;
+      }
+      if (securityId === lastSecId) {
+        if (tsMs === lastTsMs) {
+          continue;
+        }
+        if (tsMs < lastTsMs) {
+          return null;
+        }
+      } else {
+        if (seenSecEnded[sec.secIdx] === 1) {
+          return null;
+        }
+        if (lastSecIdx !== PANEL_MYSQL_DEFAULTS.DEDUP_UNSET_SENTINEL) {
+          seenSecEnded[lastSecIdx] = 1;
+        }
+        lastSecId = securityId;
+        lastSecIdx = sec.secIdx;
+      }
+      lastTsMs = tsMs;
+      countsBySec[sec.secIdx] += 1;
+      totalRows += 1;
+      if (tsMs < minTs) minTs = tsMs;
+      if (tsMs > maxTs) maxTs = tsMs;
     }
 
-    const rawRows: (readonly unknown[])[] = [];
-    if (sourceSelection.kind === PANEL_SOURCE_KINDS.PROVIDER) {
-      const sql = `${PANEL_SQL_FRAGMENTS.SELECT_DAILY_PREFIX}${buildInPlaceholders(securityIds.length)}${PANEL_SQL_FRAGMENTS.DAILY_PROVIDER_SUFFIX}`;
-      const rows = await this.executor.queryRows({
-        sql,
-        values: [
-          ...securityIds,
-          sourceSelection.source,
-          period,
-          startWall,
-          endWall,
-        ],
-        rowsAsArray: true,
-      });
-      appendAll(rawRows, rows);
-    } else if (sourceSelection.kind === PANEL_SOURCE_KINDS.PRIORITY) {
-      const sources = sourceSelection.sources;
-      const sql = `${PANEL_SQL_FRAGMENTS.SELECT_DAILY_PREFIX}${buildInPlaceholders(securityIds.length)}${PANEL_SQL_FRAGMENTS.DAILY_PRIORITY_MID}${buildInPlaceholders(sources.length)}${PANEL_SQL_FRAGMENTS.DAILY_PRIORITY_ORDER_MID}${buildInPlaceholders(sources.length)}${PANEL_SQL_FRAGMENTS.ORDER_FIELD_SUFFIX}`;
-      const rows = await this.executor.queryRows({
-        sql,
-        values: [
-          ...securityIds,
-          ...sources,
-          period,
-          startWall,
-          endWall,
-          ...sources,
-        ],
-        rowsAsArray: true,
-      });
-      appendAll(rawRows, rows);
-    } else {
-      const groups = new Map<
-        string,
-        {
-          readonly source: StrategyHistorySource;
-          readonly lowerWall: string;
-          readonly upperOp: string;
-          readonly upperWall: string;
-          readonly securityIds: number[];
-        }
-      >();
-      for (const sec of matched) {
-        const segments = clipPolicySegmentsForRange(
-          sourceSelection.policy,
-          sec.canonicalCode,
-          period,
-          startMs,
-          endMs,
-        );
-        for (const seg of segments) {
-          const lowerWall = formatShanghaiWallClock(new Date(seg.startMs));
-          const upperWall = formatShanghaiWallClock(new Date(seg.endMs));
-          const upperOp = seg.endExclusive
-            ? PANEL_SQL_FRAGMENTS.UPPER_EXCLUSIVE_OP
-            : PANEL_SQL_FRAGMENTS.UPPER_INCLUSIVE_OP;
-          const groupKey = `${seg.source}${SQL_GROUP_KEY_SEP}${lowerWall}${SQL_GROUP_KEY_SEP}${upperOp}${SQL_GROUP_KEY_SEP}${upperWall}`;
-          let group = groups.get(groupKey);
-          if (!group) {
-            group = {
-              source: seg.source,
-              lowerWall,
-              upperOp,
-              upperWall,
-              securityIds: [],
-            };
-            groups.set(groupKey, group);
-          }
-          group.securityIds.push(sec.securityId);
-        }
-      }
-
-      for (const group of groups.values()) {
-        const sql = `${PANEL_SQL_FRAGMENTS.SELECT_DAILY_PREFIX}${buildInPlaceholders(group.securityIds.length)}${PANEL_SQL_FRAGMENTS.DAILY_POLICY_MID}${group.upperOp}${PANEL_SQL_FRAGMENTS.DAILY_POLICY_END}`;
-        const rows = await this.executor.queryRows({
-          sql,
-          values: [
-            ...group.securityIds,
-            group.source,
-            period,
-            group.lowerWall,
-            group.upperWall,
-          ],
-          rowsAsArray: true,
-        });
-        appendAll(rawRows, rows);
-      }
+    if (totalRows === 0) {
+      return {
+        raw: createEmptyRawColumnarData(matchedCodes),
+        watermark: resolveSourceWatermark([]),
+      };
     }
 
+    const writePosBySec = new Int32Array(securityCount);
+    let cursor = 0;
+    for (let s = 0; s < securityCount; s += 1) {
+      writePosBySec[s] = cursor;
+      cursor += countsBySec[s];
+    }
+
+    const timestampMs = new BigInt64Array(totalRows);
+    const securityCode = new Array<string>(totalRows);
+    const secIdx = new Int32Array(totalRows);
+    const open = new Float64Array(totalRows);
+    const high = new Float64Array(totalRows);
+    const low = new Float64Array(totalRows);
+    const close = new Float64Array(totalRows);
+    const volume = new Float64Array(totalRows);
+    const amount = new Float64Array(totalRows);
+    const adjFactor = new Float64Array(totalRows);
+    adjFactor.fill(PANEL_MYSQL_DEFAULTS.IDENTITY_ADJ_FACTOR);
+    const isSuspended = new Uint8Array(totalRows);
+
+    lastSecId = PANEL_MYSQL_DEFAULTS.DEDUP_UNSET_SENTINEL;
+    lastTsMs = PANEL_MYSQL_DEFAULTS.DEDUP_UNSET_SENTINEL;
+
+    for (let i = 0; i < rawRows.length; i += 1) {
+      const row = rawRows[i];
+      const securityId = Number(row[PANEL_MYSQL_DAILY_ROW_COLS.SECURITY_ID]);
+      const tsMs = Number(row[PANEL_MYSQL_DAILY_ROW_COLS.TIMESTAMP_MS]);
+      const sec = matchedById.get(securityId);
+      if (!sec) {
+        continue;
+      }
+      if (securityId === lastSecId && tsMs === lastTsMs) {
+        continue;
+      }
+      lastSecId = securityId;
+      lastTsMs = tsMs;
+
+      const pos = writePosBySec[sec.secIdx];
+      writePosBySec[sec.secIdx] = pos + 1;
+
+      timestampMs[pos] = BigInt(tsMs);
+      securityCode[pos] = sec.requestedCode;
+      secIdx[pos] = sec.secIdx;
+      open[pos] = Number(row[PANEL_MYSQL_DAILY_ROW_COLS.OPEN]);
+      high[pos] = Number(row[PANEL_MYSQL_DAILY_ROW_COLS.HIGH]);
+      low[pos] = Number(row[PANEL_MYSQL_DAILY_ROW_COLS.LOW]);
+      close[pos] = Number(row[PANEL_MYSQL_DAILY_ROW_COLS.CLOSE]);
+      volume[pos] = Number(row[PANEL_MYSQL_DAILY_ROW_COLS.VOLUME]);
+      amount[pos] = Number(row[PANEL_MYSQL_DAILY_ROW_COLS.AMOUNT]);
+      isSuspended[pos] = toSuspendInt(
+        row[PANEL_MYSQL_DAILY_ROW_COLS.SUSPEND_FLAG],
+      );
+    }
+
+    return {
+      raw: {
+        rowCount: totalRows,
+        securityCodes: [...matchedCodes],
+        timestampMs,
+        securityCode,
+        secIdx,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        amount,
+        adjFactor,
+        isSuspended,
+      },
+      watermark: `${totalRows}${WATERMARK_SEP}${minTs}${WATERMARK_SEP}${maxTs}${WATERMARK_SEP}${PANEL_MYSQL_DEFAULTS.IDENTITY_ADJ_FACTOR}`,
+    };
+  }
+
+  private packRowsWithLegacySort(
+    rawRows: readonly (readonly unknown[])[],
+    matchedById: ReadonlyMap<number, MatchedSecurity>,
+    matchedCodes: readonly string[],
+  ): {
+    readonly raw: PanelRawColumnarData;
+    readonly watermark: string;
+  } {
     const deduped: NormalizedDailyRowInput[] = [];
     const seen = new Set<string>();
     for (const row of rawRows) {
-      const securityId = Number(row[0]);
-      const tsMs = Number(row[2]);
+      const securityId = Number(row[PANEL_MYSQL_DAILY_ROW_COLS.SECURITY_ID]);
+      const tsMs = Number(row[PANEL_MYSQL_DAILY_ROW_COLS.TIMESTAMP_MS]);
       const sec = matchedById.get(securityId);
       if (!sec) {
         continue;
@@ -798,18 +836,149 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
         secIdx: sec.secIdx,
         requestedCode: sec.requestedCode,
         timestampMs: tsMs,
-        open: Number(row[3]),
-        high: Number(row[4]),
-        low: Number(row[5]),
-        close: Number(row[6]),
-        volume: Number(row[7]),
-        amount: Number(row[8]),
+        open: Number(row[PANEL_MYSQL_DAILY_ROW_COLS.OPEN]),
+        high: Number(row[PANEL_MYSQL_DAILY_ROW_COLS.HIGH]),
+        low: Number(row[PANEL_MYSQL_DAILY_ROW_COLS.LOW]),
+        close: Number(row[PANEL_MYSQL_DAILY_ROW_COLS.CLOSE]),
+        volume: Number(row[PANEL_MYSQL_DAILY_ROW_COLS.VOLUME]),
+        amount: Number(row[PANEL_MYSQL_DAILY_ROW_COLS.AMOUNT]),
         adjFactor: PANEL_MYSQL_DEFAULTS.IDENTITY_ADJ_FACTOR,
-        isSuspended: toSuspendInt(row[9]),
+        isSuspended: toSuspendInt(row[PANEL_MYSQL_DAILY_ROW_COLS.SUSPEND_FLAG]),
       });
     }
 
-    return deduped;
+    return {
+      raw: buildRawColumnarData(matchedCodes, deduped),
+      watermark: resolveSourceWatermark(deduped),
+    };
+  }
+
+  private async fetchDailyRawColumnar(
+    matched: readonly MatchedSecurity[],
+    matchedCodes: readonly string[],
+    period: number,
+    startMs: number,
+    endMs: number,
+    startWall: string,
+    endWall: string,
+    sourceSelection: PanelSourceSelection,
+  ): Promise<{
+    readonly raw: PanelRawColumnarData;
+    readonly watermark: string;
+  }> {
+    const matchedById = new Map<number, MatchedSecurity>();
+    const securityIds: number[] = [];
+    for (const sec of matched) {
+      matchedById.set(sec.securityId, sec);
+      securityIds.push(sec.securityId);
+    }
+
+    if (sourceSelection.kind === PANEL_SOURCE_KINDS.PROVIDER) {
+      const sql = `${PANEL_SQL_FRAGMENTS.SELECT_DAILY_PREFIX}${buildInPlaceholders(securityIds.length)}${PANEL_SQL_FRAGMENTS.DAILY_PROVIDER_SUFFIX}`;
+      const rows = await this.executor.queryRows({
+        sql,
+        values: [
+          ...securityIds,
+          sourceSelection.source,
+          period,
+          startWall,
+          endWall,
+        ],
+        rowsAsArray: true,
+      });
+      return (
+        this.packSingleQueryRowsDirect(
+          rows,
+          matched,
+          matchedById,
+          matchedCodes,
+        ) ?? this.packRowsWithLegacySort(rows, matchedById, matchedCodes)
+      );
+    }
+
+    if (sourceSelection.kind === PANEL_SOURCE_KINDS.PRIORITY) {
+      const sources = sourceSelection.sources;
+      const sql = `${PANEL_SQL_FRAGMENTS.SELECT_DAILY_PREFIX}${buildInPlaceholders(securityIds.length)}${PANEL_SQL_FRAGMENTS.DAILY_PRIORITY_MID}${buildInPlaceholders(sources.length)}${PANEL_SQL_FRAGMENTS.DAILY_PRIORITY_ORDER_MID}${buildInPlaceholders(sources.length)}${PANEL_SQL_FRAGMENTS.ORDER_FIELD_SUFFIX}`;
+      const rows = await this.executor.queryRows({
+        sql,
+        values: [
+          ...securityIds,
+          ...sources,
+          period,
+          startWall,
+          endWall,
+          ...sources,
+        ],
+        rowsAsArray: true,
+      });
+      return (
+        this.packSingleQueryRowsDirect(
+          rows,
+          matched,
+          matchedById,
+          matchedCodes,
+        ) ?? this.packRowsWithLegacySort(rows, matchedById, matchedCodes)
+      );
+    }
+
+    const rawRows: (readonly unknown[])[] = [];
+    const groups = new Map<
+      string,
+      {
+        readonly source: StrategyHistorySource;
+        readonly lowerWall: string;
+        readonly upperOp: string;
+        readonly upperWall: string;
+        readonly securityIds: number[];
+      }
+    >();
+    for (const sec of matched) {
+      const segments = clipPolicySegmentsForRange(
+        sourceSelection.policy,
+        sec.canonicalCode,
+        period,
+        startMs,
+        endMs,
+      );
+      for (const seg of segments) {
+        const lowerWall = formatShanghaiWallClock(new Date(seg.startMs));
+        const upperWall = formatShanghaiWallClock(new Date(seg.endMs));
+        const upperOp = seg.endExclusive
+          ? PANEL_SQL_FRAGMENTS.UPPER_EXCLUSIVE_OP
+          : PANEL_SQL_FRAGMENTS.UPPER_INCLUSIVE_OP;
+        const groupKey = `${seg.source}${SQL_GROUP_KEY_SEP}${lowerWall}${SQL_GROUP_KEY_SEP}${upperOp}${SQL_GROUP_KEY_SEP}${upperWall}`;
+        let group = groups.get(groupKey);
+        if (!group) {
+          group = {
+            source: seg.source,
+            lowerWall,
+            upperOp,
+            upperWall,
+            securityIds: [],
+          };
+          groups.set(groupKey, group);
+        }
+        group.securityIds.push(sec.securityId);
+      }
+    }
+
+    for (const group of groups.values()) {
+      const sql = `${PANEL_SQL_FRAGMENTS.SELECT_DAILY_PREFIX}${buildInPlaceholders(group.securityIds.length)}${PANEL_SQL_FRAGMENTS.DAILY_POLICY_MID}${group.upperOp}${PANEL_SQL_FRAGMENTS.DAILY_POLICY_END}`;
+      const rows = await this.executor.queryRows({
+        sql,
+        values: [
+          ...group.securityIds,
+          group.source,
+          period,
+          group.lowerWall,
+          group.upperWall,
+        ],
+        rowsAsArray: true,
+      });
+      appendAll(rawRows, rows);
+    }
+
+    return this.packRowsWithLegacySort(rawRows, matchedById, matchedCodes);
   }
 
   private async fetchIntradaySourceRows(

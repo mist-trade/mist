@@ -16,6 +16,8 @@ import type {
   PanelFeatureSpec,
   PanelFrame,
   PanelSecurityMetadata,
+  PanelTypedColumnsOptions,
+  PanelTypedColumnsView,
   TradableMaskOptions,
 } from './panel-data.port';
 
@@ -1205,16 +1207,308 @@ export function computeTradableMask(
   return collectDroppingInternalColumns(ldf);
 }
 
+function resolveRequestedExtraColumns(
+  columns: readonly string[],
+  columnSet: ReadonlySet<string>,
+  extraColumns?: readonly string[],
+): string[] {
+  if (extraColumns === undefined) {
+    return columns.filter((colName) => !CORE_COLUMNS_VIEW_SET.has(colName));
+  }
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+  for (const colName of extraColumns) {
+    if (!columnSet.has(colName)) {
+      throw new TypeError(
+        `Unknown column "${colName}" requested in PanelFrame.toTypedColumns`,
+      );
+    }
+    if (!CORE_COLUMNS_VIEW_SET.has(colName) && !seen.has(colName)) {
+      seen.add(colName);
+      resolved.push(colName);
+    }
+  }
+  return resolved;
+}
+
+function buildEmptyTypedColumnsView(
+  requestedExtras: readonly string[],
+  includeAdjFactor: boolean,
+): PanelTypedColumnsView {
+  const extra: Record<string, Float64Array> = {};
+  for (const colName of requestedExtras) {
+    extra[colName] = new Float64Array(0);
+  }
+  return {
+    rowCount: 0,
+    timestampMs: new Float64Array(0),
+    securityCodes: [],
+    secIdx: new Int32Array(0),
+    securityRunStarts: new Int32Array(0),
+    securityRunLengths: new Int32Array(0),
+    securityRunSecIdx: new Int32Array(0),
+    open: new Float64Array(0),
+    high: new Float64Array(0),
+    low: new Float64Array(0),
+    close: new Float64Array(0),
+    volume: new Float64Array(0),
+    amount: new Float64Array(0),
+    ...(includeAdjFactor ? { adjFactor: new Float64Array(0) } : {}),
+    isSuspended: new Uint8Array(0),
+    tradableMask: new Uint8Array(0),
+    extra,
+  };
+}
+
+function buildRleRunsFromSecIdx(
+  rawSecIdx: Int32Array,
+  rowCount: number,
+): {
+  readonly securityRunStarts: Int32Array;
+  readonly securityRunLengths: Int32Array;
+  readonly securityRunSecIdx: Int32Array;
+} {
+  let runCount = 1;
+  for (let i = 1; i < rowCount; i += 1) {
+    if (rawSecIdx[i] !== rawSecIdx[i - 1]) {
+      runCount += 1;
+    }
+  }
+  const securityRunStarts = new Int32Array(runCount);
+  const securityRunLengths = new Int32Array(runCount);
+  const securityRunSecIdx = new Int32Array(runCount);
+
+  let runIdx = 0;
+  let runStart = 0;
+  let prevSec = rawSecIdx[0];
+  for (let i = 1; i < rowCount; i += 1) {
+    const curSec = rawSecIdx[i];
+    if (curSec !== prevSec) {
+      securityRunStarts[runIdx] = runStart;
+      securityRunLengths[runIdx] = i - runStart;
+      securityRunSecIdx[runIdx] = prevSec;
+      runIdx += 1;
+      runStart = i;
+      prevSec = curSec;
+    }
+  }
+  securityRunStarts[runIdx] = runStart;
+  securityRunLengths[runIdx] = rowCount - runStart;
+  securityRunSecIdx[runIdx] = prevSec;
+
+  return { securityRunStarts, securityRunLengths, securityRunSecIdx };
+}
+
+function extractTypedColumnsFromRawSource(
+  dataFrame: pl.DataFrame,
+  rawSource: PanelRawColumnarData,
+  rowCount: number,
+  requestedExtras: readonly string[],
+  includeAdjFactor: boolean,
+): PanelTypedColumnsView {
+  const timestampMs = new Float64Array(rowCount);
+  const rawTs = rawSource.timestampMs;
+  for (let i = 0; i < rowCount; i += 1) {
+    timestampMs[i] = Number(rawTs[i]);
+  }
+
+  const { securityRunStarts, securityRunLengths, securityRunSecIdx } =
+    buildRleRunsFromSecIdx(rawSource.secIdx, rowCount);
+
+  const selectExprs: pl.Expr[] = [
+    pl.col(PANEL_COLUMNS.TRADABLE_MASK).fillNull(false).cast(pl.UInt8),
+    ...requestedExtras.map((colName) =>
+      pl
+        .col(colName)
+        .cast(pl.Float64)
+        .fillNull(pl.lit(Number.NaN))
+        .alias(colName),
+    ),
+  ];
+  const extracted = dataFrame
+    .lazy()
+    .select(...selectExprs)
+    .collectSync();
+  const tradableMask = extracted
+    .getColumn(PANEL_COLUMNS.TRADABLE_MASK)
+    .toTypedArray() as Uint8Array;
+  const extra: Record<string, Float64Array> = {};
+  for (const colName of requestedExtras) {
+    extra[colName] = extracted
+      .getColumn(colName)
+      .toTypedArray() as Float64Array;
+  }
+
+  return {
+    rowCount,
+    timestampMs,
+    securityCodes: [...rawSource.securityCodes],
+    secIdx: rawSource.secIdx,
+    securityRunStarts,
+    securityRunLengths,
+    securityRunSecIdx,
+    open: rawSource.open,
+    high: rawSource.high,
+    low: rawSource.low,
+    close: rawSource.close,
+    volume: rawSource.volume,
+    amount: rawSource.amount,
+    ...(includeAdjFactor ? { adjFactor: rawSource.adjFactor } : {}),
+    isSuspended: rawSource.isSuspended,
+    tradableMask,
+    extra,
+  };
+}
+
+function extractTypedColumnsFromDataFrame(
+  dataFrame: pl.DataFrame,
+  rowCount: number,
+  requestedExtras: readonly string[],
+  includeAdjFactor: boolean,
+): PanelTypedColumnsView {
+  const runFrame = dataFrame
+    .lazy()
+    .select(
+      pl.col(PANEL_COLUMNS.SECURITY_CODE),
+      pl
+        .col(PANEL_COLUMNS.SECURITY_CODE)
+        .neq(pl.col(PANEL_COLUMNS.SECURITY_CODE).shift(1))
+        .fillNull(true)
+        .alias(PANEL_INTERNAL_COLUMNS.RUN_START),
+    )
+    .withRowIndex(PANEL_INTERNAL_COLUMNS.ROW_IDX)
+    .filter(pl.col(PANEL_INTERNAL_COLUMNS.RUN_START))
+    .select(
+      pl.col(PANEL_INTERNAL_COLUMNS.ROW_IDX).cast(pl.Int32),
+      pl.col(PANEL_COLUMNS.SECURITY_CODE),
+    )
+    .collectSync();
+
+  const securityRunStarts = runFrame
+    .getColumn(PANEL_INTERNAL_COLUMNS.ROW_IDX)
+    .toTypedArray() as Int32Array;
+  const runCodes = runFrame
+    .getColumn(PANEL_COLUMNS.SECURITY_CODE)
+    .toArray() as string[];
+  const runCount = securityRunStarts.length;
+  const securityRunLengths = new Int32Array(runCount);
+  const securityRunSecIdx = new Int32Array(runCount);
+  const secIdx = new Int32Array(rowCount);
+  const securityCodes: string[] = [];
+  const codeToSecIdx = new Map<string, number>();
+
+  for (let r = 0; r < runCount; r += 1) {
+    const start = securityRunStarts[r];
+    const nextStart = r + 1 < runCount ? securityRunStarts[r + 1] : rowCount;
+    securityRunLengths[r] = nextStart - start;
+
+    const code = runCodes[r];
+    let sIdx = codeToSecIdx.get(code);
+    if (sIdx === undefined) {
+      sIdx = securityCodes.length;
+      codeToSecIdx.set(code, sIdx);
+      securityCodes.push(code);
+    }
+    securityRunSecIdx[r] = sIdx;
+    secIdx.fill(sIdx, start, nextStart);
+  }
+
+  const selectExprs: pl.Expr[] = [
+    pl.col(PANEL_COLUMNS.TIMESTAMP_MS).cast(pl.Float64),
+    pl.col(PANEL_COLUMNS.OPEN).cast(pl.Float64),
+    pl.col(PANEL_COLUMNS.HIGH).cast(pl.Float64),
+    pl.col(PANEL_COLUMNS.LOW).cast(pl.Float64),
+    pl.col(PANEL_COLUMNS.CLOSE).cast(pl.Float64),
+    pl.col(PANEL_COLUMNS.VOLUME).cast(pl.Float64),
+    pl.col(PANEL_COLUMNS.AMOUNT).cast(pl.Float64),
+    pl.col(PANEL_COLUMNS.IS_SUSPENDED).fillNull(false).cast(pl.UInt8),
+    pl.col(PANEL_COLUMNS.TRADABLE_MASK).fillNull(false).cast(pl.UInt8),
+  ];
+  if (includeAdjFactor) {
+    selectExprs.push(pl.col(PANEL_COLUMNS.ADJ_FACTOR).cast(pl.Float64));
+  }
+  for (const colName of requestedExtras) {
+    selectExprs.push(
+      pl
+        .col(colName)
+        .cast(pl.Float64)
+        .fillNull(pl.lit(Number.NaN))
+        .alias(colName),
+    );
+  }
+
+  const extracted = dataFrame
+    .lazy()
+    .select(...selectExprs)
+    .collectSync();
+  const extra: Record<string, Float64Array> = {};
+  for (const colName of requestedExtras) {
+    extra[colName] = extracted
+      .getColumn(colName)
+      .toTypedArray() as Float64Array;
+  }
+
+  return {
+    rowCount,
+    timestampMs: extracted
+      .getColumn(PANEL_COLUMNS.TIMESTAMP_MS)
+      .toTypedArray() as Float64Array,
+    securityCodes,
+    secIdx,
+    securityRunStarts,
+    securityRunLengths,
+    securityRunSecIdx,
+    open: extracted
+      .getColumn(PANEL_COLUMNS.OPEN)
+      .toTypedArray() as Float64Array,
+    high: extracted
+      .getColumn(PANEL_COLUMNS.HIGH)
+      .toTypedArray() as Float64Array,
+    low: extracted.getColumn(PANEL_COLUMNS.LOW).toTypedArray() as Float64Array,
+    close: extracted
+      .getColumn(PANEL_COLUMNS.CLOSE)
+      .toTypedArray() as Float64Array,
+    volume: extracted
+      .getColumn(PANEL_COLUMNS.VOLUME)
+      .toTypedArray() as Float64Array,
+    amount: extracted
+      .getColumn(PANEL_COLUMNS.AMOUNT)
+      .toTypedArray() as Float64Array,
+    ...(includeAdjFactor
+      ? {
+          adjFactor: extracted
+            .getColumn(PANEL_COLUMNS.ADJ_FACTOR)
+            .toTypedArray() as Float64Array,
+        }
+      : {}),
+    isSuspended: extracted
+      .getColumn(PANEL_COLUMNS.IS_SUSPENDED)
+      .toTypedArray() as Uint8Array,
+    tradableMask: extracted
+      .getColumn(PANEL_COLUMNS.TRADABLE_MASK)
+      .toTypedArray() as Uint8Array,
+    extra,
+  };
+}
+
 export function createPanelFrame(options: {
   readonly dataFrame: pl.DataFrame;
   readonly securityCodes: readonly string[];
   readonly cacheHit: boolean;
   readonly cacheKey: string | null;
   readonly dataWatermark: string;
+  readonly rawSource?: PanelRawColumnarData;
 }): PanelFrame {
-  const { dataFrame, securityCodes, cacheHit, cacheKey, dataWatermark } =
-    options;
+  const {
+    dataFrame,
+    securityCodes,
+    cacheHit,
+    cacheKey,
+    dataWatermark,
+    rawSource,
+  } = options;
   const columns = [...dataFrame.columns];
+  const columnSet = new Set(columns);
   const rowCount = dataFrame.height;
   let cachedColumnsView: PanelColumnsView | null = null;
 
@@ -1282,6 +1576,34 @@ export function createPanelFrame(options: {
       };
       return cachedColumnsView;
     },
+    toTypedColumns(
+      typedOptions?: PanelTypedColumnsOptions,
+    ): PanelTypedColumnsView {
+      const requestedExtras = resolveRequestedExtraColumns(
+        columns,
+        columnSet,
+        typedOptions?.extraColumns,
+      );
+      const includeAdjFactor = typedOptions?.includeAdjFactor !== false;
+      if (rowCount === 0) {
+        return buildEmptyTypedColumnsView(requestedExtras, includeAdjFactor);
+      }
+      if (rawSource !== undefined && rawSource.rowCount === rowCount) {
+        return extractTypedColumnsFromRawSource(
+          dataFrame,
+          rawSource,
+          rowCount,
+          requestedExtras,
+          includeAdjFactor,
+        );
+      }
+      return extractTypedColumnsFromDataFrame(
+        dataFrame,
+        rowCount,
+        requestedExtras,
+        includeAdjFactor,
+      );
+    },
   };
 }
 
@@ -1340,5 +1662,6 @@ export function materializePanelFrame(
     cacheHit,
     cacheKey,
     dataWatermark,
+    rawSource: raw,
   });
 }

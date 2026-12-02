@@ -21,8 +21,10 @@ import type {
   DailyStopTriggerResult,
   ExitConfig,
   ExitStage,
+  IgnitionType,
   Intraday5mDecision,
   Intraday5mObservationState,
+  PrecomputedEntrySignal,
   SectorIgnitionEntryAnchor,
   SectorIgnitionExitState,
   StopExecutionMode,
@@ -94,7 +96,9 @@ export interface DailyEodBarInput {
 
 export interface DailyEodExitInput {
   readonly state: SectorIgnitionExitState;
-  readonly anchor: SectorIgnitionEntryAnchor;
+  readonly anchor:
+    | SectorIgnitionEntryAnchor
+    | Pick<PrecomputedEntrySignal, 'signalAnchorPriceLi' | 'atr0Li'>;
   readonly config: ExitConfig;
   readonly isFillDay: boolean;
   readonly bar: DailyEodBarInput;
@@ -140,23 +144,29 @@ function resolveStageStopExecution(
   }
 }
 
-/**
- * 初始化持仓开仓日（T+1 成交瞬间）的不可变 S1 出场状态。
- * 根据当前 `ExitConfig.s1SlInitMode` 与入场锚点重新派生 S1 初始硬止损价。
- */
-export function createInitialExitState(
-  anchor: SectorIgnitionEntryAnchor,
-  config: ExitConfig,
-  options?: InitialExitStateOptions,
-): SectorIgnitionExitState {
-  const signalAnchorPriceLi = BigInt(anchor.signalAnchorPriceLi);
-  const entryOpenLi = BigInt(anchor.custom.entryOpenLi);
-  const entryLowLi = BigInt(anchor.entryLowLi);
-  const bodyMidLi = BigInt(anchor.custom.bodyMidLi);
-  const atr0Li = BigInt(anchor.atr0Li);
+function deriveInitialExitState(params: {
+  readonly ignitionType: IgnitionType;
+  readonly signalAnchorPriceLi: Li;
+  readonly entryOpenLi: Li;
+  readonly entryLowLi: Li;
+  readonly bodyMidLi: Li;
+  readonly atr0Li: Li;
+  readonly config: ExitConfig;
+  readonly options?: InitialExitStateOptions;
+}): SectorIgnitionExitState {
+  const {
+    ignitionType,
+    signalAnchorPriceLi,
+    entryOpenLi,
+    entryLowLi,
+    bodyMidLi,
+    atr0Li,
+    config,
+    options,
+  } = params;
 
   const unifiedStopPriceLi = buildInitialDefensePriceLi({
-    ignitionType: anchor.custom.ignitionType,
+    ignitionType,
     s1SlInitMode: config.s1SlInitMode,
     signalAnchorPriceLi,
     entryOpenLi,
@@ -179,6 +189,48 @@ export function createInitialExitState(
     openGapObserveActive,
     first15mLowLi: null,
   };
+}
+
+/**
+ * 初始化持仓开仓日（T+1 成交瞬间）的不可变 S1 出场状态。
+ * 根据当前 `ExitConfig.s1SlInitMode` 与入场锚点重新派生 S1 初始硬止损价。
+ */
+export function createInitialExitState(
+  anchor: SectorIgnitionEntryAnchor,
+  config: ExitConfig,
+  options?: InitialExitStateOptions,
+): SectorIgnitionExitState {
+  return deriveInitialExitState({
+    ignitionType: anchor.custom.ignitionType,
+    signalAnchorPriceLi: BigInt(anchor.signalAnchorPriceLi),
+    entryOpenLi: BigInt(anchor.custom.entryOpenLi),
+    entryLowLi: BigInt(anchor.entryLowLi),
+    bodyMidLi: BigInt(anchor.custom.bodyMidLi),
+    atr0Li: BigInt(anchor.atr0Li),
+    config,
+    options,
+  });
+}
+
+/**
+ * 基于已预转换整数厘价格的退出无关入场信号初始化 S1 出场状态。
+ * 严格按当前 `config.s1SlInitMode` 动态计算初始止损线。
+ */
+export function createInitialExitStateFromSignal(
+  signal: PrecomputedEntrySignal,
+  config: ExitConfig,
+  options?: InitialExitStateOptions,
+): SectorIgnitionExitState {
+  return deriveInitialExitState({
+    ignitionType: signal.ignitionType,
+    signalAnchorPriceLi: signal.signalAnchorPriceLi,
+    entryOpenLi: signal.entryOpenLi,
+    entryLowLi: signal.entryLowLi,
+    bodyMidLi: signal.bodyMidLi,
+    atr0Li: signal.atr0Li,
+    config,
+    options,
+  });
 }
 
 /**
@@ -343,8 +395,12 @@ export function evaluateDailyEodExit(
     };
   }
 
-  const signalAnchorPriceLi = BigInt(anchor.signalAnchorPriceLi);
-  const atr0Li = BigInt(anchor.atr0Li);
+  const signalAnchorPriceLi =
+    typeof anchor.signalAnchorPriceLi === 'bigint'
+      ? anchor.signalAnchorPriceLi
+      : BigInt(anchor.signalAnchorPriceLi);
+  const atr0Li =
+    typeof anchor.atr0Li === 'bigint' ? anchor.atr0Li : BigInt(anchor.atr0Li);
   const atr20 = isFinitePositiveNumber(bar.atr20) ? bar.atr20 : 0;
 
   const s3Triggered = evaluateS3Promotion(

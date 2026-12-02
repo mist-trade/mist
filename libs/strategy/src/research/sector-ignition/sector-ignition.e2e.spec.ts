@@ -17,6 +17,7 @@ import {
   runPhase2EntryStudy,
   runPhase3ExitAblation,
   SECTOR_IGNITION_FEATURE_SPECS,
+  SECTOR_IGNITION_REQUIRED_FEATURE_ALIASES,
   type Intraday5mObservationState,
   type SectorSecurityMeta,
 } from './index';
@@ -334,6 +335,34 @@ describe('Sector Ignition Offline E2E (LocalFixturePanelDataAdapter -> SI-03 -> 
     expect(phase3.temporalOosAggregate.closedTrades).toBeGreaterThan(0);
     expect(phase3.holdoutOosAggregate.closedTrades).toBeGreaterThan(0);
     expect(phase3.goNoGo.gates).toHaveLength(4);
+
+    // Verify frame.toTypedColumns() zero-copy path produces identical Phase 2 and Phase 3 outputs
+    const typedColumns = frame.toTypedColumns({
+      extraColumns: SECTOR_IGNITION_REQUIRED_FEATURE_ALIASES,
+      includeAdjFactor: false,
+    });
+    const typedSeriesList = buildDailySecuritySeries(
+      typedColumns,
+      fixture.researchMetaByCode,
+    );
+    const typedPhase2 = runPhase2EntryStudy(typedSeriesList, {
+      inSampleStartDate: '2024-01-01',
+      inSampleEndDate: '2024-12-31',
+      allowFallbackWhenBelowThreshold: true,
+    });
+    const typedPhase3 = runPhase3ExitAblation(
+      typedSeriesList,
+      typedPhase2.selection.winner.config,
+      {
+        inSampleStartDate: '2024-01-01',
+        inSampleEndDate: '2024-12-31',
+        oosStartDate: '2025-01-01',
+        endDate: '2025-04-30',
+        allowFallbackWhenBelowThreshold: true,
+      },
+    );
+    expect(typedPhase2).toEqual(phase2);
+    expect(typedPhase3).toEqual(phase3);
 
     // Verify 5m intraday observation path through LocalFixturePanelDataAdapter.loadIntradayBars
     const intradayMap = await adapter.loadIntradayBars({

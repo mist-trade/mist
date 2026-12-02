@@ -64,3 +64,19 @@ export interface ComprehensiveRiskPerformanceResult
   /** 一字跌停顺延导致的额外滑点亏损总额 */
   readonly totalLiquidityDelayPenalty: number;
 }
+
+export interface BatchDualPortfolioRiskInput {
+  readonly compoundNavSeries: readonly number[] | Float64Array;
+  readonly simpleNavSeries: readonly number[] | Float64Array;
+  readonly compoundDailyReturns: readonly number[] | Float64Array;
+  readonly simpleDailyReturns: readonly number[] | Float64Array;
+}
+
+export interface BatchDualPortfolioRiskResult {
+  readonly compoundMaxDrawdown: number;
+  readonly compoundSharpe: number;
+  readonly compoundSortino: number;
+  readonly simpleMaxDrawdown: number;
+  readonly simpleSharpe: number;
+  readonly simpleSortino: number;
+}

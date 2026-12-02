@@ -1,4 +1,8 @@
-import { computeOverfittingRatio } from '@app/indicators';
+import {
+  computeBatchDualPortfolioRiskMetrics,
+  computeOverfittingRatio,
+  type BatchDualPortfolioRiskResult,
+} from '@app/indicators';
 import type { FeeConfigLi } from '../../trading/fees';
 import { liToYuan, type Li } from '../../trading/money';
 import { partitionTrackGroups } from './panel-series-builder';
@@ -43,10 +47,13 @@ import type {
   GoNoGoGateResult,
   Phase3AblationAndValidationResult,
   Phase3VariantResult,
+  PrecomputedSecurityContext,
   S3NetAlphaAttribution,
 } from './sector-ignition.types';
 import {
+  assembleBacktestPerformanceMetrics,
   buildBacktestPerformanceMetrics,
+  buildPrecomputedSecurityContext,
   computeSimpleProfitFactorFromTrades,
   runSingleAssetBacktest,
 } from './single-asset-backtester';
@@ -529,6 +536,23 @@ interface PartitionCalendarIndex {
   readonly dayToIndex: ReadonlyMap<string, number>;
 }
 
+interface PartitionExecutionRaw {
+  readonly portfolioSeedCashYuan: number;
+  readonly tradingDays: readonly string[];
+  readonly compoundNavWithSeed: Float64Array;
+  readonly simpleNavWithSeed: Float64Array;
+  readonly compoundDailyReturns: Float64Array;
+  readonly simpleDailyReturns: Float64Array;
+  readonly lastCompoundNav: number;
+  readonly lastSimpleNav: number;
+  readonly trades: readonly BacktestTradeRecord[];
+  readonly tradeRuns: BacktestRunResult[];
+  readonly coveredSecurityCount: number;
+  readonly securitiesWithMin15Trades: number;
+  readonly limitUpRejectedCount: number;
+  readonly limitDownDelayedCount: number;
+}
+
 function buildPartitionCalendarIndex(
   seriesList: readonly DailySecuritySeries[],
   evalStartDate: string,
@@ -551,8 +575,60 @@ function buildPartitionCalendarIndex(
   return { tradingDays, dayToIndex };
 }
 
-function executeAndAggregatePartition(params: {
+function buildPortfolioNavAndReturnSeries(
+  portfolioSeedCashYuan: number,
+  dayCount: number,
+  dailyCompoundPnl: Float64Array,
+  dailySimplePnl: Float64Array,
+): {
+  readonly compoundNavWithSeed: Float64Array;
+  readonly simpleNavWithSeed: Float64Array;
+  readonly compoundDailyReturns: Float64Array;
+  readonly simpleDailyReturns: Float64Array;
+  readonly lastCompoundNav: number;
+  readonly lastSimpleNav: number;
+} {
+  const compoundDailyReturns = new Float64Array(dayCount);
+  const simpleDailyReturns = new Float64Array(dayCount);
+  const compoundNavWithSeed = new Float64Array(dayCount > 0 ? dayCount + 1 : 0);
+  const simpleNavWithSeed = new Float64Array(dayCount > 0 ? dayCount + 1 : 0);
+
+  let currentCompoundNav = portfolioSeedCashYuan;
+  let currentSimpleNav = portfolioSeedCashYuan;
+  if (dayCount > 0) {
+    compoundNavWithSeed[0] = portfolioSeedCashYuan;
+    simpleNavWithSeed[0] = portfolioSeedCashYuan;
+  }
+
+  for (let t = 0; t < dayCount; t += 1) {
+    const compPnl = dailyCompoundPnl[t] ?? 0;
+    const simpPnl = dailySimplePnl[t] ?? 0;
+    const compRet = currentCompoundNav > 0 ? compPnl / currentCompoundNav : 0;
+    const simpRet =
+      portfolioSeedCashYuan > 0 ? simpPnl / portfolioSeedCashYuan : 0;
+
+    compoundDailyReturns[t] = compRet;
+    simpleDailyReturns[t] = simpRet;
+
+    currentCompoundNav += compPnl;
+    currentSimpleNav += simpPnl;
+    compoundNavWithSeed[t + 1] = currentCompoundNav;
+    simpleNavWithSeed[t + 1] = currentSimpleNav;
+  }
+
+  return {
+    compoundNavWithSeed,
+    simpleNavWithSeed,
+    compoundDailyReturns,
+    simpleDailyReturns,
+    lastCompoundNav: currentCompoundNav,
+    lastSimpleNav: currentSimpleNav,
+  };
+}
+
+function executePartitionRaw(params: {
   readonly seriesList: readonly DailySecuritySeries[];
+  readonly precomputedContexts: readonly PrecomputedSecurityContext[];
   readonly entryConfig: EntryRuleConfig;
   readonly exitConfig: ExitConfig;
   readonly evalStartDate: string;
@@ -562,12 +638,10 @@ function executeAndAggregatePartition(params: {
   readonly feeConfig: FeeConfigLi | undefined;
   readonly calendar: PartitionCalendarIndex;
   readonly retainTradeRuns: boolean;
-}): {
-  readonly portfolio: AggregatedBacktestPortfolio;
-  readonly tradeRuns: BacktestRunResult[];
-} {
+}): PartitionExecutionRaw {
   const {
     seriesList,
+    precomputedContexts,
     entryConfig,
     exitConfig,
     evalStartDate,
@@ -581,8 +655,9 @@ function executeAndAggregatePartition(params: {
 
   const seedCashYuan = liToYuan(seedCashLi);
   const portfolioSeedCashYuan = PORTFOLIO_REFERENCE_SLOTS * seedCashYuan;
-  const dailyCompoundPnl = new Float64Array(calendar.tradingDays.length);
-  const dailySimplePnl = new Float64Array(calendar.tradingDays.length);
+  const dayCount = calendar.tradingDays.length;
+  const dailyCompoundPnl = new Float64Array(dayCount);
+  const dailySimplePnl = new Float64Array(dayCount);
   const allTrades: BacktestTradeRecord[] = [];
   const tradeRuns: BacktestRunResult[] = [];
   let coveredSecurityCount = 0;
@@ -590,7 +665,9 @@ function executeAndAggregatePartition(params: {
   let limitUpRejectedCount = 0;
   let limitDownDelayedCount = 0;
 
-  for (const series of seriesList) {
+  for (let i = 0; i < seriesList.length; i += 1) {
+    const series = seriesList[i];
+    const precomputed = precomputedContexts[i];
     const run = runSingleAssetBacktest(series, entryConfig, exitConfig, {
       evalStartDate,
       evalEndDate,
@@ -598,13 +675,12 @@ function executeAndAggregatePartition(params: {
       seedCashLi,
       feeConfig,
       computeRiskMetrics: false,
-    });
-    accumulateRunDailyPnl({
-      run,
-      seedCashYuan,
-      dayToIndex: calendar.dayToIndex,
-      dailyCompoundPnl,
-      dailySimplePnl,
+      precomputed,
+      pnlSink: {
+        dailyCompoundPnl,
+        dailySimplePnl,
+        calendarDayIndices: precomputed.calendarDayIndices!,
+      },
     });
     if (run.trades.length > 0) {
       coveredSecurityCount += 1;
@@ -632,19 +708,58 @@ function executeAndAggregatePartition(params: {
     limitDownDelayedCount += run.metrics.limitDownDelayedCount;
   }
 
+  const navAndReturns = buildPortfolioNavAndReturnSeries(
+    portfolioSeedCashYuan,
+    dayCount,
+    dailyCompoundPnl,
+    dailySimplePnl,
+  );
+
   return {
-    portfolio: finalizeAggregatedPortfolio({
-      portfolioSeedCashYuan,
-      tradingDays: calendar.tradingDays,
-      dailyCompoundPnl,
-      dailySimplePnl,
-      trades: allTrades,
-      coveredSecurityCount,
-      securitiesWithMin15Trades,
-      limitUpRejectedCount,
-      limitDownDelayedCount,
-    }),
+    portfolioSeedCashYuan,
+    tradingDays: calendar.tradingDays,
+    compoundNavWithSeed: navAndReturns.compoundNavWithSeed,
+    simpleNavWithSeed: navAndReturns.simpleNavWithSeed,
+    compoundDailyReturns: navAndReturns.compoundDailyReturns,
+    simpleDailyReturns: navAndReturns.simpleDailyReturns,
+    lastCompoundNav: navAndReturns.lastCompoundNav,
+    lastSimpleNav: navAndReturns.lastSimpleNav,
+    trades: allTrades,
     tradeRuns,
+    coveredSecurityCount,
+    securitiesWithMin15Trades,
+    limitUpRejectedCount,
+    limitDownDelayedCount,
+  };
+}
+
+function materializePortfolioFromBatchRisk(
+  raw: PartitionExecutionRaw,
+  risk: BatchDualPortfolioRiskResult,
+): AggregatedBacktestPortfolio {
+  const aggregateMetrics = assembleBacktestPerformanceMetrics({
+    seedCashYuan: raw.portfolioSeedCashYuan,
+    dayCount: raw.tradingDays.length,
+    lastCompoundNav: raw.lastCompoundNav,
+    lastSimpleNav: raw.lastSimpleNav,
+    compoundMaxDrawdown: risk.compoundMaxDrawdown,
+    compoundSharpe: risk.compoundSharpe,
+    compoundSortino: risk.compoundSortino,
+    simpleMaxDrawdown: risk.simpleMaxDrawdown,
+    simpleSharpe: risk.simpleSharpe,
+    simpleSortino: risk.simpleSortino,
+    trades: raw.trades,
+    limitUpRejectedCount: raw.limitUpRejectedCount,
+    limitDownDelayedCount: raw.limitDownDelayedCount,
+  });
+
+  return {
+    aggregateMetrics,
+    coveredSecurityCount: raw.coveredSecurityCount,
+    securitiesWithMin15Trades: raw.securitiesWithMin15Trades,
+    tradingDays: raw.tradingDays,
+    compoundDailyReturns: Array.from(raw.compoundDailyReturns),
+    simpleDailyReturns: Array.from(raw.simpleDailyReturns),
   };
 }
 
@@ -677,35 +792,67 @@ export function runPhase3ExitAblation(
     inSampleStartDate,
     inSampleEndDate,
   );
+  const precomputedIsContexts = partitioned.inSampleSeries.map((series) =>
+    buildPrecomputedSecurityContext(
+      series,
+      lockedEntryConfig,
+      inSampleStartDate,
+      inSampleEndDate,
+      inSampleCalendar.dayToIndex,
+    ),
+  );
 
-  const inSampleRunsByVariant: BacktestRunResult[][] = [];
-  const inSamplePortfoliosByVariant: AggregatedBacktestPortfolio[] = [];
-  const ablationVariants: Phase3VariantResult[] = [];
-
+  const rawIsExecutions: PartitionExecutionRaw[] = [];
   for (
     let variantIndex = 0;
     variantIndex < ablationGrid.length;
     variantIndex += 1
   ) {
     const entry = ablationGrid[variantIndex];
-    const { portfolio, tradeRuns } = executeAndAggregatePartition({
-      seriesList: partitioned.inSampleSeries,
-      entryConfig: lockedEntryConfig,
-      exitConfig: entry.config,
-      evalStartDate: inSampleStartDate,
-      evalEndDate: inSampleEndDate,
-      slippageRatio,
-      seedCashLi,
-      feeConfig,
-      calendar: inSampleCalendar,
-      retainTradeRuns: true,
-    });
+    rawIsExecutions.push(
+      executePartitionRaw({
+        seriesList: partitioned.inSampleSeries,
+        precomputedContexts: precomputedIsContexts,
+        entryConfig: lockedEntryConfig,
+        exitConfig: entry.config,
+        evalStartDate: inSampleStartDate,
+        evalEndDate: inSampleEndDate,
+        slippageRatio,
+        seedCashLi,
+        feeConfig,
+        calendar: inSampleCalendar,
+        retainTradeRuns: true,
+      }),
+    );
+  }
+
+  const isRiskBatch = computeBatchDualPortfolioRiskMetrics(
+    rawIsExecutions.map((raw) => ({
+      compoundNavSeries: raw.compoundNavWithSeed,
+      simpleNavSeries: raw.simpleNavWithSeed,
+      compoundDailyReturns: raw.compoundDailyReturns,
+      simpleDailyReturns: raw.simpleDailyReturns,
+    })),
+    { annualRiskFreeRate: PORTFOLIO_ANNUAL_RISK_FREE_RATE },
+  );
+
+  const inSamplePortfoliosByVariant: AggregatedBacktestPortfolio[] = [];
+  const ablationVariants: Phase3VariantResult[] = [];
+  for (
+    let variantIndex = 0;
+    variantIndex < ablationGrid.length;
+    variantIndex += 1
+  ) {
+    const entry = ablationGrid[variantIndex];
+    const portfolio = materializePortfolioFromBatchRisk(
+      rawIsExecutions[variantIndex],
+      isRiskBatch[variantIndex],
+    );
     const eligibleForSelection =
       portfolio.aggregateMetrics.simpleProfitFactor >=
         PHASE3_MIN_PROFIT_FACTOR &&
       portfolio.aggregateMetrics.closedTrades >= PHASE3_MIN_CLOSED_TRADES;
 
-    inSampleRunsByVariant.push(tradeRuns);
     inSamplePortfoliosByVariant.push(portfolio);
     ablationVariants.push({
       variantIndex,
@@ -723,7 +870,7 @@ export function runPhase3ExitAblation(
     options?.allowFallbackWhenBelowThreshold,
   );
   const winningExitConfig: ExitConfig = winner.config;
-  const winningIsRuns = inSampleRunsByVariant[isRunsCacheIndex];
+  const winningIsRuns = rawIsExecutions[isRunsCacheIndex].tradeRuns;
   const winningIsPortfolio = inSamplePortfoliosByVariant[isRunsCacheIndex];
 
   // Blind Temporal OOS (all tracks, oosStartDate ~ endDate)
@@ -732,8 +879,18 @@ export function runPhase3ExitAblation(
     oosStartDate,
     endDate,
   );
-  const { portfolio: temporalOosPortfolio } = executeAndAggregatePartition({
+  const precomputedTemporalOos = partitioned.allSeries.map((series) =>
+    buildPrecomputedSecurityContext(
+      series,
+      lockedEntryConfig,
+      oosStartDate,
+      endDate,
+      temporalOosCalendar.dayToIndex,
+    ),
+  );
+  const temporalOosRaw = executePartitionRaw({
     seriesList: partitioned.allSeries,
+    precomputedContexts: precomputedTemporalOos,
     entryConfig: lockedEntryConfig,
     exitConfig: winningExitConfig,
     evalStartDate: oosStartDate,
@@ -751,8 +908,18 @@ export function runPhase3ExitAblation(
     inSampleStartDate,
     endDate,
   );
-  const { portfolio: holdoutOosPortfolio } = executeAndAggregatePartition({
+  const precomputedHoldoutOos = partitioned.holdoutSeries.map((series) =>
+    buildPrecomputedSecurityContext(
+      series,
+      lockedEntryConfig,
+      inSampleStartDate,
+      endDate,
+      holdoutOosCalendar.dayToIndex,
+    ),
+  );
+  const holdoutOosRaw = executePartitionRaw({
     seriesList: partitioned.holdoutSeries,
+    precomputedContexts: precomputedHoldoutOos,
     entryConfig: lockedEntryConfig,
     exitConfig: winningExitConfig,
     evalStartDate: inSampleStartDate,
@@ -763,6 +930,32 @@ export function runPhase3ExitAblation(
     calendar: holdoutOosCalendar,
     retainTradeRuns: false,
   });
+
+  const oosRiskBatch = computeBatchDualPortfolioRiskMetrics(
+    [
+      {
+        compoundNavSeries: temporalOosRaw.compoundNavWithSeed,
+        simpleNavSeries: temporalOosRaw.simpleNavWithSeed,
+        compoundDailyReturns: temporalOosRaw.compoundDailyReturns,
+        simpleDailyReturns: temporalOosRaw.simpleDailyReturns,
+      },
+      {
+        compoundNavSeries: holdoutOosRaw.compoundNavWithSeed,
+        simpleNavSeries: holdoutOosRaw.simpleNavWithSeed,
+        compoundDailyReturns: holdoutOosRaw.compoundDailyReturns,
+        simpleDailyReturns: holdoutOosRaw.simpleDailyReturns,
+      },
+    ],
+    { annualRiskFreeRate: PORTFOLIO_ANNUAL_RISK_FREE_RATE },
+  );
+  const temporalOosPortfolio = materializePortfolioFromBatchRisk(
+    temporalOosRaw,
+    oosRiskBatch[0],
+  );
+  const holdoutOosPortfolio = materializePortfolioFromBatchRisk(
+    holdoutOosRaw,
+    oosRiskBatch[1],
+  );
 
   const goNoGo = evaluateGoNoGoGate({
     inSampleStartDate,

@@ -28,6 +28,7 @@ import {
   SECTOR_IGNITION_EXECUTION_MODE,
   SECTOR_IGNITION_FEATURE_SPECS,
   SECTOR_IGNITION_MIN_LISTED_TRADING_DAYS,
+  SECTOR_IGNITION_REQUIRED_FEATURE_ALIASES,
   SECTOR_IGNITION_WARMUP_CALENDAR_DAYS,
   V1_DAILY_DEGRADATIONS,
   type EntryRuleConfig,
@@ -395,10 +396,13 @@ async function runCli(): Promise<void> {
       `[sector-ignition] Timing loadDailyPanel=${formatElapsedSeconds(tLoadPanel)} (rows=${frame.rowCount})`,
     );
 
-    const tToColumns = Date.now();
-    const columns = frame.toColumns();
+    const tToTypedColumns = Date.now();
+    const columns = frame.toTypedColumns({
+      extraColumns: SECTOR_IGNITION_REQUIRED_FEATURE_ALIASES,
+      includeAdjFactor: false,
+    });
     console.log(
-      `[sector-ignition] Timing toColumns=${formatElapsedSeconds(tToColumns)}`,
+      `[sector-ignition] Timing toTypedColumns=${formatElapsedSeconds(tToTypedColumns)}`,
     );
 
     const tBuildSeries = Date.now();

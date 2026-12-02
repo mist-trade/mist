@@ -1,8 +1,6 @@
-import { MARKET_SOURCES, PERIOD_MINUTES } from '@app/constants';
 import {
   FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE,
-  isOneWordLimitUp,
-  type StrategyBar,
+  isOneWordLimitUpRaw,
 } from '@app/market-data';
 import { evaluateEntryAtBar } from './entry-rules';
 import { partitionTrackGroups } from './panel-series-builder';
@@ -36,7 +34,6 @@ import type {
 } from './sector-ignition.types';
 
 const CALENDAR_YEAR_PREFIX_LEN = 4;
-const BAR_TYPE_COMPLETE = 'complete' as const;
 
 interface HorizonSample {
   readonly forwardReturn: number;
@@ -134,27 +131,6 @@ function buildBucketStats(
   });
 }
 
-function makeNextDayStrategyBar(
-  series: DailySecuritySeries,
-  nextIndex: number,
-): StrategyBar {
-  return {
-    securityId: 0,
-    securityCode: series.securityCode,
-    source: MARKET_SOURCES.VENDOR_A,
-    period: PERIOD_MINUTES['1d'],
-    timestamp: new Date(series.timestampMs[nextIndex]),
-    open: series.open[nextIndex],
-    high: series.high[nextIndex],
-    low: series.low[nextIndex],
-    close: series.close[nextIndex],
-    volume: String(series.volume[nextIndex]),
-    amount: String(series.amount[nextIndex]),
-    type: BAR_TYPE_COMPLETE,
-    isSuspended: series.isSuspended[nextIndex],
-  };
-}
-
 function evaluateVariantOnInSampleSeries(
   inSampleSeries: readonly DailySecuritySeries[],
   variantIndex: number,
@@ -215,7 +191,7 @@ function evaluateVariantOnInSampleSeries(
       const entryOpen = series.open[entryIndex];
       const signalClose = series.close[i];
       if (
-        series.isSuspended[entryIndex] ||
+        Boolean(series.isSuspended[entryIndex]) ||
         !Number.isFinite(entryOpen) ||
         entryOpen <= 0 ||
         !Number.isFinite(signalClose) ||
@@ -225,11 +201,20 @@ function evaluateVariantOnInSampleSeries(
         continue;
       }
 
-      const nextBar = makeNextDayStrategyBar(series, entryIndex);
       if (
-        isOneWordLimitUp(nextBar, signalClose, series.meta.cname, {
-          toleranceRatio: FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE,
-        })
+        isOneWordLimitUpRaw(
+          entryOpen,
+          series.high[entryIndex],
+          series.low[entryIndex],
+          series.close[entryIndex],
+          signalClose,
+          series.securityCode,
+          series.timestampMs[entryIndex],
+          series.meta.cname,
+          {
+            toleranceRatio: FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE,
+          },
+        )
       ) {
         rejectedLimitUpCount += 1;
         continue;
@@ -288,7 +273,9 @@ function evaluateVariantOnInSampleSeries(
         }
         if (horizon === PHASE2_TAIL_HORIZON) {
           tailEligibleCount += 1;
-          const atrVal = series.atr20[i] ?? 0;
+          const rawAtr = series.atr20[i];
+          const atrVal =
+            typeof rawAtr === 'number' && Number.isFinite(rawAtr) ? rawAtr : 0;
           if (
             atrVal > 0 &&
             mfe >= (PHASE2_TAIL_ATR_MULTIPLIER * atrVal) / entryOpen

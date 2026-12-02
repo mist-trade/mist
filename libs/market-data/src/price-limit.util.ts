@@ -162,10 +162,15 @@ export function calculatePriceLimits(
   return { limitUp, limitDown };
 }
 
-function isOneWordLimitDirection(
-  bar: StrategyBar,
+function isOneWordLimitDirectionRaw(
+  open: number,
+  high: number,
+  low: number,
+  close: number,
   prevClose: number,
   isLimitUp: boolean,
+  securityCode: string | undefined,
+  effectiveTimestampMs: number,
   securityName?: string,
   options?: OneWordLimitOptions,
 ): boolean {
@@ -176,18 +181,17 @@ function isOneWordLimitDirection(
     );
   }
   if (!Number.isFinite(prevClose) || prevClose <= 0) return false;
-  const isFourPricesEqual =
-    bar.open === bar.close && bar.high === bar.low && bar.open === bar.high;
+  const isFourPricesEqual = open === close && high === low && open === high;
   if (!isFourPricesEqual) return false;
 
-  const effectiveTs = options?.effectiveTimestampMs ?? bar.timestamp.getTime();
+  const effectiveTs = options?.effectiveTimestampMs ?? effectiveTimestampMs;
   if (tolerance > 0) {
     const limitRatio = getPriceLimitRatio(
-      bar.securityCode,
+      securityCode,
       securityName,
       effectiveTs,
     );
-    const barRet = (bar.open - prevClose) / prevClose;
+    const barRet = (open - prevClose) / prevClose;
     return isLimitUp
       ? barRet >= limitRatio - tolerance
       : barRet <= -(limitRatio - tolerance);
@@ -195,11 +199,67 @@ function isOneWordLimitDirection(
 
   const { limitUp, limitDown } = calculatePriceLimits(
     prevClose,
-    bar.securityCode,
+    securityCode,
     securityName,
     effectiveTs,
   );
-  return isLimitUp ? bar.open >= limitUp : bar.open <= limitDown;
+  return isLimitUp ? open >= limitUp : open <= limitDown;
+}
+
+/**
+ * 无对象分配判定原始 OHLC 价格是否为一字涨停板（四价合一封死涨停，流动性为 0）
+ */
+export function isOneWordLimitUpRaw(
+  open: number,
+  high: number,
+  low: number,
+  close: number,
+  prevClose: number,
+  securityCode: string | undefined,
+  effectiveTimestampMs: number,
+  securityName?: string,
+  options?: OneWordLimitOptions,
+): boolean {
+  return isOneWordLimitDirectionRaw(
+    open,
+    high,
+    low,
+    close,
+    prevClose,
+    true,
+    securityCode,
+    effectiveTimestampMs,
+    securityName,
+    options,
+  );
+}
+
+/**
+ * 无对象分配判定原始 OHLC 价格是否为一字跌停板（四价合一封死跌停，流动性为 0）
+ */
+export function isOneWordLimitDownRaw(
+  open: number,
+  high: number,
+  low: number,
+  close: number,
+  prevClose: number,
+  securityCode: string | undefined,
+  effectiveTimestampMs: number,
+  securityName?: string,
+  options?: OneWordLimitOptions,
+): boolean {
+  return isOneWordLimitDirectionRaw(
+    open,
+    high,
+    low,
+    close,
+    prevClose,
+    false,
+    securityCode,
+    effectiveTimestampMs,
+    securityName,
+    options,
+  );
 }
 
 /**
@@ -211,7 +271,17 @@ export function isOneWordLimitUp(
   securityName?: string,
   options?: OneWordLimitOptions,
 ): boolean {
-  return isOneWordLimitDirection(bar, prevClose, true, securityName, options);
+  return isOneWordLimitUpRaw(
+    bar.open,
+    bar.high,
+    bar.low,
+    bar.close,
+    prevClose,
+    bar.securityCode,
+    options?.effectiveTimestampMs ?? bar.timestamp.getTime(),
+    securityName,
+    options,
+  );
 }
 
 /**
@@ -223,5 +293,15 @@ export function isOneWordLimitDown(
   securityName?: string,
   options?: OneWordLimitOptions,
 ): boolean {
-  return isOneWordLimitDirection(bar, prevClose, false, securityName, options);
+  return isOneWordLimitDownRaw(
+    bar.open,
+    bar.high,
+    bar.low,
+    bar.close,
+    prevClose,
+    bar.securityCode,
+    options?.effectiveTimestampMs ?? bar.timestamp.getTime(),
+    securityName,
+    options,
+  );
 }

@@ -530,6 +530,100 @@ describe('mysql-panel-data.adapter', () => {
       expect(frame.securityCodes).toHaveLength(securityCount);
       expect(frame.rowCount).toBe(expectedTotalRows);
     });
+
+    it('packs ordered single-query rows directly with reverse security_id mapping, adjacent overlap dedup, watermark parity, and unordered mock fallback', async () => {
+      const d1Ms = Date.UTC(2024, 0, 1, 16, 0, 0);
+      const d2Ms = Date.UTC(2024, 0, 2, 16, 0, 0);
+      const d3Ms = Date.UTC(2024, 0, 3, 16, 0, 0);
+
+      // DB security_id 30 ('510300') > 10 ('159915'), while caller requests ['510300.SH', '159915.SZ']
+      // Rows are strictly ordered by (security_id ASC, timestamp ASC, source priority)
+      const orderedRows: Array<readonly unknown[]> = [
+        [10, 'qmt', d1Ms, 2.0, 2.1, 1.9, 2.05, 1000, 60_000_000, 0],
+        [10, 'vendor_a', d1Ms, 1.9, 2.0, 1.8, 1.95, 999, 50_000_000, null],
+        [10, 'vendor_a', d2Ms, 2.05, 2.15, 2.0, 2.1, 1200, 70_000_000, null],
+        [30, 'qmt', d1Ms, 3.5, 3.6, 3.4, 3.55, 2000, 80_000_000, 0],
+        [30, 'qmt', d2Ms, 3.55, 3.7, 3.5, 3.65, 2100, 85_000_000, 1],
+        [30, 'vendor_a', d2Ms, 3.4, 3.5, 3.3, 3.45, 500, 20_000_000, null],
+        [30, 'tdx', d3Ms, 3.65, 3.8, 3.6, 3.75, 2200, 90_000_000, null],
+      ];
+
+      // Interleaved / unsorted mock rows containing identical logical dataset
+      const unorderedRows: Array<readonly unknown[]> = [
+        orderedRows[6],
+        orderedRows[2],
+        orderedRows[4],
+        orderedRows[5],
+        orderedRows[0],
+        orderedRows[1],
+        orderedRows[3],
+      ];
+
+      const makeExecutor = (rows: readonly (readonly unknown[])[]) =>
+        new MockQueryExecutor((opts) => {
+          if (opts.sql.includes('FROM `securities`')) {
+            return [
+              [30, '510300'],
+              [10, '159915'],
+            ];
+          }
+          return rows;
+        });
+
+      const directAdapter = new MySqlPanelDataAdapter({
+        executor: makeExecutor(orderedRows),
+      });
+      const fallbackAdapter = new MySqlPanelDataAdapter({
+        executor: makeExecutor(unorderedRows),
+      });
+
+      const query = {
+        securityCodes: ['510300.SH', '159915.SZ'],
+        startDate: new Date(d1Ms),
+        endDate: new Date(d3Ms),
+        tradableMask: { minListedTradingDays: 1, avgAmountWindow: 1 },
+      };
+
+      const directFrame = await directAdapter.loadDailyPanel(query);
+      const fallbackFrame = await fallbackAdapter.loadDailyPanel(query);
+
+      expect(directFrame.rowCount).toBe(5);
+      expect(directFrame.dataWatermark).toBe(`5:${d1Ms}:${d3Ms}:1`);
+      expect(fallbackFrame.dataWatermark).toBe(directFrame.dataWatermark);
+
+      const directCols = directFrame.toColumns();
+      const fallbackCols = fallbackFrame.toColumns();
+      expect(directCols).toEqual(fallbackCols);
+      // Caller order preserved: '510300.SH' (3 rows: d1, d2, d3) before '159915.SZ' (2 rows: d1, d2)
+      expect(directCols.securityCode).toEqual([
+        '510300.SH',
+        '510300.SH',
+        '510300.SH',
+        '159915.SZ',
+        '159915.SZ',
+      ]);
+      expect(directCols.timestampMs).toEqual([d1Ms, d2Ms, d3Ms, d1Ms, d2Ms]);
+      // qmt won overlap on (30, d2Ms) with suspend_flag=1 and (10, d1Ms) with close=2.05
+      expect(directCols.isSuspended).toEqual([
+        false,
+        true,
+        false,
+        false,
+        false,
+      ]);
+      expect(directCols.close).toEqual([3.55, 3.65, 3.75, 2.05, 2.1]);
+
+      // Provider mode with 0 rows for matched securities yields clean empty watermark
+      const emptyProviderAdapter = new MySqlPanelDataAdapter({
+        executor: makeExecutor([]),
+      });
+      const emptyFrame = await emptyProviderAdapter.loadDailyPanel({
+        ...query,
+        sourceSelection: { kind: 'provider', source: 'qmt' },
+      });
+      expect(emptyFrame.rowCount).toBe(0);
+      expect(emptyFrame.dataWatermark).toBe('0:0:0:1');
+    });
   });
 
   describe('MySqlPanelDataAdapter.loadIntradayBars', () => {

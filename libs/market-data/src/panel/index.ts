@@ -30,6 +30,8 @@ export type {
   PanelFrame,
   PanelSecurityMetadata,
   PanelSourceSelection,
+  PanelTypedColumnsOptions,
+  PanelTypedColumnsView,
   TradableMaskOptions,
 } from './panel-data.port';
 export {

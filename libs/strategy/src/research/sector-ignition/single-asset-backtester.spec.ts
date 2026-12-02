@@ -1,8 +1,12 @@
 import { yuanToLi } from '../../trading/money';
-import { runSingleAssetBacktest } from './single-asset-backtester';
+import {
+  buildPrecomputedSecurityContext,
+  runSingleAssetBacktest,
+} from './single-asset-backtester';
 import {
   EXIT_BASELINE_CONFIG,
   PHASE2_STUDY_GRID,
+  PHASE3_EXIT_ABLATION_GRID,
 } from './sector-ignition.constants';
 import type {
   DailySecuritySeries,
@@ -635,5 +639,173 @@ describe('SI-05 single-asset-backtester', () => {
     expect(result.metrics.compoundTotalReturn).toBeGreaterThan(
       result.metrics.simpleTotalReturn,
     );
+  });
+
+  it('matches legacy path bit-for-bit via PrecomputedSecurityContext + pnlSink and isolates S1 stop mode for V02/V03', () => {
+    // Signal bar 2024-07-02: open=0.96, low=0.955, close=1.00, atr=0.04 => bodyMid=0.980
+    // V00 stop = 0.951, V02 (ENTRY_OPEN) stop = 0.960, V03 (BODY_MID) stop = 0.980
+    // Day+1 (07-03): fill @ 1.00; Day+2 (07-04): low=0.975 (triggers V03 @ 0.980, survives V02 & V00!)
+    // Day+3 (07-05): low=0.958 (triggers V02 @ 0.960, survives V00!)
+    const series = makeDailySeries({
+      bars: [
+        {
+          date: '2024-07-01',
+          open: 0.96,
+          high: 0.97,
+          low: 0.95,
+          close: 0.96,
+          volume: 700_000,
+        },
+        {
+          date: '2024-07-02',
+          open: 0.96,
+          high: 1.005,
+          low: 0.955,
+          close: 1.0,
+          volume: 1_500_000,
+          clv: 0.9,
+          ema10: 0.99,
+          ema20: 0.97,
+        },
+        {
+          date: '2024-07-03',
+          open: 1.0,
+          high: 1.02,
+          low: 0.995,
+          close: 1.01,
+          volume: 900_000,
+        },
+        {
+          date: '2024-07-04',
+          open: 0.99,
+          high: 1.01,
+          low: 0.975,
+          close: 1.0,
+          volume: 900_000,
+        },
+        {
+          date: '2024-07-05',
+          open: 0.99,
+          high: 1.0,
+          low: 0.958,
+          close: 0.995,
+          volume: 900_000,
+        },
+        {
+          date: '2024-07-08',
+          open: 0.995,
+          high: 1.03,
+          low: 0.99,
+          close: 1.02,
+          volume: 900_000,
+        },
+        {
+          date: '2024-07-09',
+          open: 1.02,
+          high: 1.02,
+          low: 1.01,
+          close: 1.02,
+          volume: 800_000,
+        },
+      ],
+    });
+
+    const calendarDayToIndex = new Map<string, number>();
+    series.tradingDays.forEach((day, idx) => calendarDayToIndex.set(day, idx));
+
+    const evalStartDate = '2024-07-01';
+    const evalEndDate = '2024-07-09';
+    const precomputed = buildPrecomputedSecurityContext(
+      series,
+      POCKET_PIVOT_ENTRY,
+      evalStartDate,
+      evalEndDate,
+      calendarDayToIndex,
+    );
+
+    const signalObj = precomputed.entrySignals[1];
+    expect(signalObj).not.toBeNull();
+    expect(
+      Object.prototype.hasOwnProperty.call(signalObj, 's1SlInitMode'),
+    ).toBe(false);
+    expect(
+      Object.prototype.hasOwnProperty.call(signalObj, 'initialDefensePriceLi'),
+    ).toBe(false);
+
+    const v00 = EXIT_BASELINE_CONFIG;
+    const v02 = PHASE3_EXIT_ABLATION_GRID.find(
+      (v) => v.config.variantId === 'V02_S1_ENTRY_OPEN',
+    )!.config;
+    const v03 = PHASE3_EXIT_ABLATION_GRID.find(
+      (v) => v.config.variantId === 'V03_S1_BODY_MID',
+    )!.config;
+
+    for (const cfg of [v00, v02, v03]) {
+      const legacyRun = runSingleAssetBacktest(
+        series,
+        POCKET_PIVOT_ENTRY,
+        cfg,
+        {
+          evalStartDate,
+          evalEndDate,
+          slippageRatio: 0,
+        },
+      );
+      const preRun = runSingleAssetBacktest(series, POCKET_PIVOT_ENTRY, cfg, {
+        evalStartDate,
+        evalEndDate,
+        slippageRatio: 0,
+        precomputed,
+      });
+      expect(preRun).toEqual(legacyRun);
+
+      const sinkCompoundPnl = new Float64Array(series.length);
+      const sinkSimplePnl = new Float64Array(series.length);
+      const sinkRun = runSingleAssetBacktest(series, POCKET_PIVOT_ENTRY, cfg, {
+        evalStartDate,
+        evalEndDate,
+        slippageRatio: 0,
+        computeRiskMetrics: false,
+        precomputed,
+        pnlSink: {
+          dailyCompoundPnl: sinkCompoundPnl,
+          dailySimplePnl: sinkSimplePnl,
+          calendarDayIndices: precomputed.calendarDayIndices!,
+        },
+      });
+      expect(sinkRun.trades).toEqual(legacyRun.trades);
+      expect(sinkRun.metrics.limitUpRejectedCount).toBe(
+        legacyRun.metrics.limitUpRejectedCount,
+      );
+      expect(sinkRun.metrics.limitDownDelayedCount).toBe(
+        legacyRun.metrics.limitDownDelayedCount,
+      );
+    }
+
+    const r00 = runSingleAssetBacktest(series, POCKET_PIVOT_ENTRY, v00, {
+      evalStartDate,
+      evalEndDate,
+      slippageRatio: 0,
+      precomputed,
+    });
+    const r02 = runSingleAssetBacktest(series, POCKET_PIVOT_ENTRY, v02, {
+      evalStartDate,
+      evalEndDate,
+      slippageRatio: 0,
+      precomputed,
+    });
+    const r03 = runSingleAssetBacktest(series, POCKET_PIVOT_ENTRY, v03, {
+      evalStartDate,
+      evalEndDate,
+      slippageRatio: 0,
+      precomputed,
+    });
+
+    expect(r03.trades[0].exitDate).toBe('2024-07-04');
+    expect(r03.trades[0].exitPriceLi).toBe(yuanToLi(0.98).toString());
+    expect(r02.trades[0].exitDate).toBe('2024-07-05');
+    expect(r02.trades[0].exitPriceLi).toBe(yuanToLi(0.96).toString());
+    expect(r00.trades[0].exitDate).toBe('2024-07-08');
+    expect(r00.trades[0].exitReason).toBe('S1_TIME_STOP');
   });
 });

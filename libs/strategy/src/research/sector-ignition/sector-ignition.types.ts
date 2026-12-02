@@ -1,5 +1,11 @@
 import type { Li } from '../../trading/money';
 
+export type NumericSeriesView = readonly number[] | Float64Array;
+export type NullableNumericSeriesView =
+  | readonly (number | null)[]
+  | Float64Array;
+export type BooleanMaskSeriesView = readonly boolean[] | Uint8Array;
+
 export interface ResearchPanelColumns {
   readonly timestampMs: readonly number[];
   readonly securityCode: readonly string[];
@@ -16,6 +22,30 @@ export interface ResearchPanelColumns {
     Record<string, readonly (number | boolean | string | null)[]>
   >;
 }
+
+export interface ResearchTypedPanelColumns {
+  readonly rowCount: number;
+  readonly timestampMs: Float64Array;
+  readonly securityCodes: readonly string[];
+  readonly secIdx: Int32Array;
+  readonly securityRunStarts: Int32Array;
+  readonly securityRunLengths: Int32Array;
+  readonly securityRunSecIdx: Int32Array;
+  readonly open: Float64Array;
+  readonly high: Float64Array;
+  readonly low: Float64Array;
+  readonly close: Float64Array;
+  readonly volume: Float64Array;
+  readonly amount: Float64Array;
+  readonly adjFactor?: Float64Array;
+  readonly isSuspended: Uint8Array;
+  readonly tradableMask: Uint8Array;
+  readonly extra: Readonly<Record<string, Float64Array>>;
+}
+
+export type ResearchPanelColumnsInput =
+  | ResearchPanelColumns
+  | ResearchTypedPanelColumns;
 
 export type ResearchPanelSourceCol =
   | 'open'
@@ -90,40 +120,40 @@ export interface DailySecuritySeries {
   readonly securityCode: string;
   readonly meta: SectorSecurityMeta;
   readonly length: number;
-  readonly timestampMs: readonly number[];
+  readonly timestampMs: NumericSeriesView;
   readonly tradingDays: readonly string[];
-  readonly open: readonly number[];
-  readonly high: readonly number[];
-  readonly low: readonly number[];
-  readonly close: readonly number[];
-  readonly volume: readonly number[];
-  readonly amount: readonly number[];
-  readonly adjFactor: readonly number[];
-  readonly isSuspended: readonly boolean[];
-  readonly tradableMask: readonly boolean[];
-  readonly ema10: readonly (number | null)[];
-  readonly ema12: readonly (number | null)[];
-  readonly ema20: readonly (number | null)[];
-  readonly sma10: readonly (number | null)[];
-  readonly sma12: readonly (number | null)[];
-  readonly sma20: readonly (number | null)[];
-  readonly clv: readonly (number | null)[];
-  readonly prevClose: readonly (number | null)[];
-  readonly prevHigh: readonly (number | null)[];
-  readonly prevLow: readonly (number | null)[];
-  readonly prevVol: readonly (number | null)[];
-  readonly closeLag3: readonly (number | null)[];
-  readonly closeLag5: readonly (number | null)[];
-  readonly atr20: readonly (number | null)[];
-  readonly downBarMaxVol10: readonly (number | null)[];
-  readonly prevAvgVol20: readonly (number | null)[];
-  readonly prevMaxVol20: readonly (number | null)[];
-  readonly prevMaxClose15: readonly (number | null)[];
-  readonly prevMinClose15: readonly (number | null)[];
-  readonly prevMinLow10: readonly (number | null)[];
-  readonly prevMinLow20: readonly (number | null)[];
-  readonly prevEma10: readonly (number | null)[];
-  readonly prevSma10: readonly (number | null)[];
+  readonly open: NumericSeriesView;
+  readonly high: NumericSeriesView;
+  readonly low: NumericSeriesView;
+  readonly close: NumericSeriesView;
+  readonly volume: NumericSeriesView;
+  readonly amount: NumericSeriesView;
+  readonly adjFactor?: NumericSeriesView;
+  readonly isSuspended: BooleanMaskSeriesView;
+  readonly tradableMask: BooleanMaskSeriesView;
+  readonly ema10: NullableNumericSeriesView;
+  readonly ema12: NullableNumericSeriesView;
+  readonly ema20: NullableNumericSeriesView;
+  readonly sma10: NullableNumericSeriesView;
+  readonly sma12: NullableNumericSeriesView;
+  readonly sma20: NullableNumericSeriesView;
+  readonly clv: NullableNumericSeriesView;
+  readonly prevClose: NullableNumericSeriesView;
+  readonly prevHigh: NullableNumericSeriesView;
+  readonly prevLow: NullableNumericSeriesView;
+  readonly prevVol: NullableNumericSeriesView;
+  readonly closeLag3: NullableNumericSeriesView;
+  readonly closeLag5: NullableNumericSeriesView;
+  readonly atr20: NullableNumericSeriesView;
+  readonly downBarMaxVol10: NullableNumericSeriesView;
+  readonly prevAvgVol20: NullableNumericSeriesView;
+  readonly prevMaxVol20: NullableNumericSeriesView;
+  readonly prevMaxClose15: NullableNumericSeriesView;
+  readonly prevMinClose15: NullableNumericSeriesView;
+  readonly prevMinLow10: NullableNumericSeriesView;
+  readonly prevMinLow20: NullableNumericSeriesView;
+  readonly prevEma10: NullableNumericSeriesView;
+  readonly prevSma10: NullableNumericSeriesView;
 }
 
 export interface TrackPartitionEntry {
@@ -205,6 +235,44 @@ export interface SectorIgnitionEntryAnchor {
   readonly entryLowLi: string;
   readonly priorityScore: number;
   readonly custom: SectorIgnitionAnchorCustom;
+}
+
+export interface PrecomputedEntrySignal {
+  readonly signalDate: string;
+  readonly signalTimestampMs: number;
+  readonly ruleKind: EntryRuleKind;
+  readonly variantId: string;
+  readonly ignitionType: IgnitionType;
+  readonly priorityScore: number;
+  /** Raw integer Li prices (pre-converted once; never mutated). */
+  readonly signalAnchorPriceLi: Li;
+  readonly entryOpenLi: Li;
+  readonly entryLowLi: Li;
+  readonly bodyMidLi: Li;
+  readonly atr0Li: Li;
+}
+
+export interface PrecomputedSecurityContext {
+  readonly securityCode: string;
+  readonly evalStartDate: string;
+  readonly evalEndDate: string;
+  /** Inclusive bar index slice `[startIdx, endIdx]` within `series` matching `[evalStartDate, evalEndDate]`. */
+  readonly startIdx: number;
+  readonly endIdx: number;
+  /** Length = `series.length`; 1 = blocked (suspended/invalid OHLC/one-word limit-up), 0 = tradable. */
+  readonly limitUpBlocked: Uint8Array;
+  /** Length = `series.length`; 1 = blocked (suspended/invalid OHLC/one-word limit-down), 0 = tradable. */
+  readonly limitDownBlocked: Uint8Array;
+  /** Length = `series.length`; 1 = valid OHLC & not suspended, 0 = invalid/suspended. */
+  readonly hasValidOhlc: Uint8Array;
+  /**
+   * Length = `series.length`; non-null iff `evaluateEntryAtBar(series, d, entryConfig)` matched.
+   * Strictly omits `initialDefensePriceLi` and `s1SlInitMode` so every exit variant
+   * (V00, V02_S1_ENTRY_OPEN, V03_S1_BODY_MID) computes its S1 initial stop solely from `exitConfig.s1SlInitMode`.
+   */
+  readonly entrySignals: readonly (PrecomputedEntrySignal | null)[];
+  /** Pre-resolved `dayToIndex` mapping (`Int32Array`, length = `series.length`, `-1` if outside calendar). */
+  readonly calendarDayIndices?: Int32Array;
 }
 
 export type EntryEvaluationResult =
