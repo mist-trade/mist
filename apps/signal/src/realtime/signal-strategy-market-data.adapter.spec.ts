@@ -99,6 +99,42 @@ describe('SignalStrategyMarketDataAdapter', () => {
     expect(result.bars[0].amount).toBe('10000');
     // 历史段走 canonical 段读取（k.source/k.period 谓词），不再按物理源直查
     expect(kRepository.createQueryBuilder).toHaveBeenCalledWith('k');
+    const qb = (kRepository.createQueryBuilder as jest.Mock).mock.results[0]
+      .value;
+    expect(qb.leftJoin).toHaveBeenCalledWith('k.kExtensionQmt', 'kExtQmt');
+    expect(qb.addSelect).toHaveBeenCalledWith([
+      'kExtQmt.id',
+      'kExtQmt.suspendFlag',
+    ]);
+    expect('isSuspended' in result.bars[0]).toBe(false);
+  });
+
+  it('propagates kExtensionQmt.suspendFlag on canonical historical hydration', async () => {
+    const anchor = new Date('2026-08-04T01:31:00.000Z');
+    const redis = fakeRedis({ hgetall: {} });
+    const rows = [
+      Object.assign(historicalK('2026-08-03T01:30:00.000Z'), {
+        source: DataSource.QMT,
+        kExtensionQmt: { id: 1, suspendFlag: 1 },
+      }),
+    ];
+    const kRepository = repository({ rows });
+    const adapter = new SignalStrategyMarketDataAdapter(
+      kRepository,
+      redis.service,
+    );
+
+    const result = await adapter.loadRealtimeWindow({
+      securityId: 9,
+      source: 'qmt',
+      period: 1,
+      anchorAt: anchor,
+      anchorAvailabilityMs: anchor.getTime() + 60_000,
+      requiredBars: 1,
+    });
+
+    expect(result.bars).toHaveLength(1);
+    expect(result.bars[0].isSuspended).toBe(true);
   });
 
   it('returns one pre-window same-day bar so quantity projection can seed forward fill', async () => {

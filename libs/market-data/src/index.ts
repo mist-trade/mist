@@ -70,6 +70,7 @@ export {
   mapKToStrategyBar,
   assertOhlcTopology,
   createCanonicalStrategyBar,
+  resolveSuspendFlag,
 } from './k-strategy-bar-mapper';
 export type {
   CanonicalStrategyBarInput,

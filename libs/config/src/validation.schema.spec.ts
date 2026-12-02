@@ -116,7 +116,109 @@ describe('backtestEnvSchema runtime limits', () => {
     expect(value.BACKTEST_QUEUE_CAPACITY).toBe(8);
     expect(value.BACKTEST_CONCURRENCY).toBe(2);
     expect(value.BACKTEST_RUN_TIMEOUT_MS).toBe(1_800_000);
+    expect(value.BACKTEST_EXECUTION_MODE).toBe('standard');
     expect(value.BACKTEST_MAX_BARS_PER_RUN).toBe(10_000_000);
+  });
+
+  it('validates mode-aware BACKTEST_MAX_BARS_PER_RUN limits across standard, portfolio, and unlimited', () => {
+    const standardExplicit = backtestEnvSchema.validate({
+      ...baseEnv,
+      BACKTEST_EXECUTION_MODE: 'standard',
+      BACKTEST_MAX_BARS_PER_RUN: 50_000_000,
+    });
+    expect(standardExplicit.error).toBeUndefined();
+    expect(standardExplicit.value.BACKTEST_MAX_BARS_PER_RUN).toBe(50_000_000);
+
+    expect(
+      backtestEnvSchema.validate({
+        ...baseEnv,
+        BACKTEST_EXECUTION_MODE: 'standard',
+        BACKTEST_MAX_BARS_PER_RUN: 50_000_001,
+      }).error?.message,
+    ).toContain('BACKTEST_MAX_BARS_PER_RUN');
+
+    expect(
+      backtestEnvSchema.validate({
+        ...baseEnv,
+        BACKTEST_EXECUTION_MODE: 'standard',
+        BACKTEST_MAX_BARS_PER_RUN: 9_999,
+      }).error?.message,
+    ).toContain('BACKTEST_MAX_BARS_PER_RUN');
+
+    const portfolioDefault = backtestEnvSchema.validate({
+      ...baseEnv,
+      BACKTEST_EXECUTION_MODE: 'portfolio',
+    });
+    expect(portfolioDefault.error).toBeUndefined();
+    expect(portfolioDefault.value.BACKTEST_EXECUTION_MODE).toBe('portfolio');
+    expect(portfolioDefault.value.BACKTEST_MAX_BARS_PER_RUN).toBe(50_000_000);
+
+    const portfolioMax = backtestEnvSchema.validate({
+      ...baseEnv,
+      BACKTEST_EXECUTION_MODE: 'portfolio',
+      BACKTEST_MAX_BARS_PER_RUN: 200_000_000,
+    });
+    expect(portfolioMax.error).toBeUndefined();
+    expect(portfolioMax.value.BACKTEST_MAX_BARS_PER_RUN).toBe(200_000_000);
+
+    expect(
+      backtestEnvSchema.validate({
+        ...baseEnv,
+        BACKTEST_EXECUTION_MODE: 'portfolio',
+        BACKTEST_MAX_BARS_PER_RUN: 200_000_001,
+      }).error?.message,
+    ).toContain('BACKTEST_MAX_BARS_PER_RUN');
+
+    expect(
+      backtestEnvSchema.validate({
+        ...baseEnv,
+        BACKTEST_EXECUTION_MODE: 'portfolio',
+        BACKTEST_MAX_BARS_PER_RUN: 9_999,
+      }).error?.message,
+    ).toContain('BACKTEST_MAX_BARS_PER_RUN');
+
+    const unlimitedDefault = backtestEnvSchema.validate({
+      ...baseEnv,
+      NODE_ENV: 'development',
+      BACKTEST_EXECUTION_MODE: 'unlimited',
+    });
+    expect(unlimitedDefault.error).toBeUndefined();
+    expect(unlimitedDefault.value.BACKTEST_MAX_BARS_PER_RUN).toBe(0);
+
+    const unlimitedFinite = backtestEnvSchema.validate({
+      ...baseEnv,
+      NODE_ENV: 'test',
+      BACKTEST_EXECUTION_MODE: 'unlimited',
+      BACKTEST_MAX_BARS_PER_RUN: 150_000_000,
+    });
+    expect(unlimitedFinite.error).toBeUndefined();
+    expect(unlimitedFinite.value.BACKTEST_MAX_BARS_PER_RUN).toBe(150_000_000);
+
+    expect(
+      backtestEnvSchema.validate({
+        ...baseEnv,
+        NODE_ENV: 'development',
+        BACKTEST_EXECUTION_MODE: 'unlimited',
+        BACKTEST_MAX_BARS_PER_RUN: 5_000,
+      }).error?.message,
+    ).toContain('BACKTEST_MAX_BARS_PER_RUN');
+
+    expect(
+      backtestEnvSchema.validate({
+        ...baseEnv,
+        NODE_ENV: 'production',
+        BACKTEST_EXECUTION_MODE: 'unlimited',
+      }).error?.message,
+    ).toContain(
+      'BACKTEST_EXECUTION_MODE=unlimited is forbidden when NODE_ENV=production',
+    );
+
+    expect(
+      backtestEnvSchema.validate({
+        ...baseEnv,
+        BACKTEST_EXECUTION_MODE: 'hyper',
+      }).error?.message,
+    ).toContain('BACKTEST_EXECUTION_MODE');
   });
 
   it('rejects equal listener ports and out-of-range limits', () => {

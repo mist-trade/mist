@@ -179,3 +179,152 @@ describe('StrategySeriesImputer — [DATA-P1-01] append 与 hydrate 量额零值
     expect(afterTrim[0].rawBar.open).toBe(10 + 68);
   });
 });
+
+describe('StrategySeriesImputer — [S0-09] 停牌掩码旁路量额插值与锚点隔离', () => {
+  it('停牌日量额为 "0" 时在 imputeSeries 与 append 中均原样保留 observed（绝不 backfilled/forwardFilled）', () => {
+    const b1 = makeBar(0, { volume: '100', amount: '2000' });
+    const b2 = makeBar(1, {
+      isSuspended: true,
+      volume: '0',
+      amount: '0',
+    });
+    const b3 = makeBar(2, { volume: '300', amount: '6000' });
+
+    const batch = imputeSeries([b1, b2, b3]);
+    expect(batch[1].volume).toEqual({
+      raw: '0',
+      effective: '0',
+      resolution: 'observed',
+    });
+    expect(batch[1].amount).toEqual({
+      raw: '0',
+      effective: '0',
+      resolution: 'observed',
+    });
+
+    const imputer = new StrategySeriesImputer();
+    imputer.hydrate([b1]);
+    const appendedSuspended = imputer.append(b2);
+    expect(appendedSuspended.volume).toEqual({
+      raw: '0',
+      effective: '0',
+      resolution: 'observed',
+    });
+    expect(appendedSuspended.amount).toEqual({
+      raw: '0',
+      effective: '0',
+      resolution: 'observed',
+    });
+  });
+
+  it('停牌日量额为 null 时即使同日存在非零锚点仍保持 unavailable 而不插值', () => {
+    const b1 = makeBar(0, { volume: '100', amount: '2000' });
+    const b2 = makeBar(1, {
+      isSuspended: true,
+      volume: null,
+      amount: null,
+    });
+    const b3 = makeBar(2, { volume: '300', amount: '6000' });
+
+    const batch = imputeSeries([b1, b2, b3]);
+    expect(batch[1].volume).toEqual({
+      raw: null,
+      effective: null,
+      resolution: 'unavailable',
+    });
+    expect(batch[1].amount).toEqual({
+      raw: null,
+      effective: null,
+      resolution: 'unavailable',
+    });
+
+    const imputer = new StrategySeriesImputer();
+    imputer.hydrate([b1]);
+    const appendedSuspended = imputer.append(b2);
+    expect(appendedSuspended.volume).toEqual({
+      raw: null,
+      effective: null,
+      resolution: 'unavailable',
+    });
+    expect(appendedSuspended.amount).toEqual({
+      raw: null,
+      effective: null,
+      resolution: 'unavailable',
+    });
+  });
+
+  it('停牌 Bar 永不作为同日正常 Bar 的补齐锚点（batch / hydrate+append 均由前置正常锚点补齐）', () => {
+    const b1 = makeBar(0, { volume: '120', amount: '2400' });
+    const b2 = makeBar(1, {
+      isSuspended: true,
+      volume: '0',
+      amount: '0',
+    });
+    const b3 = makeBar(2, {
+      isSuspended: false,
+      volume: '0',
+      amount: '0',
+    });
+
+    const batch = imputeSeries([b1, b2, b3]);
+    expect(batch[2].volume).toEqual({
+      raw: '0',
+      effective: '120',
+      resolution: 'forwardFilled',
+    });
+    expect(batch[2].amount).toEqual({
+      raw: '0',
+      effective: '2400',
+      resolution: 'forwardFilled',
+    });
+
+    const imp1 = new StrategySeriesImputer();
+    imp1.hydrate([b1]);
+    imp1.append(b2);
+    const p3a = imp1.append(b3);
+    expect(p3a.volume).toEqual(batch[2].volume);
+    expect(p3a.amount).toEqual(batch[2].amount);
+
+    const imp2 = new StrategySeriesImputer();
+    imp2.hydrate([b1, b2]);
+    const p3b = imp2.append(b3);
+    expect(p3b.volume).toEqual(batch[2].volume);
+    expect(p3b.amount).toEqual(batch[2].amount);
+
+    // 停牌 Bar 也不得在同日无前置正常锚点时向后续正常 Bar 充当锚点
+    const leadingSuspended = makeBar(0, {
+      isSuspended: true,
+      volume: '50',
+      amount: '500',
+    });
+    const trailingZero = makeBar(1, {
+      isSuspended: false,
+      volume: '0',
+      amount: '0',
+    });
+    const batchLeading = imputeSeries([leadingSuspended, trailingZero]);
+    expect(batchLeading[1].volume).toEqual({
+      raw: '0',
+      effective: null,
+      resolution: 'unavailable',
+    });
+  });
+
+  it('停牌 Bar 携带非法 decimal 字符串时仍在 imputeSeries 与 append 中 fail-closed 抛错', () => {
+    const badVolumeBar = makeBar(0, {
+      isSuspended: true,
+      volume: '0.00000000',
+    });
+    const badAmountBar = makeBar(1, {
+      isSuspended: true,
+      amount: 'bad',
+    });
+
+    expect(() => imputeSeries([badVolumeBar])).toThrow(TypeError);
+    expect(() => imputeSeries([badAmountBar])).toThrow(TypeError);
+
+    const imputer = new StrategySeriesImputer();
+    expect(() => imputer.append(badVolumeBar)).toThrow(TypeError);
+    expect(() => imputer.append(badAmountBar)).toThrow(TypeError);
+  });
+});

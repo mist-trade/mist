@@ -1,4 +1,5 @@
 import { KPriceProjector } from './k-price-projector';
+import { resolveSuspendFlag } from './k-strategy-bar-mapper';
 import type { StrategyBar } from './strategy-bar';
 import { Decimal8, normalizeExternalDecimalText } from '@app/decimal';
 import { isValidDate } from '@app/utils';
@@ -99,6 +100,7 @@ function mapKToStrategyBarInternal(k: K): StrategyBar | null {
     const amount = normalizeQuantityField(k.amount);
     // If volume/amount is present but invalid canonical text, treat as null (will be imputed as unavailable)
     // But don't drop the whole bar for quantity invalid alone; OHLC invalid already dropped above
+    const isSuspended = resolveSuspendFlag(k.kExtensionQmt?.suspendFlag);
 
     return Object.freeze({
       securityId: securityId as number,
@@ -113,6 +115,7 @@ function mapKToStrategyBarInternal(k: K): StrategyBar | null {
       volume,
       amount,
       type: 'complete' as const,
+      ...(isSuspended !== undefined ? { isSuspended } : {}),
     });
   } catch {
     return null;

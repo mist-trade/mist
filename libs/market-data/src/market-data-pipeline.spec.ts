@@ -88,4 +88,31 @@ describe('MarketDataPipeline — 历史路径一致性冻结', () => {
     expect(out.droppedKlines).toBe(0);
     expect(out.effectiveKlines).toBe(1);
   });
+
+  it('透传 QMT kExtensionQmt.suspendFlag 且无扩展时省略 isSuspended 键', () => {
+    const ks: K[] = [
+      baseK({
+        source: 'qmt' as any,
+        timestamp: new Date(Date.UTC(2026, 7, 3, 1, 0)),
+        volume: '0',
+        amount: '0',
+        kExtensionQmt: { suspendFlag: 1 } as any,
+      }),
+      baseK({
+        source: 'qmt' as any,
+        timestamp: new Date(Date.UTC(2026, 7, 3, 1, 5)),
+        kExtensionQmt: { suspendFlag: 0 } as any,
+      }),
+      baseK({
+        source: 'tdx' as any,
+        timestamp: new Date(Date.UTC(2026, 7, 3, 1, 10)),
+      }),
+    ];
+    const out = prepareMarketData({ rawBars: ks, period: 5, requiredBars: 3 });
+    expect(out.droppedKlines).toBe(0);
+    expect(out.effectiveKlines).toBe(3);
+    expect(out.projected[0].rawBar.isSuspended).toBe(true);
+    expect(out.projected[1].rawBar.isSuspended).toBe(false);
+    expect('isSuspended' in out.projected[2].rawBar).toBe(false);
+  });
 });

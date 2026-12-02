@@ -22,7 +22,7 @@ export class KExtensionQmt {
   id!: number;
 
   @Index({ unique: true })
-  @OneToOne(() => K, { onDelete: 'CASCADE' })
+  @OneToOne(() => K, (k) => k.kExtensionQmt, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'k_id' })
   k!: K;
 

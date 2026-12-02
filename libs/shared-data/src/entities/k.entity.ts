@@ -111,8 +111,8 @@ export class K {
   @OneToOne(() => KExtensionTdx, { eager: false })
   kExtensionTdx!: KExtensionTdx;
 
-  @OneToOne(() => KExtensionQmt, { eager: false })
-  kExtensionQmt!: KExtensionQmt;
+  @OneToOne(() => KExtensionQmt, (ext) => ext.k, { eager: false })
+  kExtensionQmt?: KExtensionQmt | null;
 
   @OneToOne(() => KQuality, { eager: false })
   kQuality!: KQuality;

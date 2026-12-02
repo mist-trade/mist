@@ -39,6 +39,32 @@ export function assertOhlcTopology(
   }
 }
 
+export function resolveSuspendFlag(
+  flag: number | string | null | undefined,
+): boolean | undefined {
+  if (flag === null || flag === undefined) {
+    return undefined;
+  }
+  let numeric: number;
+  if (typeof flag === 'number') {
+    numeric = flag;
+  } else {
+    const trimmed = String(flag).trim();
+    if (trimmed.length === 0) {
+      throw new TypeError(
+        'historical strategy K suspendFlag must be a finite number',
+      );
+    }
+    numeric = Number(trimmed);
+  }
+  if (!Number.isFinite(numeric)) {
+    throw new TypeError(
+      'historical strategy K suspendFlag must be a finite number',
+    );
+  }
+  return numeric !== 0;
+}
+
 export interface CanonicalStrategyBarInput {
   readonly securityId: number;
   readonly securityCode?: string;
@@ -52,6 +78,7 @@ export interface CanonicalStrategyBarInput {
   readonly volume: string | null;
   readonly amount: string | null;
   readonly type?: StrategyBarType;
+  readonly isSuspended?: boolean;
 }
 
 export function createCanonicalStrategyBar(
@@ -77,11 +104,15 @@ export function createCanonicalStrategyBar(
     volume: mapHistoricalQuantity(input.volume),
     amount: mapHistoricalQuantity(input.amount),
     type: input.type ?? 'complete',
+    ...(input.isSuspended !== undefined
+      ? { isSuspended: input.isSuspended }
+      : {}),
   });
 }
 
 export interface MapKToStrategyBarOptions {
   readonly securityCode?: string;
+  readonly isSuspended?: boolean;
 }
 
 export function mapKToStrategyBar(
@@ -102,6 +133,12 @@ export function mapKToStrategyBar(
     typeof options === 'object' && options !== null
       ? options.securityCode
       : undefined;
+  const explicitIsSuspended =
+    typeof options === 'object' && options !== null
+      ? options.isSuspended
+      : undefined;
+  const isSuspended =
+    explicitIsSuspended ?? resolveSuspendFlag(k.kExtensionQmt?.suspendFlag);
   return createCanonicalStrategyBar({
     securityId,
     securityCode: k.security?.code ?? explicitSecurityCode,
@@ -115,6 +152,7 @@ export function mapKToStrategyBar(
     volume: k.volume,
     amount: k.amount,
     type: 'complete',
+    ...(isSuspended !== undefined ? { isSuspended } : {}),
   });
 }
 

@@ -74,6 +74,11 @@ import {
 import { formatShanghaiDateString, isSessionCloseBar } from '@app/timezone';
 import { DataSource as TypeOrmDataSource, In, Repository } from 'typeorm';
 
+import {
+  BACKTEST_BAR_LIMITS,
+  BACKTEST_EXECUTION_MODES,
+  type BacktestExecutionMode,
+} from '@app/config';
 import { BacktestMarketDataAdapter } from './backtest-market-data.adapter';
 import { BacktestRunFailure } from './backtest-run-error';
 import { HealthStateService } from './health/health-state.service';
@@ -82,8 +87,34 @@ import { BacktestSuiteExecutor } from './suite/backtest-suite.executor';
 const BACKTEST_CALCULATION_BATCH_SIZE = 100;
 const BACKTEST_RESULT_BATCH_SIZE = 100;
 const BACKTEST_VIRTUAL_EXIT_MODE = 'next_bar_open';
+const ENV_BACKTEST_RUN_TIMEOUT_MS = 'BACKTEST_RUN_TIMEOUT_MS';
+const ENV_BACKTEST_MAX_BARS_PER_RUN = 'BACKTEST_MAX_BARS_PER_RUN';
+const ENV_BACKTEST_EXECUTION_MODE = 'BACKTEST_EXECUTION_MODE';
+const DEFAULT_BACKTEST_RUN_TIMEOUT_MS = 1_800_000;
 
-class ReplayBudget {
+export function resolveBacktestMaxBarsPerRun(
+  mode: BacktestExecutionMode | undefined,
+  configuredMaxBars: number | undefined,
+): number {
+  if (configuredMaxBars !== undefined) {
+    if (
+      mode === BACKTEST_EXECUTION_MODES.UNLIMITED &&
+      configuredMaxBars === BACKTEST_BAR_LIMITS.UNLIMITED_SENTINEL
+    ) {
+      return Number.POSITIVE_INFINITY;
+    }
+    return configuredMaxBars;
+  }
+  if (mode === BACKTEST_EXECUTION_MODES.UNLIMITED) {
+    return Number.POSITIVE_INFINITY;
+  }
+  if (mode === BACKTEST_EXECUTION_MODES.PORTFOLIO) {
+    return BACKTEST_BAR_LIMITS.PORTFOLIO_DEFAULT;
+  }
+  return BACKTEST_BAR_LIMITS.STANDARD_DEFAULT;
+}
+
+export class ReplayBudget {
   consumed = 0;
   private lastYieldConsumed = -1;
 
@@ -97,7 +128,7 @@ class ReplayBudget {
       throw new BacktestRunFailure('BACKTEST_EXECUTION_TIMEOUT');
     }
     this.consumed += 1;
-    if (this.consumed > this.maxBars) {
+    if (Number.isFinite(this.maxBars) && this.consumed > this.maxBars) {
       throw new BacktestRunFailure('BACKTEST_BAR_LIMIT_EXCEEDED');
     }
   }
@@ -248,9 +279,18 @@ export class BacktestRunExecutor {
     );
 
     const timeoutMs =
-      this.config.get<number>('BACKTEST_RUN_TIMEOUT_MS') ?? 1_800_000;
-    const maxBars =
-      this.config.get<number>('BACKTEST_MAX_BARS_PER_RUN') ?? 10_000_000;
+      this.config.get<number>(ENV_BACKTEST_RUN_TIMEOUT_MS) ??
+      DEFAULT_BACKTEST_RUN_TIMEOUT_MS;
+    const executionMode = this.config.get<BacktestExecutionMode>(
+      ENV_BACKTEST_EXECUTION_MODE,
+    );
+    const configuredMaxBars = this.config.get<number>(
+      ENV_BACKTEST_MAX_BARS_PER_RUN,
+    );
+    const maxBars = resolveBacktestMaxBarsPerRun(
+      executionMode,
+      configuredMaxBars,
+    );
     const budget = new ReplayBudget(maxBars, Date.now() + timeoutMs);
 
     if (run.targetUniverse.some((code) => typeof code !== 'string')) {
