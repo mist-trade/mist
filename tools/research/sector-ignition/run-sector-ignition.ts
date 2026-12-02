@@ -13,6 +13,7 @@ import { formatShanghaiDateString } from '@app/timezone';
 import * as mysql from 'mysql2/promise';
 import {
   buildDailySecuritySeries,
+  PHASE2_STUDY_GRID,
   runPhase2EntryStudy,
   runPhase3ExitAblation,
   SECTOR_IGNITION_AVG_AMOUNT_WINDOW,
@@ -29,6 +30,7 @@ import {
   SECTOR_IGNITION_MIN_LISTED_TRADING_DAYS,
   SECTOR_IGNITION_WARMUP_CALENDAR_DAYS,
   V1_DAILY_DEGRADATIONS,
+  type EntryRuleConfig,
   type Phase2EntryStudyResult,
   type Phase3AblationAndValidationResult,
   type SectorSecurityMeta,
@@ -45,6 +47,10 @@ const FLAG_SLIPPAGE = 'slippage';
 const FLAG_CACHE = '--cache';
 const FLAG_OUT_DIR = 'out-dir';
 const FLAG_FIXTURE_DIR = 'fixture-dir';
+const FLAG_ENTRY_VARIANT = 'entry-variant';
+
+const MS_PER_SECOND = 1000;
+const TIMING_DECIMALS = 2;
 
 const PHASE_PHASE2 = 'phase2';
 const PHASE_PHASE3 = 'phase3';
@@ -95,6 +101,7 @@ interface CliOptions {
   readonly cacheEnabled: boolean;
   readonly outDir: string;
   readonly fixtureDir?: string;
+  readonly entryVariantId?: string;
 }
 
 interface EtfMetadataRow {
@@ -180,6 +187,11 @@ function parseCliArgs(argv: readonly string[]): CliOptions {
   const fixtureDirRaw = getArgValue(argv, FLAG_FIXTURE_DIR);
   const fixtureDir =
     fixtureDirRaw !== undefined ? path.resolve(fixtureDirRaw) : undefined;
+  const entryVariantRaw = getArgValue(argv, FLAG_ENTRY_VARIANT);
+  const entryVariantId =
+    entryVariantRaw !== undefined && entryVariantRaw.trim().length > 0
+      ? entryVariantRaw.trim()
+      : undefined;
 
   return {
     phase,
@@ -192,7 +204,23 @@ function parseCliArgs(argv: readonly string[]): CliOptions {
     cacheEnabled,
     outDir,
     fixtureDir,
+    entryVariantId,
   };
+}
+
+function resolveLockedEntryVariant(variantId: string): EntryRuleConfig {
+  const matched = PHASE2_STUDY_GRID.find((v) => v.variantId === variantId);
+  if (!matched) {
+    const validIds = PHASE2_STUDY_GRID.map((v) => v.variantId).join(', ');
+    throw new RangeError(
+      `Unknown --entry-variant "${variantId}". Expected one of: ${validIds}`,
+    );
+  }
+  return matched;
+}
+
+function formatElapsedSeconds(startMs: number): string {
+  return `${((Date.now() - startMs) / MS_PER_SECOND).toFixed(TIMING_DECIMALS)}s`;
 }
 
 function subtractCalendarDays(dateStr: string, days: number): string {
@@ -335,10 +363,17 @@ async function runCli(): Promise<void> {
       throw new Error('No SECTOR_ETF securities found to evaluate');
     }
 
+    const cliStartMs = Date.now();
+    const overrideEntryConfig =
+      options.entryVariantId !== undefined
+        ? resolveLockedEntryVariant(options.entryVariantId)
+        : undefined;
+
     console.log(
       `[sector-ignition] Loading ${securityCodes.length} SECTOR_ETF securities (${warmupStartDate} ~ ${options.endDate}, warmup ${SECTOR_IGNITION_WARMUP_CALENDAR_DAYS}d)...`,
     );
 
+    const tLoadPanel = Date.now();
     const frame = await adapter.loadDailyPanel({
       securityCodes,
       startDate: new Date(`${warmupStartDate}${SHANGHAI_DAY_START_SUFFIX}`),
@@ -356,38 +391,69 @@ async function runCli(): Promise<void> {
       securityMetaByCode: panelMetaByCode,
       cache: { enabled: options.cacheEnabled },
     });
+    console.log(
+      `[sector-ignition] Timing loadDailyPanel=${formatElapsedSeconds(tLoadPanel)} (rows=${frame.rowCount})`,
+    );
 
+    const tToColumns = Date.now();
     const columns = frame.toColumns();
+    console.log(
+      `[sector-ignition] Timing toColumns=${formatElapsedSeconds(tToColumns)}`,
+    );
+
+    const tBuildSeries = Date.now();
     const seriesList = buildDailySecuritySeries(columns, researchMetaByCode);
+    console.log(
+      `[sector-ignition] Timing buildDailySecuritySeries=${formatElapsedSeconds(tBuildSeries)} (securities=${seriesList.length})`,
+    );
 
     const allowFallback = options.fixtureDir !== undefined;
-    const phase2Result: Phase2EntryStudyResult = runPhase2EntryStudy(
-      seriesList,
-      {
+    let phase2Result: Phase2EntryStudyResult | undefined;
+    let lockedEntryConfig: EntryRuleConfig;
+    if (overrideEntryConfig !== undefined) {
+      lockedEntryConfig = overrideEntryConfig;
+      console.log(
+        `[sector-ignition] Timing Phase 2=skipped (--entry-variant=${lockedEntryConfig.variantId})`,
+      );
+    } else {
+      const tPhase2 = Date.now();
+      phase2Result = runPhase2EntryStudy(seriesList, {
         inSampleStartDate: options.startDate,
         inSampleEndDate,
         allowFallbackWhenBelowThreshold: allowFallback,
-      },
-    );
-
-    let phase3Result: Phase3AblationAndValidationResult | undefined;
-    if (options.phase === PHASE_PHASE3 || options.phase === PHASE_FULL) {
-      phase3Result = runPhase3ExitAblation(
-        seriesList,
-        phase2Result.selection.winner.config,
-        {
-          inSampleStartDate: options.startDate,
-          inSampleEndDate,
-          oosStartDate: options.oosStartDate,
-          endDate: options.endDate,
-          slippageRatio: options.slippageRatio,
-          allowFallbackWhenBelowThreshold: allowFallback,
-        },
+      });
+      lockedEntryConfig = phase2Result.selection.winner.config;
+      console.log(
+        `[sector-ignition] Timing Phase 2=${formatElapsedSeconds(tPhase2)} (winner=${lockedEntryConfig.variantId})`,
       );
     }
 
+    let phase3Result: Phase3AblationAndValidationResult | undefined;
+    if (
+      options.phase === PHASE_PHASE3 ||
+      options.phase === PHASE_FULL ||
+      overrideEntryConfig !== undefined
+    ) {
+      const tPhase3 = Date.now();
+      phase3Result = runPhase3ExitAblation(seriesList, lockedEntryConfig, {
+        inSampleStartDate: options.startDate,
+        inSampleEndDate,
+        oosStartDate: options.oosStartDate,
+        endDate: options.endDate,
+        slippageRatio: options.slippageRatio,
+        allowFallbackWhenBelowThreshold: allowFallback,
+      });
+      console.log(
+        `[sector-ignition] Timing Phase 3=${formatElapsedSeconds(tPhase3)} (winner=${phase3Result.winningExitConfig.variantId}, verdict=${phase3Result.goNoGo.verdict})`,
+      );
+    }
+
+    const tRender = Date.now();
     fs.mkdirSync(options.outDir, { recursive: true });
-    if (options.phase === PHASE_PHASE2 || options.phase === PHASE_FULL) {
+    if (
+      phase2Result !== undefined &&
+      (options.phase === PHASE_PHASE2 || options.phase === PHASE_FULL)
+    ) {
       fs.writeFileSync(
         path.join(options.outDir, FILE_PHASE2_JSON),
         JSON.stringify(phase2Result, null, JSON_INDENT),
@@ -423,9 +489,12 @@ async function runCli(): Promise<void> {
       reportMd,
       UTF8_ENCODING,
     );
+    console.log(
+      `[sector-ignition] Timing renderReport=${formatElapsedSeconds(tRender)}`,
+    );
 
     console.log(
-      `[sector-ignition] Complete. Winner=${phase2Result.selection.winner.config.variantId}, Verdict=${phase3Result?.goNoGo.verdict ?? PHASE_PHASE2}. Output: ${options.outDir}`,
+      `[sector-ignition] Complete in ${formatElapsedSeconds(cliStartMs)}. Entry=${lockedEntryConfig.variantId}, Verdict=${phase3Result?.goNoGo.verdict ?? PHASE_PHASE2}. Output: ${options.outDir}`,
     );
   } finally {
     if (pool !== null) {

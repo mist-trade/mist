@@ -1,7 +1,6 @@
 import { MARKET_SOURCES, PERIOD_MINUTES } from '@app/constants';
 import {
   computeCalmarRatio,
-  computeDailyReturns,
   computeMaxDrawdown,
   computeSharpeRatio,
   computeSortinoRatio,
@@ -67,6 +66,8 @@ export interface SingleAssetBacktestOptions {
   readonly slippageRatio?: number;
   readonly seedCashLi?: Li;
   readonly feeConfig?: FeeConfigLi;
+  readonly computeRiskMetrics?: boolean;
+  readonly annualRiskFreeRate?: number;
 }
 
 interface PendingSellOrder {
@@ -197,6 +198,33 @@ function computeSimpleAnnualizedReturn(
   return totalReturn / years;
 }
 
+function buildZeroRiskMetrics(
+  closedTrades: number,
+  limitUpRejectedCount: number,
+  limitDownDelayedCount: number,
+): BacktestPerformanceMetrics {
+  return {
+    closedTrades,
+    winRate: 0,
+    compoundTotalReturn: 0,
+    compoundAnnualizedReturn: 0,
+    compoundMaxDrawdown: 0,
+    compoundSharpe: 0,
+    compoundSortino: 0,
+    compoundCalmar: 0,
+    simpleTotalReturn: 0,
+    simpleProfitFactor: 0,
+    simpleMeanTradeReturn: 0,
+    simpleMedianTradeReturn: 0,
+    simpleSharpe: 0,
+    simpleSortino: 0,
+    simpleCalmar: 0,
+    averageHoldingDays: 0,
+    limitUpRejectedCount,
+    limitDownDelayedCount,
+  };
+}
+
 /**
  * 汇总单条或聚合净值序列与闭环台账的复利 + 固定1M单利双口径绩效指标。
  */
@@ -209,6 +237,7 @@ export function buildBacktestPerformanceMetrics(params: {
   readonly trades: readonly BacktestTradeRecord[];
   readonly limitUpRejectedCount: number;
   readonly limitDownDelayedCount: number;
+  readonly annualRiskFreeRate?: number;
 }): BacktestPerformanceMetrics {
   const {
     seedCashYuan,
@@ -219,7 +248,11 @@ export function buildBacktestPerformanceMetrics(params: {
     trades,
     limitUpRejectedCount,
     limitDownDelayedCount,
+    annualRiskFreeRate,
   } = params;
+
+  const riskOptions =
+    annualRiskFreeRate !== undefined ? { annualRiskFreeRate } : undefined;
 
   const dayCount = compoundNavSeries.length;
   const lastCompoundNav =
@@ -237,8 +270,11 @@ export function buildBacktestPerformanceMetrics(params: {
   );
   const compoundMaxDrawdown =
     dayCount > 0 ? computeMaxDrawdown([seedCashYuan, ...compoundNavSeries]) : 0;
-  const compoundSharpe = computeSharpeRatio(compoundDailyReturns);
-  const compoundSortino = computeSortinoRatio(compoundDailyReturns);
+  const compoundSharpe = computeSharpeRatio(compoundDailyReturns, riskOptions);
+  const compoundSortino = computeSortinoRatio(
+    compoundDailyReturns,
+    riskOptions,
+  );
   const compoundCalmar = computeCalmarRatio(
     compoundAnnualizedReturn,
     compoundMaxDrawdown,
@@ -254,8 +290,8 @@ export function buildBacktestPerformanceMetrics(params: {
     simpleNavSeries.length > 0
       ? computeMaxDrawdown([seedCashYuan, ...simpleNavSeries])
       : 0;
-  const simpleSharpe = computeSharpeRatio(simpleDailyReturns);
-  const simpleSortino = computeSortinoRatio(simpleDailyReturns);
+  const simpleSharpe = computeSharpeRatio(simpleDailyReturns, riskOptions);
+  const simpleSortino = computeSortinoRatio(simpleDailyReturns, riskOptions);
   const simpleCalmar = computeCalmarRatio(
     simpleAnnualizedReturn,
     simpleMaxDrawdown,
@@ -321,6 +357,7 @@ export function runSingleAssetBacktest(
   const seedCashLi = options?.seedCashLi ?? SECTOR_IGNITION_SEED_CASH_LI;
   const seedCashYuan = liToYuan(seedCashLi);
   const feeConfig = options?.feeConfig;
+  const computeRiskMetrics = options?.computeRiskMetrics !== false;
 
   let cashLi: Li = seedCashLi;
   let totalShares = 0;
@@ -330,6 +367,7 @@ export function runSingleAssetBacktest(
   let pendingBuy: PendingBuyOrder | null = null;
   let pendingSell: PendingSellOrder | null = null;
   let position: OpenPosition | null = null;
+  let hadPosition = false;
 
   let cumulativeClosedSimpleReturn = 0;
   let nextTradeId = 1;
@@ -341,7 +379,9 @@ export function runSingleAssetBacktest(
   const tradingDays: string[] = [];
   const compoundNavSeries: number[] = [];
   const simpleNavSeries: number[] = [];
+  const compoundDailyReturns: number[] = [];
   const simpleDailyReturns: number[] = [];
+  let prevCompoundNav = seedCashYuan;
   let prevSimpleNav = seedCashYuan;
 
   const recordSellExecution = (params: {
@@ -584,6 +624,7 @@ export function runSingleAssetBacktest(
           frozenShares = buyQty;
           sellableShares = 0;
           isFillDay = true;
+          hadPosition = true;
           const initialExitState = createInitialExitState(
             pendingBuy.anchor,
             exitConfig,
@@ -738,6 +779,12 @@ export function runSingleAssetBacktest(
           : 0;
     }
 
+    const compoundDailyReturn =
+      prevCompoundNav > 0
+        ? (compoundNavYuan - prevCompoundNav) / prevCompoundNav
+        : 0;
+    prevCompoundNav = compoundNavYuan;
+
     const simpleNavYuan =
       seedCashYuan *
       (1 + cumulativeClosedSimpleReturn + unrealizedSimpleReturn);
@@ -746,26 +793,49 @@ export function runSingleAssetBacktest(
     prevSimpleNav = simpleNavYuan;
 
     tradingDays.push(dayStr);
-    compoundNavSeries.push(compoundNavYuan);
-    simpleNavSeries.push(simpleNavYuan);
+    compoundDailyReturns.push(compoundDailyReturn);
     simpleDailyReturns.push(simpleDailyReturn);
+    if (computeRiskMetrics) {
+      compoundNavSeries.push(compoundNavYuan);
+      simpleNavSeries.push(simpleNavYuan);
+    }
   }
 
-  const compoundDailyReturns =
-    compoundNavSeries.length > 0
-      ? computeDailyReturns([seedCashYuan, ...compoundNavSeries]).returns
-      : [];
+  if (!hadPosition && trades.length === 0) {
+    return {
+      securityCode: series.securityCode,
+      themeGroup: series.meta.themeGroup,
+      evalStartDate,
+      evalEndDate,
+      trades: [],
+      tradingDays,
+      compoundDailyReturns,
+      simpleDailyReturns,
+      metrics: buildZeroRiskMetrics(
+        0,
+        limitUpRejectedCount,
+        limitDownDelayedCount,
+      ),
+    };
+  }
 
-  const metrics = buildBacktestPerformanceMetrics({
-    seedCashYuan,
-    compoundNavSeries,
-    simpleNavSeries,
-    compoundDailyReturns,
-    simpleDailyReturns,
-    trades,
-    limitUpRejectedCount,
-    limitDownDelayedCount,
-  });
+  const metrics = computeRiskMetrics
+    ? buildBacktestPerformanceMetrics({
+        seedCashYuan,
+        compoundNavSeries,
+        simpleNavSeries,
+        compoundDailyReturns,
+        simpleDailyReturns,
+        trades,
+        limitUpRejectedCount,
+        limitDownDelayedCount,
+        annualRiskFreeRate: options?.annualRiskFreeRate,
+      })
+    : buildZeroRiskMetrics(
+        trades.length,
+        limitUpRejectedCount,
+        limitDownDelayedCount,
+      );
 
   return {
     securityCode: series.securityCode,

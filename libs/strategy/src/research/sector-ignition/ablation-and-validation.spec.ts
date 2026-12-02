@@ -1,6 +1,8 @@
 import { yuanToLi } from '../../trading/money';
 import {
+  aggregateBacktestRuns,
   evaluateGoNoGoGate,
+  PORTFOLIO_REFERENCE_SLOTS,
   runPhase3ExitAblation,
 } from './ablation-and-validation';
 import {
@@ -437,5 +439,114 @@ describe('SI-05 ablation-and-validation', () => {
 
     expect(noGoResult.verdict).toBe('NO_GO');
     expect(noGoResult.failedGateCodes).toEqual(['G1', 'G2', 'G3', 'G4']);
+  });
+
+  it('prevents Sortino sign inversion under low capital utilization with many idle securities', () => {
+    const dayCount = 250;
+    const tradingDays = Array.from({ length: dayCount }, (_, i) => {
+      const d = new Date(Date.UTC(2024, 0, 1) + i * 86_400_000);
+      return d.toISOString().slice(0, 10);
+    });
+    const zeroReturns = new Array<number>(dayCount).fill(0);
+
+    const idleRuns: BacktestRunResult[] = Array.from(
+      { length: 490 },
+      (_, idx) => ({
+        securityCode: `513${String(idx).padStart(3, '0')}.SH`,
+        themeGroup: 'IDLE',
+        evalStartDate: tradingDays[0],
+        evalEndDate: tradingDays[dayCount - 1],
+        trades: [],
+        tradingDays,
+        compoundDailyReturns: zeroReturns,
+        simpleDailyReturns: zeroReturns,
+        metrics: buildMetrics({
+          closedTrades: 0,
+          simpleProfitFactor: 0,
+          compoundSortino: 0,
+        }),
+      }),
+    );
+
+    const buildActiveRuns = (params: {
+      readonly winRet: number;
+      readonly lossRet: number;
+      readonly winDays: readonly number[];
+      readonly lossDays: readonly number[];
+      readonly pf: number;
+    }): BacktestRunResult[] => {
+      const runs: BacktestRunResult[] = [];
+      for (let s = 0; s < PORTFOLIO_REFERENCE_SLOTS; s += 1) {
+        const compRets = new Array<number>(dayCount).fill(0);
+        const simpRets = new Array<number>(dayCount).fill(0);
+        for (const d of params.winDays) {
+          compRets[d] = params.winRet;
+          simpRets[d] = params.winRet;
+        }
+        for (const d of params.lossDays) {
+          compRets[d] = params.lossRet;
+          simpRets[d] = params.lossRet;
+        }
+        const trades = buildMockTrades(
+          `512${String(s).padStart(3, '0')}.SH`,
+          'TECH',
+          10,
+          params.winRet,
+          params.lossRet,
+        );
+        runs.push({
+          securityCode: `512${String(s).padStart(3, '0')}.SH`,
+          themeGroup: 'TECH',
+          evalStartDate: tradingDays[0],
+          evalEndDate: tradingDays[dayCount - 1],
+          trades,
+          tradingDays,
+          compoundDailyReturns: compRets,
+          simpleDailyReturns: simpRets,
+          metrics: buildMetrics({
+            closedTrades: trades.length,
+            simpleProfitFactor: params.pf,
+          }),
+        });
+      }
+      return runs;
+    };
+
+    // High-PF / low-drawdown variant (5 wins of +2%, 2 losses of -1%) vs low-PF / high-drawdown variant (3 wins of +2%, 2 losses of -2.5%)
+    const betterRuns = [
+      ...idleRuns,
+      ...buildActiveRuns({
+        winRet: 0.02,
+        lossRet: -0.01,
+        winDays: [10, 40, 80, 120, 160],
+        lossDays: [60, 140],
+        pf: 5.0,
+      }),
+    ];
+    const worseRuns = [
+      ...idleRuns,
+      ...buildActiveRuns({
+        winRet: 0.02,
+        lossRet: -0.025,
+        winDays: [10, 40, 80],
+        lossDays: [60, 140],
+        pf: 1.2,
+      }),
+    ];
+
+    const betterAgg = aggregateBacktestRuns(betterRuns);
+    const worseAgg = aggregateBacktestRuns(worseRuns);
+
+    expect(betterAgg.aggregateMetrics.simpleProfitFactor).toBeGreaterThan(
+      worseAgg.aggregateMetrics.simpleProfitFactor,
+    );
+    expect(betterAgg.aggregateMetrics.compoundMaxDrawdown).toBeLessThan(
+      worseAgg.aggregateMetrics.compoundMaxDrawdown,
+    );
+    // Must stay positive (no rf>return sign inversion) and strictly rank better variant above worse variant
+    expect(betterAgg.aggregateMetrics.compoundSortino).toBeGreaterThan(0);
+    expect(betterAgg.aggregateMetrics.compoundSortino).toBeGreaterThan(
+      worseAgg.aggregateMetrics.compoundSortino,
+    );
   });
 });

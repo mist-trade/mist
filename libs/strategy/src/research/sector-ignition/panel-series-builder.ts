@@ -254,6 +254,15 @@ export function buildDailySecuritySeries(
   }
 
   const sortedCodes = Array.from(indicesByCode.keys()).sort(compareAscii);
+  const dateStringCache = new Map<number, string>();
+  const formatTradingDayCached = (ts: number): string => {
+    let cached = dateStringCache.get(ts);
+    if (cached === undefined) {
+      cached = formatShanghaiDateString(ts);
+      dateStringCache.set(ts, cached);
+    }
+    return cached;
+  };
   const result: DailySecuritySeries[] = [];
 
   for (const securityCode of sortedCodes) {
@@ -284,7 +293,10 @@ export function buildDailySecuritySeries(
     }
 
     const timestampMs = sliceNumbers(columns.timestampMs, indices);
-    const tradingDays = timestampMs.map((ts) => formatShanghaiDateString(ts));
+    const tradingDays = new Array<string>(timestampMs.length);
+    for (let i = 0; i < timestampMs.length; i += 1) {
+      tradingDays[i] = formatTradingDayCached(timestampMs[i]);
+    }
 
     result.push({
       securityCode,
