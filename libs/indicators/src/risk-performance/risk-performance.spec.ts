@@ -11,6 +11,7 @@ import {
   computePerformanceSummary,
   computePortfolioSharpeRatio,
   computeSharpeRatio,
+  computeSortinoRatio,
   computeUnderwaterDuration,
   computeValueAtRisk,
   MAX_CALMAR_RATIO_CAP,
@@ -69,6 +70,67 @@ describe('Risk & Performance Analytics Engine (Rust Polars SIMD)', () => {
       const sharpe = computeSharpeRatio(returns);
       expect(sharpe).toBeGreaterThan(0);
       expect(Number.isFinite(sharpe)).toBe(true);
+    });
+  });
+
+  describe('computeSortinoRatio', () => {
+    it('returns 0 when returns length is less than 2', () => {
+      expect(computeSortinoRatio([])).toBe(0);
+      expect(computeSortinoRatio([0.02])).toBe(0);
+    });
+
+    it('handles zero downside deviation safely (caps positive excess, returns 0 otherwise)', () => {
+      expect(computeSortinoRatio([0.01, 0.02, 0.015])).toBe(
+        MAX_CALMAR_RATIO_CAP,
+      );
+      expect(
+        computeSortinoRatio([0.0, 0.0, 0.0], { annualRiskFreeRate: 0 }),
+      ).toBe(0);
+      expect(computeSortinoRatio([0.0, 0.0, 0.0])).toBeCloseTo(
+        -Math.sqrt(250),
+        4,
+      );
+      expect(
+        computeSortinoRatio([0.02 / 250, 0.02 / 250], {
+          annualRiskFreeRate: 0.02,
+          tradingDaysPerYear: 250,
+        }),
+      ).toBe(0);
+    });
+
+    it('matches manual JS reference calculation and preserves input immutability', () => {
+      const returns = [0.015, -0.004, 0.022, -0.012, 0.008, 0.018, -0.002];
+      const snapshot = [...returns];
+      const annualRf = 0.02;
+      const tradingDays = 250;
+      const dailyRf = annualRf / tradingDays;
+
+      const mean = returns.reduce((a, b) => a + b, 0) / returns.length;
+      const downsideSqMean =
+        returns.reduce(
+          (sum, r) => sum + (r < dailyRf ? Math.pow(r - dailyRf, 2) : 0),
+          0,
+        ) / returns.length;
+      const expected =
+        Math.round(
+          ((mean - dailyRf) / Math.sqrt(downsideSqMean)) *
+            Math.sqrt(tradingDays) *
+            10000,
+        ) / 10000;
+
+      const actual = computeSortinoRatio(returns, {
+        annualRiskFreeRate: annualRf,
+        tradingDaysPerYear: tradingDays,
+      });
+      expect(actual).toBe(expected);
+      expect(returns).toEqual(snapshot);
+    });
+
+    it('supports negative Sortino ratio clamped to [-MAX_CALMAR_RATIO_CAP, MAX_CALMAR_RATIO_CAP]', () => {
+      const returns = [-0.03, -0.02, -0.04, -0.01];
+      const sortino = computeSortinoRatio(returns);
+      expect(sortino).toBeLessThan(0);
+      expect(sortino).toBeGreaterThanOrEqual(-MAX_CALMAR_RATIO_CAP);
     });
   });
 

@@ -6,9 +6,20 @@ export interface PriceLimits {
   readonly limitDown: number;
 }
 
+export interface OneWordLimitOptions {
+  readonly toleranceRatio?: number;
+  readonly effectiveTimestampMs?: number;
+}
+
 export const ETF_SECURITY_PATTERN =
   /^(51\d|52\d|53\d|55\d|56\d|58[89]|159)\d{3}$/;
 export const CHINEXT_STAR_SECURITY_PATTERN = /^(30[01]|68[89])\d{3}$/;
+export const STAR_ETF_SECURITY_PATTERN = /^58[89]\d{3}$/;
+export const CHINEXT_STAR_ETF_NAME_PATTERN = /(科创|创业板|双创)/;
+export const CHINEXT_20PCT_EFFECTIVE_MS = Date.parse(
+  '2020-08-24T00:00:00+08:00',
+);
+export const FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE = 0.005;
 export const BSE_SECURITY_PATTERN = /^(43|83|87|92)\d{4}$/;
 export const ST_SECURITY_PATTERN = /ST/i;
 
@@ -55,11 +66,42 @@ export function isStSecurity(codeOrName: string): boolean {
 }
 
 /**
- * 获取标的法定涨跌幅限制比例（ST 5%，主板 10%，双创板 20%，北交所 30%）
+ * 判定标的是否为适用 20% 涨跌幅的科创板 / 创业板 ETF。
+ * - 上交所 588/589 科创板 ETF 均在 2020-08-24 后上市，恒为 20%；
+ * - 其余 ETF 若名称匹配 /(科创|创业板|双创)/，自 2020-08-24（含）起为 20%，此前为 10%；
+ * - 未传 effectiveTimestampMs 时默认按现行 20% 口径。
+ */
+export function isChiNextOrStarEtf(
+  securityCode: string,
+  securityName?: string,
+  effectiveTimestampMs?: number,
+): boolean {
+  if (!isEtfSecurity(securityCode)) {
+    return false;
+  }
+  const sixDigitCode = extractSixDigitCode(securityCode);
+  if (STAR_ETF_SECURITY_PATTERN.test(sixDigitCode)) {
+    return true;
+  }
+  if (
+    securityName !== undefined &&
+    CHINEXT_STAR_ETF_NAME_PATTERN.test(securityName.trim())
+  ) {
+    return (
+      effectiveTimestampMs === undefined ||
+      effectiveTimestampMs >= CHINEXT_20PCT_EFFECTIVE_MS
+    );
+  }
+  return false;
+}
+
+/**
+ * 获取标的法定涨跌幅限制比例（ST 5%，主板 10%，双创板/双创ETF 20%，北交所 30%）
  */
 export function getPriceLimitRatio(
   securityCode?: string,
   securityName?: string,
+  effectiveTimestampMs?: number,
 ): number {
   if (securityName && isStSecurity(securityName)) {
     return TRADING_RULES.ST_LIMIT_RATIO;
@@ -71,7 +113,10 @@ export function getPriceLimitRatio(
     if (isBseMarket(securityCode)) {
       return TRADING_RULES.BSE_LIMIT_RATIO;
     }
-    if (isChiNextOrStarMarket(securityCode)) {
+    if (
+      isChiNextOrStarMarket(securityCode) ||
+      isChiNextOrStarEtf(securityCode, securityName, effectiveTimestampMs)
+    ) {
       return TRADING_RULES.CHINEXT_STAR_LIMIT_RATIO;
     }
   }
@@ -104,12 +149,57 @@ export function calculatePriceLimits(
   prevClose: number,
   securityCode?: string,
   securityName?: string,
+  effectiveTimestampMs?: number,
 ): PriceLimits {
-  const ratio = getPriceLimitRatio(securityCode, securityName);
+  const ratio = getPriceLimitRatio(
+    securityCode,
+    securityName,
+    effectiveTimestampMs,
+  );
   const isEtf = Boolean(securityCode && isEtfSecurity(securityCode));
   const limitUp = roundPriceLimitHalfUp(prevClose, 1 + ratio, isEtf);
   const limitDown = roundPriceLimitHalfUp(prevClose, 1 - ratio, isEtf);
   return { limitUp, limitDown };
+}
+
+function isOneWordLimitDirection(
+  bar: StrategyBar,
+  prevClose: number,
+  isLimitUp: boolean,
+  securityName?: string,
+  options?: OneWordLimitOptions,
+): boolean {
+  const tolerance = options?.toleranceRatio ?? 0;
+  if (!Number.isFinite(tolerance) || tolerance < 0) {
+    throw new RangeError(
+      `OneWordLimitOptions.toleranceRatio must be finite and >= 0, got ${String(options?.toleranceRatio)}`,
+    );
+  }
+  if (!Number.isFinite(prevClose) || prevClose <= 0) return false;
+  const isFourPricesEqual =
+    bar.open === bar.close && bar.high === bar.low && bar.open === bar.high;
+  if (!isFourPricesEqual) return false;
+
+  const effectiveTs = options?.effectiveTimestampMs ?? bar.timestamp.getTime();
+  if (tolerance > 0) {
+    const limitRatio = getPriceLimitRatio(
+      bar.securityCode,
+      securityName,
+      effectiveTs,
+    );
+    const barRet = (bar.open - prevClose) / prevClose;
+    return isLimitUp
+      ? barRet >= limitRatio - tolerance
+      : barRet <= -(limitRatio - tolerance);
+  }
+
+  const { limitUp, limitDown } = calculatePriceLimits(
+    prevClose,
+    bar.securityCode,
+    securityName,
+    effectiveTs,
+  );
+  return isLimitUp ? bar.open >= limitUp : bar.open <= limitDown;
 }
 
 /**
@@ -119,18 +209,9 @@ export function isOneWordLimitUp(
   bar: StrategyBar,
   prevClose: number,
   securityName?: string,
+  options?: OneWordLimitOptions,
 ): boolean {
-  if (prevClose <= 0) return false;
-  const isFourPricesEqual =
-    bar.open === bar.close && bar.high === bar.low && bar.open === bar.high;
-  if (!isFourPricesEqual) return false;
-
-  const { limitUp } = calculatePriceLimits(
-    prevClose,
-    bar.securityCode,
-    securityName,
-  );
-  return bar.open >= limitUp;
+  return isOneWordLimitDirection(bar, prevClose, true, securityName, options);
 }
 
 /**
@@ -140,16 +221,7 @@ export function isOneWordLimitDown(
   bar: StrategyBar,
   prevClose: number,
   securityName?: string,
+  options?: OneWordLimitOptions,
 ): boolean {
-  if (prevClose <= 0) return false;
-  const isFourPricesEqual =
-    bar.open === bar.close && bar.high === bar.low && bar.open === bar.high;
-  if (!isFourPricesEqual) return false;
-
-  const { limitDown } = calculatePriceLimits(
-    prevClose,
-    bar.securityCode,
-    securityName,
-  );
-  return bar.open <= limitDown;
+  return isOneWordLimitDirection(bar, prevClose, false, securityName, options);
 }

@@ -4,10 +4,10 @@
 
 ## 1. 前置底座：20% 科创/创业板 ETF 涨跌停分段规则、`front_ratio` 一字板容差与 Polars 索提诺比率
 
-- [ ] 1.1 扩展 `libs/market-data/src/price-limit.util.ts` 并同步导出至 `libs/market-data/src/index.ts`：新增常量 `STAR_ETF_SECURITY_PATTERN`（`/^58[89]\d{3}$/`）、`CHINEXT_STAR_ETF_NAME_PATTERN`（`/(科创|创业板|双创)/`）、`CHINEXT_20PCT_EFFECTIVE_MS`（`2020-08-24T00:00:00+08:00`）、`FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE`（`0.005`）、接口 `OneWordLimitOptions` 与纯函数 `isChiNextOrStarEtf`；扩展 `getPriceLimitRatio` / `calculatePriceLimits` 支持可选 `effectiveTimestampMs` 分段执行创业板 ETF 10%/20%；扩展 `isOneWordLimitUp` / `isOneWordLimitDown` 支持可选 `{ toleranceRatio, effectiveTimestampMs }`（默认 `0` 保持既有精确档位零回归，传 `0.005` 按 `limitRatio - 0.005` / `-(limitRatio - 0.005)` 判定前复权一字涨跌停）。
-- [ ] 1.2 更新 `libs/market-data/src/price-limit.util.spec.ts`：补齐 `588200.SH` / `589xxx.SH` 20%、`159958.SZ` 按 `2020-08-24` 前 10% / 后 20% 分段、不传名 `159915.SZ` 兼容 10%、`创新药ETF` 不误命中、以及 `toleranceRatio = 0.005` 对 `+9.6%` / `-19.6%` 前复权一字板与非一字板对照断言。
-- [ ] 1.3 在 `libs/indicators/src/risk-performance/risk-performance.ts` 新增基于 `nodejs-polars` 向量化下行标准差的 `computeSortinoRatio(dailyReturns, options?)`（复用 `SharpeRatioOptions`、`DEFAULT_ANNUAL_RISK_FREE_RATE`、`MAX_CALMAR_RATIO_CAP` 与 `RATIO_ROUNDING_SCALE`），并在 `libs/indicators/src/risk-performance/risk-performance.spec.ts` 补齐数值对齐、零下行保护、短序列与输入不可变单测。
-- [ ] 1.4 运行前置底座定向 Jest 套件并确认全绿：
+- [x] 1.1 扩展 `libs/market-data/src/price-limit.util.ts` 并同步导出至 `libs/market-data/src/index.ts`：新增常量 `STAR_ETF_SECURITY_PATTERN`（`/^58[89]\d{3}$/`）、`CHINEXT_STAR_ETF_NAME_PATTERN`（`/(科创|创业板|双创)/`）、`CHINEXT_20PCT_EFFECTIVE_MS`（`2020-08-24T00:00:00+08:00`）、`FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE`（`0.005`）、接口 `OneWordLimitOptions` 与纯函数 `isChiNextOrStarEtf`；扩展 `getPriceLimitRatio` / `calculatePriceLimits` 支持可选 `effectiveTimestampMs` 分段执行创业板 ETF 10%/20%；扩展 `isOneWordLimitUp` / `isOneWordLimitDown` 支持可选 `{ toleranceRatio, effectiveTimestampMs }`（默认 `0` 保持既有精确档位零回归，传 `0.005` 按 `limitRatio - 0.005` / `-(limitRatio - 0.005)` 判定前复权一字涨跌停）。
+- [x] 1.2 更新 `libs/market-data/src/price-limit.util.spec.ts`：补齐 `588200.SH` / `589xxx.SH` 20%、`159958.SZ` 按 `2020-08-24` 前 10% / 后 20% 分段、不传名 `159915.SZ` 兼容 10%、`创新药ETF` 不误命中、以及 `toleranceRatio = 0.005` 对 `+9.6%` / `-19.6%` 前复权一字板与非一字板对照断言。
+- [x] 1.3 在 `libs/indicators/src/risk-performance/risk-performance.ts` 新增基于 `nodejs-polars` 向量化下行标准差的 `computeSortinoRatio(dailyReturns, options?)`（复用 `SharpeRatioOptions`、`DEFAULT_ANNUAL_RISK_FREE_RATE`、`MAX_CALMAR_RATIO_CAP` 与 `RATIO_ROUNDING_SCALE`），并在 `libs/indicators/src/risk-performance/risk-performance.spec.ts` 补齐数值对齐、零下行保护、短序列与输入不可变单测。
+- [x] 1.4 运行前置底座定向 Jest 套件并确认全绿：
   ```bash
   pnpm exec jest --runInBand --watchman=false \
     libs/market-data/src/price-limit.util.spec.ts \
@@ -18,10 +18,10 @@
 
 ## 2. SI-03：纯 JSON 契约、23 项面板特征表、序列构建与四套无状态候选入场规则
 
-- [ ] 2.1 新增 `libs/strategy/src/research/sector-ignition/sector-ignition.types.ts` 与 `libs/strategy/src/research/sector-ignition/sector-ignition.constants.ts`：定义零 `@app/market-data/panel` / 零 `nodejs-polars` 依赖的结构兼容接口 `ResearchPanelColumns`、纯 JSON `SectorIgnitionAnchorCustom` / `SectorIgnitionEntryAnchor`、全部入场/出场/消融/Go-No-Go 强类型契约，以及 23 项分层无环 `SECTOR_IGNITION_FEATURE_SPECS` 与全部常量配置。
-- [ ] 2.2 新增 `libs/strategy/src/research/sector-ignition/panel-series-builder.ts`：实现 `buildDailySecuritySeries`（按 `securityCode` 切分升序连续时序并附加上海交易日字符串）与确定性 80/20 赛道划分器 `partitionTrackGroups`（按 `trackGroup` ASCII 升序分配 `trackIndex`，`trackIndex % 5 === 0` 为 20% `Security-Holdout OOS`，`trackIndex % 5 !== 0` 为 80% IS 池）。
-- [ ] 2.3 新增 `libs/strategy/src/research/sector-ignition/entry-rules.ts`：实现 `evaluateEntryAtBar`、`computePriorityScore` 与 `buildInitialDefensePriceLi`，完整落地前置门控（`tradableMask`、停牌、非阴线、防平价一字板、防长下影深 V `> 0.45`）、政策跳空分级（`NORMAL` vs `OFFENSIVE_GAP`、`REJECT_ALL_GAPS` 对照）、4 套候选入场规则（`POCKET_PIVOT`、`LOOSE_IGNITION`、`MINI_BOX_BREAKOUT`、`ABSORPTION_IGNITION`）及 `Li` 锚点打包。
-- [ ] 2.4 新增 `libs/strategy/src/research/sector-ignition/entry-rules.spec.ts` 并运行 SI-03 定向 Jest 套件确认全绿：
+- [x] 2.1 新增 `libs/strategy/src/research/sector-ignition/sector-ignition.types.ts` 与 `libs/strategy/src/research/sector-ignition/sector-ignition.constants.ts`：定义零 `@app/market-data/panel` / 零 `nodejs-polars` 依赖的结构兼容接口 `ResearchPanelColumns`、纯 JSON `SectorIgnitionAnchorCustom` / `SectorIgnitionEntryAnchor`、全部入场/出场/消融/Go-No-Go 强类型契约，以及 23 项分层无环 `SECTOR_IGNITION_FEATURE_SPECS` 与全部常量配置。
+- [x] 2.2 新增 `libs/strategy/src/research/sector-ignition/panel-series-builder.ts`：实现 `buildDailySecuritySeries`（按 `securityCode` 切分升序连续时序并附加上海交易日字符串）与确定性 80/20 赛道划分器 `partitionTrackGroups`（按 `trackGroup` ASCII 升序分配 `trackIndex`，`trackIndex % 5 === 0` 为 20% `Security-Holdout OOS`，`trackIndex % 5 !== 0` 为 80% IS 池）。
+- [x] 2.3 新增 `libs/strategy/src/research/sector-ignition/entry-rules.ts`：实现 `evaluateEntryAtBar`、`computePriorityScore` 与 `buildInitialDefensePriceLi`，完整落地前置门控（`tradableMask`、停牌、非阴线、防平价一字板、防长下影深 V `> 0.45`）、政策跳空分级（`NORMAL` vs `OFFENSIVE_GAP`、`REJECT_ALL_GAPS` 对照）、4 套候选入场规则（`POCKET_PIVOT`、`LOOSE_IGNITION`、`MINI_BOX_BREAKOUT`、`ABSORPTION_IGNITION`）及 `Li` 锚点打包。
+- [x] 2.4 新增 `libs/strategy/src/research/sector-ignition/entry-rules.spec.ts` 并运行 SI-03 定向 Jest 套件确认全绿：
   ```bash
   pnpm exec jest --runInBand --watchman=false \
     libs/strategy/src/research/sector-ignition/entry-rules.spec.ts
@@ -29,8 +29,8 @@
 
 ## 3. SI-04：Phase 2 入场前瞻 MFE/MAE 统计引擎与 80% IS 赛道优胜裁决
 
-- [ ] 3.1 新增 `libs/strategy/src/research/sector-ignition/entry-mfe-evaluator.ts`：实现 `runPhase2EntryStudy` 与 `selectWinningEntryVariant`，严格限定仅在 **80% 非留出 IS 赛道（`trackIndex % 5 !== 0`，`2019-01-01 ~ 2024-12-31`）** 上运行 12 组横向对比（4 规则 EMA + 4 规则 SMA + `POCKET_PIVOT` CLV `0.65/0.70/0.75` + `REJECT_ALL_GAPS`）；严格按 `open[T+1]` 入场并调用 `isOneWordLimitUp(..., { toleranceRatio: 0.005 })` 剔除一字涨停，统计 `[3, 5, 10]` 日前瞻收益、`MFE/MAE`、`tailHitRate2Atr`、`overnightGapPct`、分年度与分 `themeGroup` 分布，并确定性锁定唯一最优入场配置。
-- [ ] 3.2 新增 `libs/strategy/src/research/sector-ignition/entry-mfe-evaluator.spec.ts`（含反未来函数扰动测试、留出赛道隔离断言、`open[T+1]` 精确值及前复权一字涨停剔除断言）并运行 SI-04 定向 Jest 套件确认全绿：
+- [x] 3.1 新增 `libs/strategy/src/research/sector-ignition/entry-mfe-evaluator.ts`：实现 `runPhase2EntryStudy` 与 `selectWinningEntryVariant`，严格限定仅在 **80% 非留出 IS 赛道（`trackIndex % 5 !== 0`，`2019-01-01 ~ 2024-12-31`）** 上运行 12 组横向对比（4 规则 EMA + 4 规则 SMA + `POCKET_PIVOT` CLV `0.65/0.70/0.75` + `REJECT_ALL_GAPS`）；严格按 `open[T+1]` 入场并调用 `isOneWordLimitUp(..., { toleranceRatio: 0.005 })` 剔除一字涨停，统计 `[3, 5, 10]` 日前瞻收益、`MFE/MAE`、`tailHitRate2Atr`、`overnightGapPct`、分年度与分 `themeGroup` 分布，并确定性锁定唯一最优入场配置。
+- [x] 3.2 新增 `libs/strategy/src/research/sector-ignition/entry-mfe-evaluator.spec.ts`（含反未来函数扰动测试、留出赛道隔离断言、`open[T+1]` 精确值及前复权一字涨停剔除断言）并运行 SI-04 定向 Jest 套件确认全绿：
   ```bash
   pnpm exec jest --runInBand --watchman=false \
     libs/strategy/src/research/sector-ignition/entry-mfe-evaluator.spec.ts

@@ -1,8 +1,11 @@
 import type { StrategyBar } from './strategy-bar';
 import {
+  CHINEXT_20PCT_EFFECTIVE_MS,
+  FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE,
   calculatePriceLimits,
   getPriceLimitRatio,
   isBseMarket,
+  isChiNextOrStarEtf,
   isChiNextOrStarMarket,
   isEtfSecurity,
   isOneWordLimitDown,
@@ -16,13 +19,14 @@ function makeBar(
   low: number,
   close: number,
   securityCode = '600519',
+  timestamp = new Date('2026-10-16T15:00:00.000Z'),
 ): StrategyBar {
   return {
     securityId: 1,
     securityCode,
     source: 'tdx',
     period: 1440,
-    timestamp: new Date('2026-10-16T15:00:00.000Z'),
+    timestamp,
     open,
     high,
     low,
@@ -245,5 +249,95 @@ describe('isOneWordLimitDown', () => {
     expect(
       isOneWordLimitDown(makeBar(0.51, 0.51, 0.51, 0.51, '520500.SH'), 0.565),
     ).toBe(false);
+  });
+});
+
+describe('isChiNextOrStarEtf & 20% ETF price-limit segmentation', () => {
+  const preReformTs = Date.parse('2020-08-21T15:00:00+08:00');
+  const reformDayTs = CHINEXT_20PCT_EFFECTIVE_MS;
+
+  it('returns 0.20 for 588/589 STAR ETFs with or without securityName', () => {
+    expect(isChiNextOrStarEtf('588200.SH')).toBe(true);
+    expect(isChiNextOrStarEtf('589010.SH', '科创板综合ETF')).toBe(true);
+    expect(getPriceLimitRatio('588200.SH')).toBe(0.2);
+    expect(getPriceLimitRatio('589010.SH')).toBe(0.2);
+    expect(calculatePriceLimits(1.0, '588200.SH')).toEqual({
+      limitUp: 1.2,
+      limitDown: 0.8,
+    });
+  });
+
+  it('segments 159xxx ChiNext/STAR/Double-STAR ETFs at 2020-08-24 when securityName matches', () => {
+    expect(isChiNextOrStarEtf('159958.SZ', '创业板ETF', preReformTs)).toBe(
+      false,
+    );
+    expect(isChiNextOrStarEtf('159958.SZ', '创业板ETF', reformDayTs)).toBe(
+      true,
+    );
+    expect(isChiNextOrStarEtf('159781.SZ', '双创50ETF', reformDayTs)).toBe(
+      true,
+    );
+    expect(getPriceLimitRatio('159958.SZ', '创业板ETF', preReformTs)).toBe(0.1);
+    expect(getPriceLimitRatio('159958.SZ', '创业板ETF', reformDayTs)).toBe(0.2);
+    expect(
+      calculatePriceLimits(1.0, '159958.SZ', '创业板ETF', preReformTs),
+    ).toEqual({
+      limitUp: 1.1,
+      limitDown: 0.9,
+    });
+    expect(
+      calculatePriceLimits(1.0, '159958.SZ', '创业板ETF', reformDayTs),
+    ).toEqual({
+      limitUp: 1.2,
+      limitDown: 0.8,
+    });
+  });
+
+  it('preserves 0.10 fallback when securityName is omitted on 159915.SZ and avoids false-positive on 创新药ETF', () => {
+    expect(isChiNextOrStarEtf('159915.SZ')).toBe(false);
+    expect(getPriceLimitRatio('159915.SZ')).toBe(0.1);
+    expect(isChiNextOrStarEtf('159992.SZ', '创新药ETF', reformDayTs)).toBe(
+      false,
+    );
+    expect(getPriceLimitRatio('159992.SZ', '创新药ETF', reformDayTs)).toBe(0.1);
+    expect(isChiNextOrStarEtf('600519.SH', '创业板概念')).toBe(false);
+  });
+
+  it('detects front-ratio one-word limit-up/down with toleranceRatio = 0.005 while keeping default tick-exact mode', () => {
+    const mainBoardBar96 = makeBar(1.096, 1.096, 1.096, 1.096, '512480.SH');
+    expect(isOneWordLimitUp(mainBoardBar96, 1.0, '半导体ETF')).toBe(false);
+    expect(
+      isOneWordLimitUp(mainBoardBar96, 1.0, '半导体ETF', {
+        toleranceRatio: FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE,
+      }),
+    ).toBe(true);
+
+    const openDifferentBar = makeBar(1.096, 1.1, 1.09, 1.096, '512480.SH');
+    expect(
+      isOneWordLimitUp(openDifferentBar, 1.0, '半导体ETF', {
+        toleranceRatio: FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE,
+      }),
+    ).toBe(false);
+
+    const starLimitDown196 = makeBar(0.804, 0.804, 0.804, 0.804, '588200.SH');
+    expect(isOneWordLimitDown(starLimitDown196, 1.0, '科创芯片ETF')).toBe(
+      false,
+    );
+    expect(
+      isOneWordLimitDown(starLimitDown196, 1.0, '科创芯片ETF', {
+        toleranceRatio: FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE,
+      }),
+    ).toBe(true);
+
+    expect(() =>
+      isOneWordLimitUp(mainBoardBar96, 1.0, '半导体ETF', {
+        toleranceRatio: -0.001,
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      isOneWordLimitDown(starLimitDown196, 1.0, '科创芯片ETF', {
+        toleranceRatio: Number.NaN,
+      }),
+    ).toThrow(RangeError);
   });
 });

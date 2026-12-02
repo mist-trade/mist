@@ -20,6 +20,7 @@ export const CALMAR_MIN_DRAWDOWN_EPSILON = 1e-4;
 export const MAX_CALMAR_RATIO_CAP = 999.0;
 export const DEFAULT_VAR_CONFIDENCE = 0.95;
 export const MAX_OVERFITTING_RATIO_CAP = 999.0;
+export const SORTINO_MIN_DOWNSIDE_EPSILON = 1e-12;
 
 const COL_NAV = 'nav';
 const COL_RET = 'ret';
@@ -28,6 +29,7 @@ const COL_DD = 'dd';
 const COL_MAX_DD = 'maxDd';
 const COL_MEAN = 'mean';
 const COL_STD = 'std';
+const COL_DOWNSIDE_SQ_MEAN = 'downsideSqMean';
 const COL_PNL = 'pnl';
 const COL_WIN_COUNT = 'winCount';
 const COL_WIN_TOTAL = 'winTotal';
@@ -156,6 +158,56 @@ export function computeSharpeRatio(
 
   const sharpe = ((mean - dailyRf) / std) * Math.sqrt(tradingDaysPerYear);
   return Math.round(sharpe * RATIO_ROUNDING_SCALE) / RATIO_ROUNDING_SCALE;
+}
+
+/**
+ * 基于 Rust nodejs-polars 向量化计算年化索提诺比率（Annualized Sortino Ratio）。
+ * 使用全样本长度 N 下的目标下行半方差均值 mean(max(0, rf - r)^2) 开方。
+ */
+export function computeSortinoRatio(
+  dailyReturns: readonly number[],
+  options?: SharpeRatioOptions,
+): number {
+  if (dailyReturns.length < 2) return 0;
+
+  const annualRiskFreeRate =
+    options?.annualRiskFreeRate ?? DEFAULT_ANNUAL_RISK_FREE_RATE;
+  const tradingDaysPerYear =
+    options?.tradingDaysPerYear ?? DEFAULT_TRADING_DAYS_PER_YEAR;
+  const dailyRf = annualRiskFreeRate / tradingDaysPerYear;
+
+  const s = pl.Series(COL_RET, dailyReturns as number[]).cast(pl.Float64);
+  const df = pl.DataFrame({ [COL_RET]: s });
+
+  const agg = df.select(
+    pl.col(COL_RET).mean().alias(COL_MEAN),
+    pl
+      .when(pl.col(COL_RET).lt(dailyRf))
+      .then(pl.col(COL_RET).sub(dailyRf).pow(2))
+      .otherwise(pl.lit(0))
+      .mean()
+      .alias(COL_DOWNSIDE_SQ_MEAN),
+  );
+
+  const meanRet = (agg.getColumn(COL_MEAN).get(0) as number) ?? 0;
+  const downsideSqMean =
+    (agg.getColumn(COL_DOWNSIDE_SQ_MEAN).get(0) as number) ?? 0;
+  const downsideDev = Math.sqrt(Math.max(0, downsideSqMean));
+
+  if (!Number.isFinite(meanRet) || !Number.isFinite(downsideDev)) {
+    return 0;
+  }
+  if (downsideDev < SORTINO_MIN_DOWNSIDE_EPSILON) {
+    return meanRet > dailyRf ? MAX_CALMAR_RATIO_CAP : 0;
+  }
+
+  const raw =
+    ((meanRet - dailyRf) / downsideDev) * Math.sqrt(tradingDaysPerYear);
+  const clamped = Math.max(
+    -MAX_CALMAR_RATIO_CAP,
+    Math.min(MAX_CALMAR_RATIO_CAP, raw),
+  );
+  return Math.round(clamped * RATIO_ROUNDING_SCALE) / RATIO_ROUNDING_SCALE;
 }
 
 /**

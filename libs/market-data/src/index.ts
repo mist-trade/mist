@@ -144,6 +144,7 @@ export type {
 export {
   calculatePriceLimits,
   getPriceLimitRatio,
+  isChiNextOrStarEtf,
   isChiNextOrStarMarket,
   isEtfSecurity,
   isBseMarket,
@@ -152,10 +153,14 @@ export {
   isOneWordLimitDown,
   ETF_SECURITY_PATTERN,
   CHINEXT_STAR_SECURITY_PATTERN,
+  STAR_ETF_SECURITY_PATTERN,
+  CHINEXT_STAR_ETF_NAME_PATTERN,
+  CHINEXT_20PCT_EFFECTIVE_MS,
+  FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE,
   BSE_SECURITY_PATTERN,
   ST_SECURITY_PATTERN,
 } from './price-limit.util';
-export type { PriceLimits } from './price-limit.util';
+export type { OneWordLimitOptions, PriceLimits } from './price-limit.util';
 export {
   assertSplicePolicy,
   clipSegments,
