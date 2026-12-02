@@ -477,6 +477,59 @@ describe('mysql-panel-data.adapter', () => {
         }),
       ).rejects.toThrow(TypeError);
     });
+
+    it('handles single-batch 150,000 daily rows in fetchDailyRows without call stack overflow', async () => {
+      const securityCount = 100;
+      const daysPerSecurity = 1_500;
+      const expectedTotalRows = securityCount * daysPerSecurity;
+      const baseTsMs = Date.UTC(2019, 0, 1, 16, 0, 0);
+      const dayMs = 86_400_000;
+
+      const secRows: Array<readonly [number, string]> = [];
+      const securityCodes: string[] = [];
+      for (let s = 0; s < securityCount; s += 1) {
+        const code = String(510000 + s);
+        secRows.push([s + 1, code]);
+        securityCodes.push(`${code}.SH`);
+      }
+
+      const executor = new MockQueryExecutor((opts) => {
+        if (opts.sql.includes('FROM `securities`')) {
+          return secRows;
+        }
+        const batch: Array<readonly unknown[]> = new Array(expectedTotalRows);
+        let idx = 0;
+        for (let s = 0; s < securityCount; s += 1) {
+          const secId = s + 1;
+          for (let d = 0; d < daysPerSecurity; d += 1) {
+            batch[idx] = [
+              secId,
+              'qmt',
+              baseTsMs + d * dayMs,
+              1.0,
+              1.05,
+              0.95,
+              1.02,
+              1_000_000,
+              100_000_000,
+              0,
+            ];
+            idx += 1;
+          }
+        }
+        return batch;
+      });
+
+      const adapter = new MySqlPanelDataAdapter({ executor });
+      const frame = await adapter.loadDailyPanel({
+        securityCodes,
+        startDate: new Date(baseTsMs),
+        endDate: new Date(baseTsMs + (daysPerSecurity - 1) * dayMs),
+      });
+
+      expect(frame.securityCodes).toHaveLength(securityCount);
+      expect(frame.rowCount).toBe(expectedTotalRows);
+    });
   });
 
   describe('MySqlPanelDataAdapter.loadIntradayBars', () => {

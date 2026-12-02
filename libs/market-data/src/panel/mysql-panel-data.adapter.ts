@@ -114,6 +114,15 @@ interface IntradayPredicateItem {
 }
 
 /**
+ * Appends items sequentially to avoid V8 call-stack overflow from `push(...largeArray)`.
+ */
+function appendAll<T>(target: T[], items: readonly T[]): void {
+  for (const item of items) {
+    target.push(item);
+  }
+}
+
+/**
  * Generates an explicit `?, ?, ...` SQL IN placeholder list.
  */
 export function buildInPlaceholders(count: number): string {
@@ -695,7 +704,7 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
         ],
         rowsAsArray: true,
       });
-      rawRows.push(...rows);
+      appendAll(rawRows, rows);
     } else if (sourceSelection.kind === PANEL_SOURCE_KINDS.PRIORITY) {
       const sources = sourceSelection.sources;
       const sql = `${PANEL_SQL_FRAGMENTS.SELECT_DAILY_PREFIX}${buildInPlaceholders(securityIds.length)}${PANEL_SQL_FRAGMENTS.DAILY_PRIORITY_MID}${buildInPlaceholders(sources.length)}${PANEL_SQL_FRAGMENTS.DAILY_PRIORITY_ORDER_MID}${buildInPlaceholders(sources.length)}${PANEL_SQL_FRAGMENTS.ORDER_FIELD_SUFFIX}`;
@@ -711,7 +720,7 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
         ],
         rowsAsArray: true,
       });
-      rawRows.push(...rows);
+      appendAll(rawRows, rows);
     } else {
       const groups = new Map<
         string,
@@ -766,7 +775,7 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
           ],
           rowsAsArray: true,
         });
-        rawRows.push(...rows);
+        appendAll(rawRows, rows);
       }
     }
 
@@ -844,7 +853,7 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
       let sql = `${PANEL_SQL_FRAGMENTS.SELECT_INTRADAY_PREFIX}${buildInPlaceholders(sources.length)}${PANEL_SQL_FRAGMENTS.INTRADAY_PREDICATES_PREFIX}${disjunction}`;
       if (isPriority) {
         sql += `${PANEL_SQL_FRAGMENTS.INTRADAY_PRIORITY_ORDER_PREFIX}${buildInPlaceholders(sources.length)}${PANEL_SQL_FRAGMENTS.ORDER_FIELD_SUFFIX}`;
-        values.push(...sources);
+        appendAll(values, sources);
       } else {
         sql += PANEL_SQL_FRAGMENTS.INTRADAY_ORDER_ASC;
       }
@@ -854,7 +863,7 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
         values,
         rowsAsArray: true,
       });
-      rows.push(...batchRows);
+      appendAll(rows, batchRows);
     }
 
     return rows;
@@ -922,7 +931,7 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
           values,
           rowsAsArray: true,
         });
-        rows.push(...batchRows);
+        appendAll(rows, batchRows);
       }
     }
 

@@ -72,7 +72,7 @@ const MYSQL_TIMEZONE_OFFSET = '+08:00';
 
 const ASSET_CLASS_SECTOR_ETF = 'SECTOR_ETF';
 const SQL_SELECT_SECTOR_ETF_METADATA =
-  "SELECT `ts_code`, `cname`, `track_group`, `theme_group`, DATE_FORMAT(`list_date`, '%Y-%m-%d') AS `list_date` FROM `etf_metadata` WHERE `asset_class` = 'SECTOR_ETF' ORDER BY `ts_code` ASC";
+  "SELECT `ts_code`, `cname`, `tracking_index_code`, `theme_group`, DATE_FORMAT(`list_date`, '%Y-%m-%d') AS `list_date` FROM `etf_metadata` WHERE `asset_class` = 'SECTOR_ETF' ORDER BY `ts_code` ASC";
 
 const DAY_MS = 86_400_000;
 const JSON_INDENT = 2;
@@ -100,7 +100,7 @@ interface CliOptions {
 interface EtfMetadataRow {
   readonly ts_code: string;
   readonly cname: string | null;
-  readonly track_group: string | null;
+  readonly tracking_index_code: string | null;
   readonly theme_group: string | null;
   readonly list_date: string | null;
 }
@@ -222,7 +222,7 @@ function buildMetadataMaps(rows: readonly EtfMetadataRow[]): {
   for (const row of rows) {
     const code = row.ts_code.trim();
     const cname = (row.cname ?? EMPTY_STRING_VAL).trim();
-    const trackGroup = (row.track_group ?? code).trim() || code;
+    const trackGroup = (row.tracking_index_code ?? code).trim() || code;
     const themeGroup =
       (row.theme_group ?? SECTOR_IGNITION_DEFAULT_THEME_GROUP).trim() ||
       SECTOR_IGNITION_DEFAULT_THEME_GROUP;
@@ -271,7 +271,7 @@ function loadFixtureMetadataRows(fixtureDir: string): EtfMetadataRow[] {
   return uniqueCodes.map((code) => ({
     ts_code: code,
     cname: code,
-    track_group: code,
+    tracking_index_code: code,
     theme_group: SECTOR_IGNITION_DEFAULT_THEME_GROUP,
     list_date: null,
   }));

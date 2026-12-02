@@ -216,7 +216,9 @@ export function aggregateBacktestRuns(
     }
     limitUpRejectedCount += run.metrics.limitUpRejectedCount;
     limitDownDelayedCount += run.metrics.limitDownDelayedCount;
-    allTrades.push(...run.trades);
+    for (const trade of run.trades) {
+      allTrades.push(trade);
+    }
   }
 
   const aggregateMetrics = buildBacktestPerformanceMetrics({
