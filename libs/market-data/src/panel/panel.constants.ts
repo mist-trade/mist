@@ -16,6 +16,8 @@ export const PANEL_COLUMNS = Object.freeze({
 
 export const PANEL_INTERNAL_COLUMNS = Object.freeze({
   SEC_IDX: '_secIdx',
+  ROW_IDX: '_rowIdx',
+  RUN_START: '_runStart',
   TS_TRACK_KEY: '_tsTrackKey',
   LIST_DATE_MS: '_listDateMs',
   ASSET_CLASS_ALLOWED: '_assetClassAllowed',
@@ -106,6 +108,20 @@ export const PANEL_MYSQL_DEFAULTS = Object.freeze({
   COMPLETE_BAR_TYPE: 'complete',
   MILLISECOND_FACTOR: 1_000,
   ONE_MILLISECOND: 1,
+  DEDUP_UNSET_SENTINEL: -1,
+} as const);
+
+export const PANEL_MYSQL_DAILY_ROW_COLS = Object.freeze({
+  SECURITY_ID: 0,
+  SOURCE: 1,
+  TIMESTAMP_MS: 2,
+  OPEN: 3,
+  HIGH: 4,
+  LOW: 5,
+  CLOSE: 6,
+  VOLUME: 7,
+  AMOUNT: 8,
+  SUSPEND_FLAG: 9,
 } as const);
 
 export const PANEL_MASK_SENTINELS = Object.freeze({

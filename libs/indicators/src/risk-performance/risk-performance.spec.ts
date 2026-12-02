@@ -1,5 +1,6 @@
 import { IndicatorInputError } from '../errors';
 import {
+  computeBatchDualPortfolioRiskMetrics,
   computeCalmarRatio,
   computeComprehensiveRiskPerformance,
   computeConditionalVaR,
@@ -11,6 +12,7 @@ import {
   computePerformanceSummary,
   computePortfolioSharpeRatio,
   computeSharpeRatio,
+  computeSortinoRatio,
   computeUnderwaterDuration,
   computeValueAtRisk,
   MAX_CALMAR_RATIO_CAP,
@@ -69,6 +71,67 @@ describe('Risk & Performance Analytics Engine (Rust Polars SIMD)', () => {
       const sharpe = computeSharpeRatio(returns);
       expect(sharpe).toBeGreaterThan(0);
       expect(Number.isFinite(sharpe)).toBe(true);
+    });
+  });
+
+  describe('computeSortinoRatio', () => {
+    it('returns 0 when returns length is less than 2', () => {
+      expect(computeSortinoRatio([])).toBe(0);
+      expect(computeSortinoRatio([0.02])).toBe(0);
+    });
+
+    it('handles zero downside deviation safely (caps positive excess, returns 0 otherwise)', () => {
+      expect(computeSortinoRatio([0.01, 0.02, 0.015])).toBe(
+        MAX_CALMAR_RATIO_CAP,
+      );
+      expect(
+        computeSortinoRatio([0.0, 0.0, 0.0], { annualRiskFreeRate: 0 }),
+      ).toBe(0);
+      expect(computeSortinoRatio([0.0, 0.0, 0.0])).toBeCloseTo(
+        -Math.sqrt(250),
+        4,
+      );
+      expect(
+        computeSortinoRatio([0.02 / 250, 0.02 / 250], {
+          annualRiskFreeRate: 0.02,
+          tradingDaysPerYear: 250,
+        }),
+      ).toBe(0);
+    });
+
+    it('matches manual JS reference calculation and preserves input immutability', () => {
+      const returns = [0.015, -0.004, 0.022, -0.012, 0.008, 0.018, -0.002];
+      const snapshot = [...returns];
+      const annualRf = 0.02;
+      const tradingDays = 250;
+      const dailyRf = annualRf / tradingDays;
+
+      const mean = returns.reduce((a, b) => a + b, 0) / returns.length;
+      const downsideSqMean =
+        returns.reduce(
+          (sum, r) => sum + (r < dailyRf ? Math.pow(r - dailyRf, 2) : 0),
+          0,
+        ) / returns.length;
+      const expected =
+        Math.round(
+          ((mean - dailyRf) / Math.sqrt(downsideSqMean)) *
+            Math.sqrt(tradingDays) *
+            10000,
+        ) / 10000;
+
+      const actual = computeSortinoRatio(returns, {
+        annualRiskFreeRate: annualRf,
+        tradingDaysPerYear: tradingDays,
+      });
+      expect(actual).toBe(expected);
+      expect(returns).toEqual(snapshot);
+    });
+
+    it('supports negative Sortino ratio clamped to [-MAX_CALMAR_RATIO_CAP, MAX_CALMAR_RATIO_CAP]', () => {
+      const returns = [-0.03, -0.02, -0.04, -0.01];
+      const sortino = computeSortinoRatio(returns);
+      expect(sortino).toBeLessThan(0);
+      expect(sortino).toBeGreaterThanOrEqual(-MAX_CALMAR_RATIO_CAP);
     });
   });
 
@@ -328,6 +391,128 @@ describe('Risk & Performance Analytics Engine (Rust Polars SIMD)', () => {
       expect(report.cvar95).toBeLessThanOrEqual(report.var95);
       expect(report.maxUnderwaterDuration).toBe(2);
       expect(report.totalLiquidityDelayPenalty).toBe(15000);
+    });
+  });
+
+  describe('computeBatchDualPortfolioRiskMetrics & scalar computeMaxDrawdown', () => {
+    it('returns [] for empty batch and zeros for all-empty items', () => {
+      expect(computeBatchDualPortfolioRiskMetrics([])).toEqual([]);
+      expect(
+        computeBatchDualPortfolioRiskMetrics([
+          {
+            compoundNavSeries: [],
+            simpleNavSeries: [],
+            compoundDailyReturns: [],
+            simpleDailyReturns: [],
+          },
+        ]),
+      ).toEqual([
+        {
+          compoundMaxDrawdown: 0,
+          compoundSharpe: 0,
+          compoundSortino: 0,
+          simpleMaxDrawdown: 0,
+          simpleSharpe: 0,
+          simpleSortino: 0,
+        },
+      ]);
+    });
+
+    it('matches scalar computeMaxDrawdown, computeSharpeRatio, and computeSortinoRatio across 1,450-day and edge-case batches under rf=0 and rf=0.02', () => {
+      const days1450 = 1_450;
+      const compRet1450 = new Float64Array(days1450);
+      const simpRet1450 = new Float64Array(days1450);
+      const compNav1450 = new Float64Array(days1450 + 1);
+      const simpNav1450 = new Float64Array(days1450 + 1);
+      compNav1450[0] = 10_000_000;
+      simpNav1450[0] = 10_000_000;
+
+      for (let i = 0; i < days1450; i += 1) {
+        const r =
+          i % 7 === 0 ? 0.018 : i % 5 === 0 ? -0.014 : ((i % 13) - 6) * 0.0012;
+        compRet1450[i] = r;
+        simpRet1450[i] = r * 0.85;
+        compNav1450[i + 1] = compNav1450[i] * (1 + r);
+        simpNav1450[i + 1] = simpNav1450[i] + 10_000_000 * simpRet1450[i];
+      }
+
+      // Verify scalar computeMaxDrawdown bit-identical parity vs computeDrawdownSeries
+      expect(computeMaxDrawdown(compNav1450)).toBe(
+        computeDrawdownSeries(Array.from(compNav1450)).maxDrawdown,
+      );
+
+      const batchItems = [
+        // 0: 1,450-day mixed Float64Array portfolio
+        {
+          compoundNavSeries: compNav1450,
+          simpleNavSeries: simpNav1450,
+          compoundDailyReturns: compRet1450,
+          simpleDailyReturns: simpRet1450,
+        },
+        // 1: Short series (len < 2)
+        {
+          compoundNavSeries: [100, 105],
+          simpleNavSeries: [100],
+          compoundDailyReturns: [0.05],
+          simpleDailyReturns: [],
+        },
+        // 2: Zero volatility positive & zero-peak NAVs
+        {
+          compoundNavSeries: [0, 0, 0, 0],
+          simpleNavSeries: [100, 101, 102.01, 103.0301],
+          compoundDailyReturns: [0.01, 0.01, 0.01],
+          simpleDailyReturns: [0.0, 0.0, 0.0],
+        },
+        // 3: All-positive mixed returns (downsideDev < 1e-12 under rf=0)
+        {
+          compoundNavSeries: [100, 102, 105, 107, 111],
+          simpleNavSeries: [100, 102, 105, 107, 111],
+          compoundDailyReturns: [0.02, 0.0294, 0.019, 0.0374],
+          simpleDailyReturns: [0.02, 0.03, 0.02, 0.04],
+        },
+        // 4: Constant negative returns (tests Welford exact-zero stability)
+        {
+          compoundNavSeries: [100, 95, 90.25, 85.7375],
+          simpleNavSeries: [100, 95, 90, 85],
+          compoundDailyReturns: [-0.05, -0.05, -0.05],
+          simpleDailyReturns: [-0.05, -0.05, -0.05],
+        },
+      ];
+
+      for (const rf of [0, 0.02] as const) {
+        const batchResults = computeBatchDualPortfolioRiskMetrics(batchItems, {
+          annualRiskFreeRate: rf,
+        });
+        expect(batchResults).toHaveLength(batchItems.length);
+
+        for (let i = 0; i < batchItems.length; i += 1) {
+          const item = batchItems[i];
+          const res = batchResults[i];
+          const cNavArr = Array.from(item.compoundNavSeries);
+          const sNavArr = Array.from(item.simpleNavSeries);
+          const cRetArr = Array.from(item.compoundDailyReturns);
+          const sRetArr = Array.from(item.simpleDailyReturns);
+
+          expect(
+            Math.abs(res.compoundMaxDrawdown - computeMaxDrawdown(cNavArr)),
+          ).toBeLessThan(1e-12);
+          expect(
+            Math.abs(res.simpleMaxDrawdown - computeMaxDrawdown(sNavArr)),
+          ).toBeLessThan(1e-12);
+          expect(res.compoundSharpe).toBe(
+            computeSharpeRatio(cRetArr, { annualRiskFreeRate: rf }),
+          );
+          expect(res.compoundSortino).toBe(
+            computeSortinoRatio(cRetArr, { annualRiskFreeRate: rf }),
+          );
+          expect(res.simpleSharpe).toBe(
+            computeSharpeRatio(sRetArr, { annualRiskFreeRate: rf }),
+          );
+          expect(res.simpleSortino).toBe(
+            computeSortinoRatio(sRetArr, { annualRiskFreeRate: rf }),
+          );
+        }
+      }
     });
   });
 });

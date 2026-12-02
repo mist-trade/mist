@@ -1,6 +1,8 @@
 import pl from 'nodejs-polars';
 import { IndicatorInputError } from '../errors';
 import type {
+  BatchDualPortfolioRiskInput,
+  BatchDualPortfolioRiskResult,
   ClosedTradeInput,
   ComprehensiveRiskPerformanceResult,
   DailyReturnsSeriesResult,
@@ -20,6 +22,10 @@ export const CALMAR_MIN_DRAWDOWN_EPSILON = 1e-4;
 export const MAX_CALMAR_RATIO_CAP = 999.0;
 export const DEFAULT_VAR_CONFIDENCE = 0.95;
 export const MAX_OVERFITTING_RATIO_CAP = 999.0;
+export const SORTINO_MIN_DOWNSIDE_EPSILON = 1e-12;
+const SHARPE_MIN_STD_EPSILON = 1e-15;
+const MIN_RETURN_SAMPLES_FOR_RATIO = 2;
+const FLOAT64_ARRAY_TAG = 'Float64Array';
 
 const COL_NAV = 'nav';
 const COL_RET = 'ret';
@@ -28,6 +34,26 @@ const COL_DD = 'dd';
 const COL_MAX_DD = 'maxDd';
 const COL_MEAN = 'mean';
 const COL_STD = 'std';
+const COL_DOWNSIDE_SQ_MEAN = 'downsideSqMean';
+const COL_VID = 'vid';
+const COL_C_NAV = 'cNav';
+const COL_S_NAV = 'sNav';
+const COL_C_RET = 'cRet';
+const COL_S_RET = 'sRet';
+const COL_HAS_C_NAV = 'hasCNav';
+const COL_HAS_S_NAV = 'hasSNav';
+const COL_HAS_C_RET = 'hasCRet';
+const COL_HAS_S_RET = 'hasSRet';
+const COL_C_DD = 'cDd';
+const COL_S_DD = 'sDd';
+const COL_C_MAX_DD = 'cMaxDd';
+const COL_S_MAX_DD = 'sMaxDd';
+const COL_C_MEAN = 'cMean';
+const COL_C_STD = 'cStd';
+const COL_C_DOWN = 'cDown';
+const COL_S_MEAN = 'sMean';
+const COL_S_STD = 'sStd';
+const COL_S_DOWN = 'sDown';
 const COL_PNL = 'pnl';
 const COL_WIN_COUNT = 'winCount';
 const COL_WIN_TOTAL = 'winTotal';
@@ -117,22 +143,107 @@ export function computeDrawdownSeries(
   };
 }
 
+function toFloat64Series(
+  name: string,
+  values: readonly number[] | Float64Array,
+): pl.Series {
+  if (
+    ArrayBuffer.isView(values) &&
+    values.constructor.name === FLOAT64_ARRAY_TAG
+  ) {
+    return pl.Series(name, values as unknown as number[]);
+  }
+  return pl.Series(name, Float64Array.from(values) as unknown as number[]);
+}
+
+function finalizeSharpeRatio(
+  mean: number | null,
+  std: number | null,
+  dailyRf: number,
+  sqrtTradingDays: number,
+): number {
+  if (
+    mean === null ||
+    std === null ||
+    !Number.isFinite(mean) ||
+    !Number.isFinite(std) ||
+    std <= SHARPE_MIN_STD_EPSILON
+  ) {
+    return 0;
+  }
+  const sharpe = ((mean - dailyRf) / std) * sqrtTradingDays;
+  return Math.round(sharpe * RATIO_ROUNDING_SCALE) / RATIO_ROUNDING_SCALE;
+}
+
+function finalizeSortinoRatio(
+  meanRet: number | null,
+  downsideSqMean: number | null,
+  dailyRf: number,
+  sqrtTradingDays: number,
+): number {
+  if (meanRet === null || downsideSqMean === null) {
+    return 0;
+  }
+  const downsideDev = Math.sqrt(Math.max(0, downsideSqMean));
+  if (!Number.isFinite(meanRet) || !Number.isFinite(downsideDev)) {
+    return 0;
+  }
+  if (downsideDev < SORTINO_MIN_DOWNSIDE_EPSILON) {
+    return meanRet > dailyRf ? MAX_CALMAR_RATIO_CAP : 0;
+  }
+  const raw = ((meanRet - dailyRf) / downsideDev) * sqrtTradingDays;
+  const clamped = Math.max(
+    -MAX_CALMAR_RATIO_CAP,
+    Math.min(MAX_CALMAR_RATIO_CAP, raw),
+  );
+  return Math.round(clamped * RATIO_ROUNDING_SCALE) / RATIO_ROUNDING_SCALE;
+}
+
+function createZeroBatchRiskResult(): BatchDualPortfolioRiskResult {
+  return {
+    compoundMaxDrawdown: 0,
+    compoundSharpe: 0,
+    compoundSortino: 0,
+    simpleMaxDrawdown: 0,
+    simpleSharpe: 0,
+    simpleSortino: 0,
+  };
+}
+
 /**
  * 计算历史最大回撤（Max Drawdown 标量）。
+ * 直接在 Polars 标量聚合提取，不反序列化中间 peak/drawdown 数组。
  */
-export function computeMaxDrawdown(navSeries: readonly number[]): number {
-  return computeDrawdownSeries(navSeries).maxDrawdown;
+export function computeMaxDrawdown(
+  navSeries: readonly number[] | Float64Array,
+): number {
+  const len = navSeries.length;
+  if (len === 0) {
+    return 0;
+  }
+
+  const s = toFloat64Series(COL_NAV, navSeries);
+  const df = pl.DataFrame({ [COL_NAV]: s });
+  const peakExpr = pl.col(COL_NAV).cumMax();
+  const ddExpr = pl
+    .when(peakExpr.gt(0))
+    .then(peakExpr.sub(pl.col(COL_NAV)).div(peakExpr))
+    .otherwise(pl.lit(0.0));
+
+  const res = df.select(ddExpr.max().alias(COL_MAX_DD));
+  const maxDd = (res.getColumn(COL_MAX_DD).get(0) as number) ?? 0;
+  return Math.max(0, maxDd);
 }
 
 /**
  * 基于 Rust nodejs-polars 统计矩计算年化夏普比率（Annualized Sharpe Ratio）。
  */
 export function computeSharpeRatio(
-  dailyReturns: readonly number[],
+  dailyReturns: readonly number[] | Float64Array,
   options?: SharpeRatioOptions,
 ): number {
   const len = dailyReturns.length;
-  if (len < 2) return 0;
+  if (len < MIN_RETURN_SAMPLES_FOR_RATIO) return 0;
 
   const annualRiskFreeRate =
     options?.annualRiskFreeRate ?? DEFAULT_ANNUAL_RISK_FREE_RATE;
@@ -141,7 +252,7 @@ export function computeSharpeRatio(
 
   const dailyRf = annualRiskFreeRate / tradingDaysPerYear;
 
-  const s = pl.Series(COL_RET, dailyReturns as any).cast(pl.Float64);
+  const s = toFloat64Series(COL_RET, dailyReturns);
   const df = pl.DataFrame({ [COL_RET]: s });
 
   const agg = df.select(
@@ -149,13 +260,236 @@ export function computeSharpeRatio(
     pl.col(COL_RET).std().alias(COL_STD),
   );
 
-  const mean = (agg.getColumn(COL_MEAN).get(0) as number) ?? 0;
-  const std = (agg.getColumn(COL_STD).get(0) as number) ?? 0;
+  const mean = agg.getColumn(COL_MEAN).get(0) as number | null;
+  const std = agg.getColumn(COL_STD).get(0) as number | null;
+  return finalizeSharpeRatio(mean, std, dailyRf, Math.sqrt(tradingDaysPerYear));
+}
 
-  if (std <= 0 || Number.isNaN(std)) return 0;
+/**
+ * 基于 Rust nodejs-polars 向量化计算年化索提诺比率（Annualized Sortino Ratio）。
+ * 使用全样本长度 N 下的目标下行半方差均值 mean(max(0, rf - r)^2) 开方。
+ */
+export function computeSortinoRatio(
+  dailyReturns: readonly number[] | Float64Array,
+  options?: SharpeRatioOptions,
+): number {
+  if (dailyReturns.length < MIN_RETURN_SAMPLES_FOR_RATIO) return 0;
 
-  const sharpe = ((mean - dailyRf) / std) * Math.sqrt(tradingDaysPerYear);
-  return Math.round(sharpe * RATIO_ROUNDING_SCALE) / RATIO_ROUNDING_SCALE;
+  const annualRiskFreeRate =
+    options?.annualRiskFreeRate ?? DEFAULT_ANNUAL_RISK_FREE_RATE;
+  const tradingDaysPerYear =
+    options?.tradingDaysPerYear ?? DEFAULT_TRADING_DAYS_PER_YEAR;
+  const dailyRf = annualRiskFreeRate / tradingDaysPerYear;
+
+  const s = toFloat64Series(COL_RET, dailyReturns);
+  const df = pl.DataFrame({ [COL_RET]: s });
+
+  const agg = df.select(
+    pl.col(COL_RET).mean().alias(COL_MEAN),
+    pl
+      .when(pl.col(COL_RET).lt(dailyRf))
+      .then(pl.col(COL_RET).sub(dailyRf).pow(2))
+      .otherwise(pl.lit(0))
+      .mean()
+      .alias(COL_DOWNSIDE_SQ_MEAN),
+  );
+
+  const meanRet = agg.getColumn(COL_MEAN).get(0) as number | null;
+  const downsideSqMean = agg.getColumn(COL_DOWNSIDE_SQ_MEAN).get(0) as
+    | number
+    | null;
+  return finalizeSortinoRatio(
+    meanRet,
+    downsideSqMean,
+    dailyRf,
+    Math.sqrt(tradingDaysPerYear),
+  );
+}
+
+/**
+ * 批量堆叠计算多组组合的复利 + 单利 MaxDrawdown / Sharpe / Sortino。
+ * 全部序列一次堆叠入单张 Polars DataFrame 经 `groupBy('vid').agg(...)` 求解，
+ * 按 `vid` 映射回原入参顺序，并零泄漏 Polars 类型。
+ */
+export function computeBatchDualPortfolioRiskMetrics(
+  items: readonly BatchDualPortfolioRiskInput[],
+  options?: SharpeRatioOptions,
+): BatchDualPortfolioRiskResult[] {
+  if (items.length === 0) {
+    return [];
+  }
+
+  const results: BatchDualPortfolioRiskResult[] = items.map(() =>
+    createZeroBatchRiskResult(),
+  );
+  const annualRiskFreeRate =
+    options?.annualRiskFreeRate ?? DEFAULT_ANNUAL_RISK_FREE_RATE;
+  const tradingDaysPerYear =
+    options?.tradingDaysPerYear ?? DEFAULT_TRADING_DAYS_PER_YEAR;
+  const dailyRf = annualRiskFreeRate / tradingDaysPerYear;
+  const sqrtTradingDays = Math.sqrt(tradingDaysPerYear);
+
+  let totalRows = 0;
+  for (const item of items) {
+    totalRows += Math.max(
+      item.compoundNavSeries.length,
+      item.simpleNavSeries.length,
+      item.compoundDailyReturns.length,
+      item.simpleDailyReturns.length,
+    );
+  }
+  if (totalRows === 0) {
+    return results;
+  }
+
+  const vid = new Int32Array(totalRows);
+  const cNav = new Float64Array(totalRows);
+  const sNav = new Float64Array(totalRows);
+  const cRet = new Float64Array(totalRows);
+  const sRet = new Float64Array(totalRows);
+  const hasCNav = new Uint8Array(totalRows);
+  const hasSNav = new Uint8Array(totalRows);
+  const hasCRet = new Uint8Array(totalRows);
+  const hasSRet = new Uint8Array(totalRows);
+
+  let offset = 0;
+  for (let v = 0; v < items.length; v += 1) {
+    const item = items[v];
+    const nLen = Math.max(
+      item.compoundNavSeries.length,
+      item.simpleNavSeries.length,
+      item.compoundDailyReturns.length,
+      item.simpleDailyReturns.length,
+    );
+    if (nLen === 0) {
+      continue;
+    }
+    vid.fill(v, offset, offset + nLen);
+    cNav.set(item.compoundNavSeries, offset);
+    sNav.set(item.simpleNavSeries, offset);
+    cRet.set(item.compoundDailyReturns, offset);
+    sRet.set(item.simpleDailyReturns, offset);
+    hasCNav.fill(1, offset, offset + item.compoundNavSeries.length);
+    hasSNav.fill(1, offset, offset + item.simpleNavSeries.length);
+    hasCRet.fill(1, offset, offset + item.compoundDailyReturns.length);
+    hasSRet.fill(1, offset, offset + item.simpleDailyReturns.length);
+    offset += nLen;
+  }
+
+  const df = pl.DataFrame({
+    [COL_VID]: pl.Series(COL_VID, vid as unknown as number[]),
+    [COL_C_NAV]: pl.Series(COL_C_NAV, cNav as unknown as number[]),
+    [COL_S_NAV]: pl.Series(COL_S_NAV, sNav as unknown as number[]),
+    [COL_C_RET]: pl.Series(COL_C_RET, cRet as unknown as number[]),
+    [COL_S_RET]: pl.Series(COL_S_RET, sRet as unknown as number[]),
+    [COL_HAS_C_NAV]: pl.Series(COL_HAS_C_NAV, hasCNav as unknown as number[]),
+    [COL_HAS_S_NAV]: pl.Series(COL_HAS_S_NAV, hasSNav as unknown as number[]),
+    [COL_HAS_C_RET]: pl.Series(COL_HAS_C_RET, hasCRet as unknown as number[]),
+    [COL_HAS_S_RET]: pl.Series(COL_HAS_S_RET, hasSRet as unknown as number[]),
+  });
+
+  const hasCNavBool = pl.col(COL_HAS_C_NAV).eq(1);
+  const hasSNavBool = pl.col(COL_HAS_S_NAV).eq(1);
+  const hasCRetBool = pl.col(COL_HAS_C_RET).eq(1);
+  const hasSRetBool = pl.col(COL_HAS_S_RET).eq(1);
+
+  const cNavMasked = pl
+    .when(hasCNavBool)
+    .then(pl.col(COL_C_NAV))
+    .otherwise(pl.lit(null).cast(pl.Float64));
+  const sNavMasked = pl
+    .when(hasSNavBool)
+    .then(pl.col(COL_S_NAV))
+    .otherwise(pl.lit(null).cast(pl.Float64));
+
+  const cPeak = cNavMasked.cumMax().over(COL_VID);
+  const sPeak = sNavMasked.cumMax().over(COL_VID);
+
+  const cDdExpr = pl
+    .when(hasCNavBool.and(cPeak.gt(0)))
+    .then(cPeak.sub(pl.col(COL_C_NAV)).div(cPeak))
+    .otherwise(pl.lit(0.0));
+  const sDdExpr = pl
+    .when(hasSNavBool.and(sPeak.gt(0)))
+    .then(sPeak.sub(pl.col(COL_S_NAV)).div(sPeak))
+    .otherwise(pl.lit(0.0));
+
+  const cRetFiltered = pl.col(COL_C_RET).filter(hasCRetBool);
+  const sRetFiltered = pl.col(COL_S_RET).filter(hasSRetBool);
+
+  const agg = df
+    .withColumns(cDdExpr.alias(COL_C_DD), sDdExpr.alias(COL_S_DD))
+    .groupBy(COL_VID)
+    .agg(
+      pl.col(COL_C_DD).filter(hasCNavBool).max().alias(COL_C_MAX_DD),
+      pl.col(COL_S_DD).filter(hasSNavBool).max().alias(COL_S_MAX_DD),
+      cRetFiltered.mean().alias(COL_C_MEAN),
+      cRetFiltered.std().alias(COL_C_STD),
+      pl
+        .when(cRetFiltered.lt(dailyRf))
+        .then(cRetFiltered.sub(dailyRf).pow(2))
+        .otherwise(pl.lit(0.0))
+        .mean()
+        .alias(COL_C_DOWN),
+      sRetFiltered.mean().alias(COL_S_MEAN),
+      sRetFiltered.std().alias(COL_S_STD),
+      pl
+        .when(sRetFiltered.lt(dailyRf))
+        .then(sRetFiltered.sub(dailyRf).pow(2))
+        .otherwise(pl.lit(0.0))
+        .mean()
+        .alias(COL_S_DOWN),
+    );
+
+  const outVid = agg.getColumn(COL_VID).toArray() as number[];
+  const outCMaxDd = agg.getColumn(COL_C_MAX_DD).toArray() as (number | null)[];
+  const outSMaxDd = agg.getColumn(COL_S_MAX_DD).toArray() as (number | null)[];
+  const outCMean = agg.getColumn(COL_C_MEAN).toArray() as (number | null)[];
+  const outCStd = agg.getColumn(COL_C_STD).toArray() as (number | null)[];
+  const outCDown = agg.getColumn(COL_C_DOWN).toArray() as (number | null)[];
+  const outSMean = agg.getColumn(COL_S_MEAN).toArray() as (number | null)[];
+  const outSStd = agg.getColumn(COL_S_STD).toArray() as (number | null)[];
+  const outSDown = agg.getColumn(COL_S_DOWN).toArray() as (number | null)[];
+
+  for (let r = 0; r < outVid.length; r += 1) {
+    const idx = outVid[r];
+    const item = items[idx];
+    const hasCompRet =
+      item.compoundDailyReturns.length >= MIN_RETURN_SAMPLES_FOR_RATIO;
+    const hasSimpRet =
+      item.simpleDailyReturns.length >= MIN_RETURN_SAMPLES_FOR_RATIO;
+
+    results[idx] = {
+      compoundMaxDrawdown:
+        item.compoundNavSeries.length > 0 ? Math.max(0, outCMaxDd[r] ?? 0) : 0,
+      compoundSharpe: hasCompRet
+        ? finalizeSharpeRatio(outCMean[r], outCStd[r], dailyRf, sqrtTradingDays)
+        : 0,
+      compoundSortino: hasCompRet
+        ? finalizeSortinoRatio(
+            outCMean[r],
+            outCDown[r],
+            dailyRf,
+            sqrtTradingDays,
+          )
+        : 0,
+      simpleMaxDrawdown:
+        item.simpleNavSeries.length > 0 ? Math.max(0, outSMaxDd[r] ?? 0) : 0,
+      simpleSharpe: hasSimpRet
+        ? finalizeSharpeRatio(outSMean[r], outSStd[r], dailyRf, sqrtTradingDays)
+        : 0,
+      simpleSortino: hasSimpRet
+        ? finalizeSortinoRatio(
+            outSMean[r],
+            outSDown[r],
+            dailyRf,
+            sqrtTradingDays,
+          )
+        : 0,
+    };
+  }
+
+  return results;
 }
 
 /**

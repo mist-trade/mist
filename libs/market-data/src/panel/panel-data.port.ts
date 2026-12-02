@@ -172,6 +172,39 @@ export interface PanelColumnsView {
   >;
 }
 
+export interface PanelTypedColumnsOptions {
+  /** Subset of non-core feature columns to materialize. Omit to include all non-core columns. */
+  readonly extraColumns?: readonly string[];
+  /** Whether to materialize `adjFactor`. Defaults to `true`. */
+  readonly includeAdjFactor?: boolean;
+}
+
+export interface PanelTypedColumnsView {
+  readonly rowCount: number;
+  readonly timestampMs: Float64Array;
+  /** Unique security codes referenced by `secIdx` and `securityRunSecIdx`. */
+  readonly securityCodes: readonly string[];
+  /** Per-row security dictionary index into `securityCodes`. */
+  readonly secIdx: Int32Array;
+  /** Contiguous run-length encoding of `securityCode` across rows. */
+  readonly securityRunStarts: Int32Array;
+  readonly securityRunLengths: Int32Array;
+  readonly securityRunSecIdx: Int32Array;
+  readonly open: Float64Array;
+  readonly high: Float64Array;
+  readonly low: Float64Array;
+  readonly close: Float64Array;
+  readonly volume: Float64Array;
+  readonly amount: Float64Array;
+  readonly adjFactor?: Float64Array;
+  /** 1 = suspended, 0 = normal. */
+  readonly isSuspended: Uint8Array;
+  /** 1 = tradable, 0 = filtered out. */
+  readonly tradableMask: Uint8Array;
+  /** Projected feature columns; Polars `null` is encoded strictly as `NaN`. */
+  readonly extra: Readonly<Record<string, Float64Array>>;
+}
+
 export interface PanelFrame {
   readonly dataFrame: pl.DataFrame;
   readonly rowCount: number;
@@ -181,6 +214,7 @@ export interface PanelFrame {
   readonly cacheKey: string | null;
   readonly dataWatermark: string;
   toColumns(): PanelColumnsView;
+  toTypedColumns(options?: PanelTypedColumnsOptions): PanelTypedColumnsView;
 }
 
 export interface PanelDataPort {

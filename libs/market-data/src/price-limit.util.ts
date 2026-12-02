@@ -6,9 +6,20 @@ export interface PriceLimits {
   readonly limitDown: number;
 }
 
+export interface OneWordLimitOptions {
+  readonly toleranceRatio?: number;
+  readonly effectiveTimestampMs?: number;
+}
+
 export const ETF_SECURITY_PATTERN =
   /^(51\d|52\d|53\d|55\d|56\d|58[89]|159)\d{3}$/;
 export const CHINEXT_STAR_SECURITY_PATTERN = /^(30[01]|68[89])\d{3}$/;
+export const STAR_ETF_SECURITY_PATTERN = /^58[89]\d{3}$/;
+export const CHINEXT_STAR_ETF_NAME_PATTERN = /(科创|创业板|双创)/;
+export const CHINEXT_20PCT_EFFECTIVE_MS = Date.parse(
+  '2020-08-24T00:00:00+08:00',
+);
+export const FRONT_RATIO_ONE_WORD_LIMIT_TOLERANCE = 0.005;
 export const BSE_SECURITY_PATTERN = /^(43|83|87|92)\d{4}$/;
 export const ST_SECURITY_PATTERN = /ST/i;
 
@@ -55,11 +66,42 @@ export function isStSecurity(codeOrName: string): boolean {
 }
 
 /**
- * 获取标的法定涨跌幅限制比例（ST 5%，主板 10%，双创板 20%，北交所 30%）
+ * 判定标的是否为适用 20% 涨跌幅的科创板 / 创业板 ETF。
+ * - 上交所 588/589 科创板 ETF 均在 2020-08-24 后上市，恒为 20%；
+ * - 其余 ETF 若名称匹配 /(科创|创业板|双创)/，自 2020-08-24（含）起为 20%，此前为 10%；
+ * - 未传 effectiveTimestampMs 时默认按现行 20% 口径。
+ */
+export function isChiNextOrStarEtf(
+  securityCode: string,
+  securityName?: string,
+  effectiveTimestampMs?: number,
+): boolean {
+  if (!isEtfSecurity(securityCode)) {
+    return false;
+  }
+  const sixDigitCode = extractSixDigitCode(securityCode);
+  if (STAR_ETF_SECURITY_PATTERN.test(sixDigitCode)) {
+    return true;
+  }
+  if (
+    securityName !== undefined &&
+    CHINEXT_STAR_ETF_NAME_PATTERN.test(securityName.trim())
+  ) {
+    return (
+      effectiveTimestampMs === undefined ||
+      effectiveTimestampMs >= CHINEXT_20PCT_EFFECTIVE_MS
+    );
+  }
+  return false;
+}
+
+/**
+ * 获取标的法定涨跌幅限制比例（ST 5%，主板 10%，双创板/双创ETF 20%，北交所 30%）
  */
 export function getPriceLimitRatio(
   securityCode?: string,
   securityName?: string,
+  effectiveTimestampMs?: number,
 ): number {
   if (securityName && isStSecurity(securityName)) {
     return TRADING_RULES.ST_LIMIT_RATIO;
@@ -71,7 +113,10 @@ export function getPriceLimitRatio(
     if (isBseMarket(securityCode)) {
       return TRADING_RULES.BSE_LIMIT_RATIO;
     }
-    if (isChiNextOrStarMarket(securityCode)) {
+    if (
+      isChiNextOrStarMarket(securityCode) ||
+      isChiNextOrStarEtf(securityCode, securityName, effectiveTimestampMs)
+    ) {
       return TRADING_RULES.CHINEXT_STAR_LIMIT_RATIO;
     }
   }
@@ -104,12 +149,117 @@ export function calculatePriceLimits(
   prevClose: number,
   securityCode?: string,
   securityName?: string,
+  effectiveTimestampMs?: number,
 ): PriceLimits {
-  const ratio = getPriceLimitRatio(securityCode, securityName);
+  const ratio = getPriceLimitRatio(
+    securityCode,
+    securityName,
+    effectiveTimestampMs,
+  );
   const isEtf = Boolean(securityCode && isEtfSecurity(securityCode));
   const limitUp = roundPriceLimitHalfUp(prevClose, 1 + ratio, isEtf);
   const limitDown = roundPriceLimitHalfUp(prevClose, 1 - ratio, isEtf);
   return { limitUp, limitDown };
+}
+
+function isOneWordLimitDirectionRaw(
+  open: number,
+  high: number,
+  low: number,
+  close: number,
+  prevClose: number,
+  isLimitUp: boolean,
+  securityCode: string | undefined,
+  effectiveTimestampMs: number,
+  securityName?: string,
+  options?: OneWordLimitOptions,
+): boolean {
+  const tolerance = options?.toleranceRatio ?? 0;
+  if (!Number.isFinite(tolerance) || tolerance < 0) {
+    throw new RangeError(
+      `OneWordLimitOptions.toleranceRatio must be finite and >= 0, got ${String(options?.toleranceRatio)}`,
+    );
+  }
+  if (!Number.isFinite(prevClose) || prevClose <= 0) return false;
+  const isFourPricesEqual = open === close && high === low && open === high;
+  if (!isFourPricesEqual) return false;
+
+  const effectiveTs = options?.effectiveTimestampMs ?? effectiveTimestampMs;
+  if (tolerance > 0) {
+    const limitRatio = getPriceLimitRatio(
+      securityCode,
+      securityName,
+      effectiveTs,
+    );
+    const barRet = (open - prevClose) / prevClose;
+    return isLimitUp
+      ? barRet >= limitRatio - tolerance
+      : barRet <= -(limitRatio - tolerance);
+  }
+
+  const { limitUp, limitDown } = calculatePriceLimits(
+    prevClose,
+    securityCode,
+    securityName,
+    effectiveTs,
+  );
+  return isLimitUp ? open >= limitUp : open <= limitDown;
+}
+
+/**
+ * 无对象分配判定原始 OHLC 价格是否为一字涨停板（四价合一封死涨停，流动性为 0）
+ */
+export function isOneWordLimitUpRaw(
+  open: number,
+  high: number,
+  low: number,
+  close: number,
+  prevClose: number,
+  securityCode: string | undefined,
+  effectiveTimestampMs: number,
+  securityName?: string,
+  options?: OneWordLimitOptions,
+): boolean {
+  return isOneWordLimitDirectionRaw(
+    open,
+    high,
+    low,
+    close,
+    prevClose,
+    true,
+    securityCode,
+    effectiveTimestampMs,
+    securityName,
+    options,
+  );
+}
+
+/**
+ * 无对象分配判定原始 OHLC 价格是否为一字跌停板（四价合一封死跌停，流动性为 0）
+ */
+export function isOneWordLimitDownRaw(
+  open: number,
+  high: number,
+  low: number,
+  close: number,
+  prevClose: number,
+  securityCode: string | undefined,
+  effectiveTimestampMs: number,
+  securityName?: string,
+  options?: OneWordLimitOptions,
+): boolean {
+  return isOneWordLimitDirectionRaw(
+    open,
+    high,
+    low,
+    close,
+    prevClose,
+    false,
+    securityCode,
+    effectiveTimestampMs,
+    securityName,
+    options,
+  );
 }
 
 /**
@@ -119,18 +269,19 @@ export function isOneWordLimitUp(
   bar: StrategyBar,
   prevClose: number,
   securityName?: string,
+  options?: OneWordLimitOptions,
 ): boolean {
-  if (prevClose <= 0) return false;
-  const isFourPricesEqual =
-    bar.open === bar.close && bar.high === bar.low && bar.open === bar.high;
-  if (!isFourPricesEqual) return false;
-
-  const { limitUp } = calculatePriceLimits(
+  return isOneWordLimitUpRaw(
+    bar.open,
+    bar.high,
+    bar.low,
+    bar.close,
     prevClose,
     bar.securityCode,
+    options?.effectiveTimestampMs ?? bar.timestamp.getTime(),
     securityName,
+    options,
   );
-  return bar.open >= limitUp;
 }
 
 /**
@@ -140,16 +291,17 @@ export function isOneWordLimitDown(
   bar: StrategyBar,
   prevClose: number,
   securityName?: string,
+  options?: OneWordLimitOptions,
 ): boolean {
-  if (prevClose <= 0) return false;
-  const isFourPricesEqual =
-    bar.open === bar.close && bar.high === bar.low && bar.open === bar.high;
-  if (!isFourPricesEqual) return false;
-
-  const { limitDown } = calculatePriceLimits(
+  return isOneWordLimitDownRaw(
+    bar.open,
+    bar.high,
+    bar.low,
+    bar.close,
     prevClose,
     bar.securityCode,
+    options?.effectiveTimestampMs ?? bar.timestamp.getTime(),
     securityName,
+    options,
   );
-  return bar.open <= limitDown;
 }

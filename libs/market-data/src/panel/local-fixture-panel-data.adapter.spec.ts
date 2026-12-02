@@ -230,6 +230,7 @@ describe('local-fixture-panel-data.adapter', () => {
     expect(localFrame.columns).toEqual(mysqlFrame.columns);
     expect(localFrame.securityCodes).toEqual(['510300.SH', '159915']);
     expect(localFrame.toColumns()).toEqual(mysqlFrame.toColumns());
+    expect(localFrame.toTypedColumns()).toEqual(mysqlFrame.toTypedColumns());
 
     const intradayQuery = {
       holdings: [
@@ -352,6 +353,30 @@ describe('local-fixture-panel-data.adapter', () => {
     const hit = await jsonAdapter.loadDailyPanel(query);
     expect(hit.cacheHit).toBe(true);
     expect(hit.toColumns()).toEqual(miss.toColumns());
+    const hitTyped = hit.toTypedColumns();
+    const missTyped = miss.toTypedColumns();
+    expect(hitTyped.rowCount).toBe(missTyped.rowCount);
+    expect(hitTyped.securityCodes).toEqual(missTyped.securityCodes);
+    expect(Array.from(hitTyped.timestampMs)).toEqual(
+      Array.from(missTyped.timestampMs),
+    );
+    expect(Array.from(hitTyped.open)).toEqual(Array.from(missTyped.open));
+    expect(Array.from(hitTyped.close)).toEqual(Array.from(missTyped.close));
+    expect(Array.from(hitTyped.adjFactor!)).toEqual(
+      Array.from(missTyped.adjFactor!),
+    );
+    expect(Array.from(hitTyped.tradableMask)).toEqual(
+      Array.from(missTyped.tradableMask),
+    );
+    expect(Array.from(hitTyped.securityRunStarts)).toEqual(
+      Array.from(missTyped.securityRunStarts),
+    );
+    expect(Array.from(hitTyped.securityRunLengths)).toEqual(
+      Array.from(missTyped.securityRunLengths),
+    );
+    expect(Array.from(hitTyped.extra.avgAmount20)).toEqual(
+      Array.from(missTyped.extra.avgAmount20),
+    );
 
     const pqFrame = await parquetAdapter.loadDailyPanel({
       ...query,
