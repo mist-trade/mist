@@ -22,12 +22,13 @@ import { parseISO } from 'date-fns';
 import { formatInTimeZone } from 'date-fns-tz';
 import { ASIA_SHANGHAI_TIMEZONE } from '@app/timezone';
 import { DATASOURCE_HTTP_TIMEOUT_MS } from '../constants';
-import { saveBaseK } from '../k-save.helper';
+import { saveBaseK, upsertExtensionInBatches } from '../k-save.helper';
 
 const MARKET_TIME_ZONE = ASIA_SHANGHAI_TIMEZONE;
 
 // TypeORM .orUpdate() expects DATABASE column names, not entity property names.
 // amplitude keeps its property name (no DB rename); the rest map to snake_case.
+const EF_EXTENSION_CONFLICT_COLUMNS = ['k_id'];
 const EF_EXTENSION_UPSERT_COLUMNS = [
   'amplitude',
   'change_pct',
@@ -255,14 +256,13 @@ export class EastMoneySource implements ISourceFetcher {
           prevOpen: extension.prevOpen,
         }));
 
-        await manager
-          .createQueryBuilder()
-          .insert()
-          .into(KExtensionEf)
-          .values(extensionValues)
-          .orUpdate(EF_EXTENSION_UPSERT_COLUMNS, ['k_id'])
-          .updateEntity(false)
-          .execute();
+        await upsertExtensionInBatches(
+          manager,
+          KExtensionEf,
+          extensionValues,
+          EF_EXTENSION_UPSERT_COLUMNS,
+          EF_EXTENSION_CONFLICT_COLUMNS,
+        );
       }
     });
   }

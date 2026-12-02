@@ -391,6 +391,93 @@ describe('Risk & Performance Analytics Engine (Rust Polars SIMD)', () => {
       expect(report.cvar95).toBeLessThanOrEqual(report.var95);
       expect(report.maxUnderwaterDuration).toBe(2);
       expect(report.totalLiquidityDelayPenalty).toBe(15000);
+      expect(report.dailyReturns).toHaveLength(navSeries.length - 1);
+    });
+
+    it('matches standalone Polars operators within < 1e-12 across 1,500-day series and edge cases', () => {
+      const days = 1500;
+      const navSeries: number[] = [1_000_000];
+      for (let i = 0; i < days; i += 1) {
+        const ret =
+          i % 17 === 0
+            ? -0.045
+            : i % 11 === 0
+              ? 0.032
+              : Math.sin(i / 7) * 0.012;
+        navSeries.push(navSeries[navSeries.length - 1] * (1 + ret));
+      }
+      const trades = Array.from({ length: 200 }, (_, i) => ({
+        realizedPnl: i % 3 === 0 ? -1200 - i : 1800 + i,
+        returnRatio: i % 3 === 0 ? -0.015 : 0.022,
+        isBlockedDelayed: i % 25 === 0,
+        slippageLoss: i % 25 === 0 ? 350.25 : 0,
+      }));
+
+      const cases = [
+        { nav: navSeries, trades, options: { initialCash: 1_000_000 } },
+        {
+          nav: [],
+          trades: [
+            {
+              realizedPnl: 10,
+              returnRatio: 0.01,
+              isBlockedDelayed: true,
+              slippageLoss: 50,
+            },
+          ],
+          options: undefined,
+        },
+        { nav: [100], trades: [], options: undefined },
+        {
+          nav: [100, 102, 105, 109],
+          trades: [{ realizedPnl: 9, returnRatio: 0.09 }],
+          options: undefined,
+        },
+      ];
+
+      for (const testCase of cases) {
+        const fused = computeComprehensiveRiskPerformance(
+          testCase.nav,
+          testCase.trades,
+          testCase.options,
+        );
+        const summary = computePerformanceSummary(
+          testCase.nav,
+          testCase.trades,
+          testCase.options,
+        );
+        const { returns } = computeDailyReturns(testCase.nav);
+
+        expect(fused.totalReturn).toBe(summary.totalReturn);
+        expect(fused.annualizedReturn).toBe(summary.annualizedReturn);
+        expect(fused.maxDrawdown).toBe(summary.maxDrawdown);
+        expect(fused.sharpeRatio).toBe(summary.sharpeRatio);
+        expect(fused.calmarRatio).toBe(summary.calmarRatio);
+        expect(fused.winRate).toBe(summary.winRate);
+        expect(fused.profitLossRatio).toBe(summary.profitLossRatio);
+        expect(fused.tradeCount).toBe(summary.tradeCount);
+
+        expect(fused.var95).toBe(computeValueAtRisk(returns, 0.95));
+        expect(fused.var99).toBe(computeValueAtRisk(returns, 0.99));
+        expect(fused.cvar95).toBe(computeConditionalVaR(returns, 0.95));
+        expect(fused.cvar99).toBe(computeConditionalVaR(returns, 0.99));
+        expect(fused.maxUnderwaterDuration).toBe(
+          computeUnderwaterDuration(testCase.nav),
+        );
+        expect(fused.totalLiquidityDelayPenalty).toBe(
+          computeLiquidityDelayPenalty(testCase.trades),
+        );
+
+        expect(fused.dailyReturns).toHaveLength(returns.length);
+        let maxReturnDiff = 0;
+        for (let i = 0; i < returns.length; i += 1) {
+          maxReturnDiff = Math.max(
+            maxReturnDiff,
+            Math.abs((fused.dailyReturns?.[i] ?? 0) - returns[i]),
+          );
+        }
+        expect(maxReturnDiff).toBeLessThan(1e-12);
+      }
     });
   });
 

@@ -8,7 +8,7 @@ function configStub(values: Record<string, unknown>): ConfigService {
 }
 
 function jsonResponse(body: unknown): Response {
-  return { json: async () => body } as Response;
+  return { ok: true, status: 200, json: async () => body } as Response;
 }
 
 describe('WeComChannelAdapter', () => {
@@ -80,5 +80,26 @@ describe('WeComChannelAdapter', () => {
     const res = await adapter.send({ message: { summary: 'hi' } } as any);
     expect(res.status).toBe('transient_failure');
     expect(res.error).toContain('timeout');
+  });
+
+  it('transient_failure on HTTP 502 with HTML error body without calling res.json()', async () => {
+    const cancel = jest.fn().mockResolvedValue(undefined);
+    const json = jest.fn().mockRejectedValue(new Error('invalid json'));
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 502,
+      body: { cancel },
+      json,
+    }) as unknown as typeof fetch;
+    const adapter = new WeComChannelAdapter(
+      configStub({ NOTIFICATION_WECHAT_WEBHOOK: 'https://qyapi.example/hook' }),
+    );
+    const res = await adapter.send({ text: 'hi' });
+    expect(res).toEqual({
+      status: 'transient_failure',
+      error: 'WeCom HTTP 502',
+    });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(json).not.toHaveBeenCalled();
   });
 });

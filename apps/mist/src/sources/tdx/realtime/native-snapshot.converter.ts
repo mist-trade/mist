@@ -41,7 +41,7 @@ export function convertTdxNativeSnapshot(
         (value) => value === null,
       ),
     },
-    native: structuredClone(input.native),
+    native: input.native,
   };
 }
 

@@ -56,6 +56,12 @@ RUN mkdir -p /app/.data && chown -R app:app /app/.data
 COPY --chown=app:app docker-entrypoint.sh ./
 RUN chmod +x docker-entrypoint.sh
 
+# Default runtime thread & heap governance for online services (overrideable per Compose service).
+ENV POLARS_MAX_THREADS=1 \
+    RAYON_NUM_THREADS=1 \
+    UV_THREADPOOL_SIZE=8 \
+    NODE_OPTIONS=--max-old-space-size=1536
+
 USER app
 ENTRYPOINT ["./docker-entrypoint.sh"]
 # Official OTel register entry must load before any business module.

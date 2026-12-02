@@ -157,7 +157,8 @@ export class StressTestingSuiteOrchestrator {
     navSeries: readonly number[],
     success: boolean,
   ): StressScenarioSurvivalAssessment {
-    const { returns } = computeDailyReturns(navSeries);
+    const returns =
+      metrics.dailyReturns ?? computeDailyReturns(navSeries).returns;
     const worstDailyReturn =
       returns.length > 0 ? Math.round(Math.min(...returns) * 10000) / 10000 : 0;
 

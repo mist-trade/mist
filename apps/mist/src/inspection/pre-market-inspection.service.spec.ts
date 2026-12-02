@@ -19,6 +19,7 @@ describe('PreMarketInspectionService', () => {
   let securitySourceConfigRepo: { find: jest.Mock };
   let qmtSource: {
     fetchPreClose: jest.Mock;
+    fetchPreCloseBatch: jest.Mock;
     isSupportedPeriod: jest.Mock;
     refreshHistoricalFrontRatio: jest.Mock;
   };
@@ -53,6 +54,7 @@ describe('PreMarketInspectionService', () => {
     };
     qmtSource = {
       fetchPreClose: jest.fn().mockResolvedValue(null),
+      fetchPreCloseBatch: jest.fn().mockResolvedValue(new Map()),
       isSupportedPeriod: jest.fn().mockReturnValue(true),
       refreshHistoricalFrontRatio: jest.fn().mockResolvedValue(0),
     };
@@ -180,6 +182,22 @@ describe('PreMarketInspectionService', () => {
       expect(report.dimensions.infrastructure.passed).toBe(true);
       expect(report.dimensions.pipelineSwitches.summary).toContain('feishu=ok');
       expect(report.sentToFeishu).toBe(true);
+
+      const fetchCalls = (global.fetch as jest.Mock).mock.calls.map((c) =>
+        String(c[0]),
+      );
+      expect(fetchCalls.filter((u) => u.includes(':9001/health'))).toHaveLength(
+        1,
+      );
+      expect(fetchCalls.filter((u) => u.includes(':9002/health'))).toHaveLength(
+        1,
+      );
+      expect(fetchCalls.filter((u) => u.includes(':8010/health'))).toHaveLength(
+        1,
+      );
+      expect(fetchCalls.filter((u) => u.includes(':8001/health'))).toHaveLength(
+        1,
+      );
     } finally {
       global.fetch = originalFetch;
     }
@@ -690,6 +708,21 @@ describe('PreMarketInspectionService', () => {
   });
 
   describe('runDividendCheck (09:00 ex-dividend inspection)', () => {
+    const createPrevCloseQueryBuilder = (
+      rows: Array<{ securityId: number; close: number | string }>,
+    ) => {
+      const qb = {
+        select: jest.fn().mockReturnThis(),
+        addSelect: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(),
+        addOrderBy: jest.fn().mockReturnThis(),
+        getRawMany: jest.fn().mockResolvedValue(rows),
+      };
+      return qb;
+    };
+
     const createPeriodQueryBuilder = (
       rows: Array<{ period: Period | string; minTimestamp: Date | string }>,
     ) => {
@@ -761,7 +794,7 @@ describe('PreMarketInspectionService', () => {
           DIVIDEND_INSPECTION_STATUS.DEGRADED_QMT_UNAVAILABLE,
         );
         expect(report.sentToFeishu).toBe(true);
-        expect(qmtSource.fetchPreClose).not.toHaveBeenCalled();
+        expect(qmtSource.fetchPreCloseBatch).not.toHaveBeenCalled();
         expect(securitySourceConfigRepo.find).not.toHaveBeenCalled();
         expect(feishuCalls).toHaveLength(1);
       } finally {
@@ -783,8 +816,12 @@ describe('PreMarketInspectionService', () => {
           },
         },
       ]);
-      kRepo.findOne.mockResolvedValueOnce({ close: '4.0000' });
-      qmtSource.fetchPreClose.mockResolvedValueOnce(4.02); // exact 0.5% boundary
+      kRepo.createQueryBuilder.mockReturnValueOnce(
+        createPrevCloseQueryBuilder([{ securityId: 1, close: '4.0000' }]),
+      );
+      qmtSource.fetchPreCloseBatch.mockResolvedValueOnce(
+        new Map([['510300.SH', { ok: true, preClose: 4.02 }]]), // exact 0.5% boundary
+      );
 
       const originalFetch = global.fetch;
       const fetchMock = jest.fn().mockImplementation(async (url: string) => {
@@ -808,6 +845,13 @@ describe('PreMarketInspectionService', () => {
         expect(report.refreshed).toHaveLength(0);
         expect(report.failed).toHaveLength(0);
         expect(report.sentToFeishu).toBe(false);
+        expect(qmtSource.fetchPreCloseBatch).toHaveBeenCalledTimes(1);
+        expect(qmtSource.fetchPreCloseBatch).toHaveBeenCalledWith(
+          expect.objectContaining({
+            formatCodes: ['510300.SH'],
+            batchSize: 50,
+          }),
+        );
         expect(qmtSource.refreshHistoricalFrontRatio).not.toHaveBeenCalled();
         expect(fetchMock).toHaveBeenCalledTimes(1); // Only QMT /health
       } finally {
@@ -830,16 +874,20 @@ describe('PreMarketInspectionService', () => {
           security: etfSecurity,
         },
       ]);
-      kRepo.findOne.mockResolvedValueOnce({ close: 4.0 });
-      qmtSource.fetchPreClose.mockResolvedValueOnce(3.8); // 5% ex-dividend drop
-
       const minOneMin = new Date('2025-01-02T09:30:00+08:00');
       const minDay = new Date('2020-01-02T00:00:00+08:00');
-      kRepo.createQueryBuilder.mockReturnValueOnce(
-        createPeriodQueryBuilder([
-          { period: String(Period.ONE_MIN), minTimestamp: minOneMin },
-          { period: String(Period.DAY), minTimestamp: minDay },
-        ]),
+      kRepo.createQueryBuilder
+        .mockReturnValueOnce(
+          createPrevCloseQueryBuilder([{ securityId: 11, close: 4.0 }]),
+        )
+        .mockReturnValueOnce(
+          createPeriodQueryBuilder([
+            { period: String(Period.ONE_MIN), minTimestamp: minOneMin },
+            { period: String(Period.DAY), minTimestamp: minDay },
+          ]),
+        );
+      qmtSource.fetchPreCloseBatch.mockResolvedValueOnce(
+        new Map([['510300.SH', { ok: true, preClose: 3.8 }]]), // 5% ex-dividend drop
       );
       qmtSource.refreshHistoricalFrontRatio
         .mockResolvedValueOnce(1200)
@@ -968,12 +1016,18 @@ describe('PreMarketInspectionService', () => {
         },
       ]);
 
-      kRepo.findOne
-        .mockResolvedValueOnce({ close: 2.5 }) // failingSecurity
-        .mockResolvedValueOnce({ close: 5.5 }); // okSecurity
-      qmtSource.fetchPreClose
-        .mockRejectedValueOnce(new Error('QMT timeout on 159915.SZ'))
-        .mockResolvedValueOnce(5.5);
+      kRepo.createQueryBuilder.mockReturnValueOnce(
+        createPrevCloseQueryBuilder([
+          { securityId: 21, close: 2.5 },
+          { securityId: 20, close: 5.5 },
+        ]),
+      );
+      qmtSource.fetchPreCloseBatch.mockResolvedValueOnce(
+        new Map<string, any>([
+          ['159915.SZ', { ok: false, error: 'QMT timeout on 159915.SZ' }],
+          ['510500.SH', { ok: true, preClose: 5.5 }],
+        ]),
+      );
 
       const originalFetch = global.fetch;
       global.fetch = jest.fn().mockImplementation(async (url: string) => {
@@ -999,7 +1053,7 @@ describe('PreMarketInspectionService', () => {
           new Date('2026-08-25T09:00:00+08:00'),
         );
         expect(report.status).toBe(DIVIDEND_INSPECTION_STATUS.PARTIAL_FAILED);
-        expect(report.checkedCount).toBe(1); // okSecurity was checked after failingSecurity threw
+        expect(report.checkedCount).toBe(1); // okSecurity was checked after failingSecurity failed
         expect(report.skipped).toEqual([
           { code: '000001', reason: 'index_security' },
           { code: '600000', reason: 'invalid_format_code' },
@@ -1012,6 +1066,135 @@ describe('PreMarketInspectionService', () => {
           },
         ]);
         expect(report.sentToFeishu).toBe(true);
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
+
+    it('batches MySQL prev-close query once and caps ex-dividend refresh concurrency at 2', async () => {
+      const securities = Array.from({ length: 4 }, (_, idx) => ({
+        id: 100 + idx,
+        code: String(600100 + idx),
+        type: SecurityType.STOCK,
+        status: SecurityStatus.ACTIVE,
+      }));
+      securitySourceConfigRepo.find.mockResolvedValueOnce(
+        securities.map((sec) => ({
+          source: DataSource.QMT,
+          enabled: true,
+          formatCode: `${sec.code}.SH`,
+          security: sec,
+        })),
+      );
+
+      kRepo.createQueryBuilder
+        .mockReturnValueOnce(
+          createPrevCloseQueryBuilder(
+            securities.map((sec) => ({ securityId: sec.id, close: 10.0 })),
+          ),
+        )
+        .mockImplementation(() =>
+          createPeriodQueryBuilder([
+            {
+              period: String(Period.DAY),
+              minTimestamp: new Date('2024-01-02T00:00:00+08:00'),
+            },
+          ]),
+        );
+
+      qmtSource.fetchPreCloseBatch.mockResolvedValueOnce(
+        new Map(
+          securities.map((sec) => [
+            `${sec.code}.SH`,
+            { ok: true, preClose: 9.0 },
+          ]),
+        ),
+      );
+
+      let activeRefreshes = 0;
+      let maxConcurrentRefreshes = 0;
+      qmtSource.refreshHistoricalFrontRatio.mockImplementation(async () => {
+        activeRefreshes += 1;
+        maxConcurrentRefreshes = Math.max(
+          maxConcurrentRefreshes,
+          activeRefreshes,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        activeRefreshes -= 1;
+        return 10;
+      });
+
+      const originalFetch = global.fetch;
+      global.fetch = jest.fn().mockImplementation(async (url: string) => {
+        if (String(url).includes(':9002/health')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: 'ok', bridge: { ready: true } }),
+          } as any;
+        }
+        if (String(url).includes('open.feishu.cn')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ StatusCode: 0 }),
+          } as any;
+        }
+        throw new Error(`Unexpected fetch ${url}`);
+      }) as any;
+
+      try {
+        const report = await service.runDividendCheck(
+          new Date('2026-08-25T09:00:00+08:00'),
+        );
+        expect(report.status).toBe(DIVIDEND_INSPECTION_STATUS.PASSED);
+        expect(report.refreshed).toHaveLength(4);
+        // 1 query for batch prevClose + 4 queries for loadStoredQmtPeriodBoundaries
+        expect(kRepo.createQueryBuilder).toHaveBeenCalledTimes(5);
+        expect(qmtSource.fetchPreCloseBatch).toHaveBeenCalledTimes(1);
+        expect(maxConcurrentRefreshes).toBeLessThanOrEqual(2);
+        expect(maxConcurrentRefreshes).toBe(2);
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
+
+    it('passes AbortSignal timeout and cancels error body in postFeishuPost on non-2xx responses', async () => {
+      const originalFetch = global.fetch;
+      const cancelMock = jest.fn().mockResolvedValue(undefined);
+      const jsonMock = jest.fn();
+      let capturedSignal: AbortSignal | undefined;
+
+      global.fetch = jest
+        .fn()
+        .mockImplementation(async (_url: string, init?: RequestInit) => {
+          capturedSignal = init?.signal ?? undefined;
+          return {
+            ok: false,
+            status: 502,
+            body: { cancel: cancelMock },
+            json: jsonMock,
+          } as any;
+        }) as any;
+
+      try {
+        const sent = await service.deliverFeishuReport({
+          targetDate: '2026-08-25',
+          overallStatus: 'PASSED',
+          dimensions: {
+            datasource: { passed: true, summary: 'ok' },
+            klines: { passed: true, summary: 'ok' },
+            subscription: { passed: true, summary: 'ok' },
+            realtime: { passed: true, summary: 'ok' },
+            infrastructure: { passed: true, summary: 'ok' },
+            pipelineSwitches: { passed: true, summary: 'ok' },
+          },
+          sentToFeishu: false,
+        });
+        expect(sent).toBe(false);
+        expect(capturedSignal).toBeDefined();
+        expect(cancelMock).toHaveBeenCalledTimes(1);
+        expect(jsonMock).not.toHaveBeenCalled();
       } finally {
         global.fetch = originalFetch;
       }

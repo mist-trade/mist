@@ -105,12 +105,20 @@ const DIVIDEND_QUERY_CONSTANTS = Object.freeze({
   BRIDGE_FIELD: 'bridge',
   READY_FIELD: 'ready',
   K_ALIAS: 'k',
+  SELECT_SECURITY_ID: 'k.securityId',
+  SECURITY_ID_ALIAS: 'securityId',
+  SELECT_CLOSE: 'k.close',
+  CLOSE_ALIAS: 'close',
+  SELECT_TIMESTAMP: 'k.timestamp',
   SELECT_PERIOD: 'k.period',
   PERIOD_ALIAS: 'period',
   SELECT_MIN_TS: 'MIN(k.timestamp)',
   MIN_TS_ALIAS: 'minTimestamp',
   WHERE_SECURITY_ID: 'k.securityId = :securityId',
+  WHERE_SECURITY_ID_IN: 'k.securityId IN (:...securityIds)',
   WHERE_SOURCE: 'k.source = :source',
+  WHERE_PERIOD: 'k.period = :period',
+  WHERE_TIMESTAMP_BETWEEN: 'k.timestamp BETWEEN :start AND :end',
   ORDER_ASC: 'ASC',
   ORDER_DESC: 'DESC',
   SQL_DATETIME_PATTERN: /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?$/,
@@ -122,6 +130,53 @@ const DIVIDEND_QUERY_CONSTANTS = Object.freeze({
   EMPTY_PERIODS_LABEL: '无',
   PERIOD_JOIN_SEPARATOR: ', ',
 } as const);
+
+type HealthProbeSnapshot =
+  | {
+      readonly ok: true;
+      readonly status: number;
+      readonly body: Record<string, unknown>;
+    }
+  | {
+      readonly ok: false;
+      readonly status?: number;
+      readonly error: string;
+    };
+
+type HealthProbeCache = Map<string, Promise<HealthProbeSnapshot>>;
+
+interface DividendCandidate {
+  readonly security: Security;
+  readonly code: string;
+  readonly formatCode: string;
+}
+
+interface DividendRefreshTarget extends DividendCandidate {
+  readonly mysqlPrevClose: number;
+  readonly providerPreClose: number;
+  readonly relativeDeviation: number;
+}
+
+async function runWithConcurrencyLimit<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) {
+    return;
+  }
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  let nextIndex = 0;
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const current = items[nextIndex];
+        nextIndex += 1;
+        await worker(current);
+      }
+    }),
+  );
+}
 
 @Injectable()
 export class PreMarketInspectionService {
@@ -211,7 +266,7 @@ export class PreMarketInspectionService {
     const refreshed: DividendRefreshItem[] = [];
     const skipped: DividendSkippedItem[] = [];
     const failed: DividendFailureItem[] = [];
-    let checkedCount = 0;
+    const candidates: DividendCandidate[] = [];
 
     for (const config of qmtConfigs) {
       const security = config.security;
@@ -239,89 +294,143 @@ export class PreMarketInspectionService {
         continue;
       }
 
-      try {
-        const prevBar = await this.kRepo.findOne({
-          where: {
-            security: { id: security.id },
-            source: DataSource.QMT,
-            period: Period.DAY,
-            timestamp: Between(startOfPrevDay, endOfPrevDay),
-          },
-          order: { timestamp: DIVIDEND_QUERY_CONSTANTS.ORDER_DESC },
-        });
-        const mysqlPrevClose = prevBar ? Number(prevBar.close) : Number.NaN;
-        if (!Number.isFinite(mysqlPrevClose) || mysqlPrevClose <= 0) {
+      candidates.push({ security, code, formatCode });
+    }
+
+    let checkedCount = 0;
+
+    if (candidates.length > 0) {
+      const prevCloseMap = await this.loadPreviousCloseMap(
+        candidates.map((candidate) => candidate.security.id),
+        startOfPrevDay,
+        endOfPrevDay,
+      );
+
+      const withMysqlPrevClose: Array<
+        DividendCandidate & { readonly mysqlPrevClose: number }
+      > = [];
+      for (const candidate of candidates) {
+        const mysqlPrevClose = prevCloseMap.get(candidate.security.id);
+        if (
+          mysqlPrevClose == null ||
+          !Number.isFinite(mysqlPrevClose) ||
+          mysqlPrevClose <= 0
+        ) {
           skipped.push({
-            code,
+            code: candidate.code,
             reason: DIVIDEND_SKIP_REASONS.MISSING_MYSQL_PREV_CLOSE,
           });
           continue;
         }
+        withMysqlPrevClose.push({ ...candidate, mysqlPrevClose });
+      }
 
-        const providerPreClose = await this.qmtSource.fetchPreClose({
-          code,
-          formatCode,
+      if (withMysqlPrevClose.length > 0) {
+        const preCloseMap = await this.qmtSource.fetchPreCloseBatch({
+          formatCodes: withMysqlPrevClose.map(
+            (candidate) => candidate.formatCode,
+          ),
           previousTradingDay,
           targetDate: checkTime,
+          batchSize: DIVIDEND_INSPECTION_CONFIG.PRE_CLOSE_BATCH_SIZE,
         });
-        if (
-          providerPreClose == null ||
-          !Number.isFinite(providerPreClose) ||
-          providerPreClose <= 0
-        ) {
-          skipped.push({
-            code,
-            reason: DIVIDEND_SKIP_REASONS.MISSING_PROVIDER_PRE_CLOSE,
-          });
-          continue;
-        }
 
-        const relativeDeviation =
-          Math.abs(providerPreClose - mysqlPrevClose) / mysqlPrevClose;
-        checkedCount += 1;
+        const refreshTargets: DividendRefreshTarget[] = [];
 
-        if (
-          relativeDeviation <= DIVIDEND_INSPECTION_CONFIG.DEVIATION_THRESHOLD
-        ) {
-          continue;
-        }
-
-        const storedPeriods = await this.loadStoredQmtPeriodBoundaries(
-          security.id,
-        );
-        const refreshedPeriods: Period[] = [];
-        let refreshedBars = 0;
-
-        for (const { period, minTimestamp } of storedPeriods) {
-          if (!this.qmtSource.isSupportedPeriod(period)) {
+        for (const candidate of withMysqlPrevClose) {
+          const entry = preCloseMap.get(candidate.formatCode);
+          if (!entry || !entry.ok) {
+            const error =
+              entry?.error ?? DIVIDEND_QUERY_CONSTANTS.UNKNOWN_REASON;
+            this.logger.error(
+              `[DividendInspection] Security failed code=${candidate.code} formatCode=${candidate.formatCode} error="${error}"`,
+            );
+            failed.push({
+              code: candidate.code,
+              formatCode: candidate.formatCode,
+              error,
+            });
             continue;
           }
-          const savedCount = await this.qmtSource.refreshHistoricalFrontRatio({
-            security,
-            formatCode,
-            period,
-            startDate: minTimestamp,
-            endDate: endOfPrevDay,
-          });
-          refreshedPeriods.push(period);
-          refreshedBars += savedCount;
+
+          const providerPreClose = entry.preClose;
+          if (
+            providerPreClose == null ||
+            !Number.isFinite(providerPreClose) ||
+            providerPreClose <= 0
+          ) {
+            skipped.push({
+              code: candidate.code,
+              reason: DIVIDEND_SKIP_REASONS.MISSING_PROVIDER_PRE_CLOSE,
+            });
+            continue;
+          }
+
+          const relativeDeviation =
+            Math.abs(providerPreClose - candidate.mysqlPrevClose) /
+            candidate.mysqlPrevClose;
+          checkedCount += 1;
+
+          if (
+            relativeDeviation > DIVIDEND_INSPECTION_CONFIG.DEVIATION_THRESHOLD
+          ) {
+            refreshTargets.push({
+              ...candidate,
+              providerPreClose,
+              relativeDeviation,
+            });
+          }
         }
 
-        refreshed.push({
-          code,
-          formatCode,
-          mysqlPrevClose,
-          providerPreClose,
-          relativeDeviation,
-          refreshedPeriods,
-          refreshedBars,
-        });
-      } catch (error) {
-        const message = toErrorMessage(error);
-        this.logger.error(
-          `[DividendInspection] Security failed code=${code} formatCode=${formatCode} error="${message}"`,
+        await runWithConcurrencyLimit(
+          refreshTargets,
+          DIVIDEND_INSPECTION_CONFIG.REFRESH_CONCURRENCY,
+          async (target) => {
+            try {
+              const storedPeriods = await this.loadStoredQmtPeriodBoundaries(
+                target.security.id,
+              );
+              const refreshedPeriods: Period[] = [];
+              let refreshedBars = 0;
+
+              for (const { period, minTimestamp } of storedPeriods) {
+                if (!this.qmtSource.isSupportedPeriod(period)) {
+                  continue;
+                }
+                const savedCount =
+                  await this.qmtSource.refreshHistoricalFrontRatio({
+                    security: target.security,
+                    formatCode: target.formatCode,
+                    period,
+                    startDate: minTimestamp,
+                    endDate: endOfPrevDay,
+                  });
+                refreshedPeriods.push(period);
+                refreshedBars += savedCount;
+              }
+
+              refreshed.push({
+                code: target.code,
+                formatCode: target.formatCode,
+                mysqlPrevClose: target.mysqlPrevClose,
+                providerPreClose: target.providerPreClose,
+                relativeDeviation: target.relativeDeviation,
+                refreshedPeriods,
+                refreshedBars,
+              });
+            } catch (error) {
+              const message = toErrorMessage(error);
+              this.logger.error(
+                `[DividendInspection] Security failed code=${target.code} formatCode=${target.formatCode} error="${message}"`,
+              );
+              failed.push({
+                code: target.code,
+                formatCode: target.formatCode,
+                error: message,
+              });
+            }
+          },
         );
-        failed.push({ code, formatCode, error: message });
       }
     }
 
@@ -366,31 +475,119 @@ export class PreMarketInspectionService {
     const qmtBase =
       this.configService.get<string>(DIVIDEND_ENV_KEYS.QMT_BASE_URL) ??
       PRE_MARKET_INSPECTION_CONFIG.DEFAULT_QMT_BASE_URL;
-    try {
-      const res = await fetch(
-        `${qmtBase}${DIVIDEND_INSPECTION_CONFIG.HEALTH_PROBE_PATH}`,
-        {
-          signal: AbortSignal.timeout(
-            PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
-          ),
-        },
-      );
-      if (!res.ok) {
-        return { ready: false, reason: `HTTP ${res.status}` };
+    const snap = await this.probeJsonHealth(
+      `${qmtBase}${DIVIDEND_INSPECTION_CONFIG.HEALTH_PROBE_PATH}`,
+      PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
+    );
+    if (!snap.ok) {
+      return { ready: false, reason: snap.error };
+    }
+    const bridge = (snap.body[DIVIDEND_QUERY_CONSTANTS.BRIDGE_FIELD] ??
+      {}) as Record<string, unknown>;
+    if (bridge[DIVIDEND_QUERY_CONSTANTS.READY_FIELD] === false) {
+      return {
+        ready: false,
+        reason: DIVIDEND_QUERY_CONSTANTS.BRIDGE_NOT_READY_REASON,
+      };
+    }
+    return { ready: true };
+  }
+
+  private async loadPreviousCloseMap(
+    securityIds: readonly number[],
+    startOfPrevDay: Date,
+    endOfPrevDay: Date,
+  ): Promise<Map<number, number>> {
+    const result = new Map<number, number>();
+    if (securityIds.length === 0) {
+      return result;
+    }
+
+    const rows = await this.kRepo
+      .createQueryBuilder(DIVIDEND_QUERY_CONSTANTS.K_ALIAS)
+      .select(
+        DIVIDEND_QUERY_CONSTANTS.SELECT_SECURITY_ID,
+        DIVIDEND_QUERY_CONSTANTS.SECURITY_ID_ALIAS,
+      )
+      .addSelect(
+        DIVIDEND_QUERY_CONSTANTS.SELECT_CLOSE,
+        DIVIDEND_QUERY_CONSTANTS.CLOSE_ALIAS,
+      )
+      .where(DIVIDEND_QUERY_CONSTANTS.WHERE_SECURITY_ID_IN, { securityIds })
+      .andWhere(DIVIDEND_QUERY_CONSTANTS.WHERE_SOURCE, {
+        source: DataSource.QMT,
+      })
+      .andWhere(DIVIDEND_QUERY_CONSTANTS.WHERE_PERIOD, {
+        period: Period.DAY,
+      })
+      .andWhere(DIVIDEND_QUERY_CONSTANTS.WHERE_TIMESTAMP_BETWEEN, {
+        start: startOfPrevDay,
+        end: endOfPrevDay,
+      })
+      .orderBy(
+        DIVIDEND_QUERY_CONSTANTS.SELECT_SECURITY_ID,
+        DIVIDEND_QUERY_CONSTANTS.ORDER_ASC,
+      )
+      .addOrderBy(
+        DIVIDEND_QUERY_CONSTANTS.SELECT_TIMESTAMP,
+        DIVIDEND_QUERY_CONSTANTS.ORDER_DESC,
+      )
+      .getRawMany<{
+        securityId: number | string;
+        close: number | string | null;
+      }>();
+
+    for (const row of rows) {
+      const securityId = Number(row.securityId);
+      const close = Number(row.close);
+      if (
+        Number.isInteger(securityId) &&
+        Number.isFinite(close) &&
+        close > 0 &&
+        !result.has(securityId)
+      ) {
+        result.set(securityId, close);
       }
-      const body = (await res.json()) as Record<string, unknown>;
-      const bridge = (body[DIVIDEND_QUERY_CONSTANTS.BRIDGE_FIELD] ??
-        {}) as Record<string, unknown>;
-      if (bridge[DIVIDEND_QUERY_CONSTANTS.READY_FIELD] === false) {
+    }
+
+    return result;
+  }
+
+  private probeJsonHealth(
+    url: string,
+    timeoutMs: number,
+    cache?: HealthProbeCache,
+  ): Promise<HealthProbeSnapshot> {
+    const cached = cache?.get(url);
+    if (cached) {
+      return cached;
+    }
+
+    const probePromise = (async (): Promise<HealthProbeSnapshot> => {
+      try {
+        const res = await fetch(url, {
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
+          return {
+            ok: false,
+            status: res.status,
+            error: `HTTP ${res.status}`,
+          };
+        }
+        const body = (await res.json()) as Record<string, unknown>;
+        return { ok: true, status: res.status, body };
+      } catch (error) {
         return {
-          ready: false,
-          reason: DIVIDEND_QUERY_CONSTANTS.BRIDGE_NOT_READY_REASON,
+          ok: false,
+          error: toErrorMessage(error),
         };
       }
-      return { ready: true };
-    } catch (error) {
-      return { ready: false, reason: toErrorMessage(error) };
-    }
+    })();
+
+    cache?.set(url, probePromise);
+    return probePromise;
   }
 
   private async loadStoredQmtPeriodBoundaries(
@@ -579,6 +776,8 @@ export class PreMarketInspectionService {
       }
     };
 
+    const probeCache: HealthProbeCache = new Map();
+
     const [
       datasource,
       klines,
@@ -587,12 +786,16 @@ export class PreMarketInspectionService {
       infrastructure,
       pipelineSwitches,
     ] = await Promise.all([
-      safeDimension('数据源控制面', () => this.checkDatasourceControlPlane()),
+      safeDimension('数据源控制面', () =>
+        this.checkDatasourceControlPlane(probeCache),
+      ),
       safeDimension('历史K线', () => this.checkHistoricalKLines(checkTime)),
       safeDimension('订阅生命周期', () => this.checkSubscriptionLifecycle()),
-      safeDimension('实时行情链路', () => this.checkRealtimePipeline()),
-      safeDimension('基础设施', () => this.checkInfrastructure()),
-      safeDimension('运行时开关', () => this.checkPipelineSwitches()),
+      safeDimension('实时行情链路', () =>
+        this.checkRealtimePipeline(probeCache),
+      ),
+      safeDimension('基础设施', () => this.checkInfrastructure(probeCache)),
+      safeDimension('运行时开关', () => this.checkPipelineSwitches(probeCache)),
     ]);
 
     const overallStatus =
@@ -629,64 +832,72 @@ export class PreMarketInspectionService {
   /**
    * 维度 1: 数据源与 Journal 控制面对账检查
    */
-  async checkDatasourceControlPlane(): Promise<DimensionCheckResult> {
+  async checkDatasourceControlPlane(
+    probeCache?: HealthProbeCache,
+  ): Promise<DimensionCheckResult> {
     const tdxBase =
       this.configService.get<string>('TDX_BASE_URL') ??
-      'http://tdx-datasource:9001';
+      PRE_MARKET_INSPECTION_CONFIG.DEFAULT_TDX_BASE_URL;
     const qmtBase =
-      this.configService.get<string>('QMT_BASE_URL') ??
-      'http://qmt-datasource:9002';
+      this.configService.get<string>(DIVIDEND_ENV_KEYS.QMT_BASE_URL) ??
+      PRE_MARKET_INSPECTION_CONFIG.DEFAULT_QMT_BASE_URL;
 
     const errors: string[] = [];
     const remediation: string[] = [];
 
     // Probe QMT health
-    try {
-      const qmtRes = await fetch(`${qmtBase}/health`, {
-        signal: AbortSignal.timeout(5000),
-      });
-      if (!qmtRes.ok) {
-        errors.push(`QMT health probe returned HTTP ${qmtRes.status}`);
+    const qmtSnap = await this.probeJsonHealth(
+      `${qmtBase}${DIVIDEND_INSPECTION_CONFIG.HEALTH_PROBE_PATH}`,
+      PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
+      probeCache,
+    );
+    if (!qmtSnap.ok) {
+      if (qmtSnap.status != null) {
+        errors.push(`QMT health probe returned HTTP ${qmtSnap.status}`);
       } else {
-        const body = (await qmtRes.json()) as Record<string, unknown>;
-        const sub = (body['subscriptions'] ?? {}) as Record<string, unknown>;
-        if (sub['reconciliationRequired'] === true) {
-          errors.push(
-            'QMT Journal reconciliation required (control plane locked)',
-          );
-          remediation.push(
-            '1. 首选：重启 QMT 终端 (XtItClient.exe，需人工登录)——bridge 重注册携带新 startedAt 后自动解锁，无需手工文件',
-            '2. 备选（终端无法重启）：手工生成 F:\\quant\\MistAPI\\datasource\\state\\context-rebuild-observation.json，字段必须严格为 schemaVersion=1 / observation=qmt_context_rebuilt / affectedJournalSequence=journal 当前 record_sequence / recoveryMode=terminal_process_restarted / operatorEvidenceDigest=64位小写hex / observationTime=RFC3339；格式错误会导致 qmt-datasource 启动 crash loop',
-            '3. 验证：GET http://qmt-datasource:9002/health → subscriptions.reconciliationRequired=false',
-          );
-        }
-        if (sub['journalHealthy'] === false) {
-          errors.push('QMT Journal is corrupted or unreadable');
-        }
-        const startupRecon = (sub['startupReconciliation'] ?? {}) as Record<
-          string,
-          unknown
-        >;
-        if (startupRecon['phase'] === 'degraded') {
-          errors.push(
-            `QMT startup reconciliation is degraded (unknownCount=${startupRecon['unknownCount']})`,
-          );
-        }
+        errors.push(`QMT datasource unreachable: ${qmtSnap.error}`);
       }
-    } catch (err) {
-      errors.push(`QMT datasource unreachable: ${toErrorMessage(err)}`);
+    } else {
+      const sub = (qmtSnap.body['subscriptions'] ?? {}) as Record<
+        string,
+        unknown
+      >;
+      if (sub['reconciliationRequired'] === true) {
+        errors.push(
+          'QMT Journal reconciliation required (control plane locked)',
+        );
+        remediation.push(
+          '1. 首选：重启 QMT 终端 (XtItClient.exe，需人工登录)——bridge 重注册携带新 startedAt 后自动解锁，无需手工文件',
+          '2. 备选（终端无法重启）：手工生成 F:\\quant\\MistAPI\\datasource\\state\\context-rebuild-observation.json，字段必须严格为 schemaVersion=1 / observation=qmt_context_rebuilt / affectedJournalSequence=journal 当前 record_sequence / recoveryMode=terminal_process_restarted / operatorEvidenceDigest=64位小写hex / observationTime=RFC3339；格式错误会导致 qmt-datasource 启动 crash loop',
+          '3. 验证：GET http://qmt-datasource:9002/health → subscriptions.reconciliationRequired=false',
+        );
+      }
+      if (sub['journalHealthy'] === false) {
+        errors.push('QMT Journal is corrupted or unreadable');
+      }
+      const startupRecon = (sub['startupReconciliation'] ?? {}) as Record<
+        string,
+        unknown
+      >;
+      if (startupRecon['phase'] === 'degraded') {
+        errors.push(
+          `QMT startup reconciliation is degraded (unknownCount=${startupRecon['unknownCount']})`,
+        );
+      }
     }
 
     // Probe TDX health
-    try {
-      const tdxRes = await fetch(`${tdxBase}/health`, {
-        signal: AbortSignal.timeout(5000),
-      });
-      if (!tdxRes.ok) {
-        errors.push(`TDX health probe returned HTTP ${tdxRes.status}`);
+    const tdxSnap = await this.probeJsonHealth(
+      `${tdxBase}${DIVIDEND_INSPECTION_CONFIG.HEALTH_PROBE_PATH}`,
+      PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
+      probeCache,
+    );
+    if (!tdxSnap.ok) {
+      if (tdxSnap.status != null) {
+        errors.push(`TDX health probe returned HTTP ${tdxSnap.status}`);
+      } else {
+        errors.push(`TDX datasource unreachable: ${tdxSnap.error}`);
       }
-    } catch (err) {
-      errors.push(`TDX datasource unreachable: ${toErrorMessage(err)}`);
     }
 
     if (errors.length > 0) {
@@ -817,49 +1028,45 @@ export class PreMarketInspectionService {
   /**
    * 维度 4: 实时数据流与 Bridge 链路通畅度检查
    */
-  async checkRealtimePipeline(): Promise<DimensionCheckResult> {
+  async checkRealtimePipeline(
+    probeCache?: HealthProbeCache,
+  ): Promise<DimensionCheckResult> {
     const tdxBase =
       this.configService.get<string>('TDX_BASE_URL') ??
       PRE_MARKET_INSPECTION_CONFIG.DEFAULT_TDX_BASE_URL;
     const qmtBase =
-      this.configService.get<string>('QMT_BASE_URL') ??
+      this.configService.get<string>(DIVIDEND_ENV_KEYS.QMT_BASE_URL) ??
       PRE_MARKET_INSPECTION_CONFIG.DEFAULT_QMT_BASE_URL;
 
     const errors: string[] = [];
 
     // Probe bridge and websocket readiness from datasources
-    try {
-      const tdxRes = await fetch(`${tdxBase}/health`, {
-        signal: AbortSignal.timeout(
-          PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
-        ),
-      });
-      if (tdxRes.ok) {
-        const body = (await tdxRes.json()) as Record<string, unknown>;
-        const bridge = (body['bridge'] ?? {}) as Record<string, unknown>;
-        if (bridge['ready'] === false) {
-          errors.push('TDX Bridge TCP 未就绪 (bridge_ready=0)');
-        }
+    const tdxSnap = await this.probeJsonHealth(
+      `${tdxBase}${DIVIDEND_INSPECTION_CONFIG.HEALTH_PROBE_PATH}`,
+      PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
+      probeCache,
+    );
+    if (tdxSnap.ok) {
+      const bridge = (tdxSnap.body['bridge'] ?? {}) as Record<string, unknown>;
+      if (bridge['ready'] === false) {
+        errors.push('TDX Bridge TCP 未就绪 (bridge_ready=0)');
       }
-    } catch (e) {
-      errors.push(`TDX 实时链路状态探测失败: ${e}`);
+    } else if (tdxSnap.status == null) {
+      errors.push(`TDX 实时链路状态探测失败: ${tdxSnap.error}`);
     }
 
-    try {
-      const qmtRes = await fetch(`${qmtBase}/health`, {
-        signal: AbortSignal.timeout(
-          PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
-        ),
-      });
-      if (qmtRes.ok) {
-        const body = (await qmtRes.json()) as Record<string, unknown>;
-        const bridge = (body['bridge'] ?? {}) as Record<string, unknown>;
-        if (bridge['ready'] === false) {
-          errors.push('QMT Bridge TCP 未就绪 (bridge_ready=0)');
-        }
+    const qmtSnap = await this.probeJsonHealth(
+      `${qmtBase}${DIVIDEND_INSPECTION_CONFIG.HEALTH_PROBE_PATH}`,
+      PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
+      probeCache,
+    );
+    if (qmtSnap.ok) {
+      const bridge = (qmtSnap.body['bridge'] ?? {}) as Record<string, unknown>;
+      if (bridge['ready'] === false) {
+        errors.push('QMT Bridge TCP 未就绪 (bridge_ready=0)');
       }
-    } catch (e) {
-      errors.push(`QMT 实时链路状态探测失败: ${e}`);
+    } else if (qmtSnap.status == null) {
+      errors.push(`QMT 实时链路状态探测失败: ${qmtSnap.error}`);
     }
 
     if (errors.length > 0) {
@@ -882,7 +1089,9 @@ export class PreMarketInspectionService {
   /**
    * 维度 5: 基础设施存活性探测
    */
-  async checkInfrastructure(): Promise<DimensionCheckResult> {
+  async checkInfrastructure(
+    probeCache?: HealthProbeCache,
+  ): Promise<DimensionCheckResult> {
     const errors: string[] = [];
 
     // MySQL probe
@@ -896,22 +1105,19 @@ export class PreMarketInspectionService {
     const signalHealthUrl =
       this.configService.get<string>('SIGNAL_HEALTH_URL') ??
       PRE_MARKET_INSPECTION_CONFIG.DEFAULT_SIGNAL_HEALTH_URL;
-    try {
-      const res = await fetch(signalHealthUrl, {
-        signal: AbortSignal.timeout(
-          PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
-        ),
-      });
-      if (!res.ok) {
-        errors.push(`Signal 服务健康端点返回 HTTP ${res.status}`);
+    const signalSnap = await this.probeJsonHealth(
+      signalHealthUrl,
+      PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
+      probeCache,
+    );
+    if (!signalSnap.ok) {
+      if (signalSnap.status != null) {
+        errors.push(`Signal 服务健康端点返回 HTTP ${signalSnap.status}`);
       } else {
-        const body = (await res.json()) as Record<string, unknown>;
-        if (body['status'] !== INSPECTION_STATUS.OK) {
-          errors.push(`Signal 服务状态异常: status=${body['status']}`);
-        }
+        errors.push(`Signal 服务无法访问: ${signalSnap.error}`);
       }
-    } catch (err) {
-      errors.push(`Signal 服务无法访问: ${toErrorMessage(err)}`);
+    } else if (signalSnap.body['status'] !== INSPECTION_STATUS.OK) {
+      errors.push(`Signal 服务状态异常: status=${signalSnap.body['status']}`);
     }
 
     if (errors.length > 0) {
@@ -934,7 +1140,9 @@ export class PreMarketInspectionService {
   /**
    * 维度 6: 运行时开关与防断链闸门检查
    */
-  async checkPipelineSwitches(): Promise<DimensionCheckResult> {
+  async checkPipelineSwitches(
+    probeCache?: HealthProbeCache,
+  ): Promise<DimensionCheckResult> {
     const backendHealthUrl =
       this.configService.get<string>('BACKEND_HEALTH_URL') ??
       PRE_MARKET_INSPECTION_CONFIG.DEFAULT_BACKEND_HEALTH_URL;
@@ -945,7 +1153,7 @@ export class PreMarketInspectionService {
       this.configService.get<string>('TDX_BASE_URL') ??
       PRE_MARKET_INSPECTION_CONFIG.DEFAULT_TDX_BASE_URL;
     const qmtBase =
-      this.configService.get<string>('QMT_BASE_URL') ??
+      this.configService.get<string>(DIVIDEND_ENV_KEYS.QMT_BASE_URL) ??
       PRE_MARKET_INSPECTION_CONFIG.DEFAULT_QMT_BASE_URL;
     const feishuWebhook =
       this.configService.get<string>('OO_ALERT_FEISHU_WEBHOOK') ||
@@ -971,114 +1179,120 @@ export class PreMarketInspectionService {
     }
 
     // 1. Probe Backend health & runtime switches
-    try {
-      const res = await fetch(backendHealthUrl, {
-        signal: AbortSignal.timeout(5000),
-      });
-      if (!res.ok) {
-        errors.push(`Backend 健康端点返回 HTTP ${res.status}`);
+    const backendSnap = await this.probeJsonHealth(
+      backendHealthUrl,
+      PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
+      probeCache,
+    );
+    if (!backendSnap.ok) {
+      if (backendSnap.status != null) {
+        errors.push(`Backend 健康端点返回 HTTP ${backendSnap.status}`);
         statusBadges.backend = 'error';
       } else {
-        const body = (await res.json()) as Record<string, unknown>;
-        const data = (body['data'] ?? body) as Record<string, unknown>;
-        const prodMode = data['productizationMode'];
-        const stratMode = data['strategyMode'];
-        const redisOk = data['redisAvailable'] === true;
-        const autoReconcileOk = data['autoReconcile'] === true;
-
-        statusBadges.backend = String(prodMode ?? 'unknown');
-        statusBadges.redis = redisOk ? 'ok' : 'unavailable';
-        statusBadges.lifecycle = autoReconcileOk ? 'ok' : 'disabled';
-
-        if (prodMode !== 'on') {
-          errors.push(`Backend Candle 产品化开关处于 ${prodMode} (必须为 on)`);
-          remediation.push(
-            '在 Windows 宿主机执行: Set-DockerEnvValue -Path F:\\MistDocker\\.env -Key REALTIME_PRODUCTIZATION_MODE -Value on; docker compose up -d --force-recreate mist-backend',
-          );
-        }
-        if (stratMode !== 'on') {
-          errors.push(`Backend 策略派发开关处于 ${stratMode} (必须为 on)`);
-          remediation.push(
-            '在 Windows 宿主机执行: Set-DockerEnvValue -Path F:\\MistDocker\\.env -Key REALTIME_STRATEGY_MODE -Value on; docker compose up -d --force-recreate mist-backend',
-          );
-        }
-        if (!redisOk) {
-          errors.push('Backend Realtime Redis 处于不可用状态');
-          remediation.push(
-            '检查 mist-realtime-redis 容器状态及 MIST_REALTIME_REDIS_URL 配置',
-          );
-        }
-        if (!autoReconcileOk) {
-          errors.push(
-            'Backend 订阅生命周期自动对账处于禁用状态 (autoReconcile=false)',
-          );
-          remediation.push(
-            "在 MySQL 中执行: INSERT INTO runtime_configs (config_key, config_value) VALUES ('realtime_subscription_auto_reconcile', 'true') ON DUPLICATE KEY UPDATE config_value='true';",
-          );
-        }
+        errors.push(`Backend 健康端点无法访问: ${backendSnap.error}`);
+        statusBadges.backend = 'unreachable';
       }
-    } catch (err) {
-      errors.push(`Backend 健康端点无法访问: ${toErrorMessage(err)}`);
-      statusBadges.backend = 'unreachable';
+    } else {
+      const data = (backendSnap.body['data'] ?? backendSnap.body) as Record<
+        string,
+        unknown
+      >;
+      const prodMode = data['productizationMode'];
+      const stratMode = data['strategyMode'];
+      const redisOk = data['redisAvailable'] === true;
+      const autoReconcileOk = data['autoReconcile'] === true;
+
+      statusBadges.backend = String(prodMode ?? 'unknown');
+      statusBadges.redis = redisOk ? 'ok' : 'unavailable';
+      statusBadges.lifecycle = autoReconcileOk ? 'ok' : 'disabled';
+
+      if (prodMode !== 'on') {
+        errors.push(`Backend Candle 产品化开关处于 ${prodMode} (必须为 on)`);
+        remediation.push(
+          '在 Windows 宿主机执行: Set-DockerEnvValue -Path F:\\MistDocker\\.env -Key REALTIME_PRODUCTIZATION_MODE -Value on; docker compose up -d --force-recreate mist-backend',
+        );
+      }
+      if (stratMode !== 'on') {
+        errors.push(`Backend 策略派发开关处于 ${stratMode} (必须为 on)`);
+        remediation.push(
+          '在 Windows 宿主机执行: Set-DockerEnvValue -Path F:\\MistDocker\\.env -Key REALTIME_STRATEGY_MODE -Value on; docker compose up -d --force-recreate mist-backend',
+        );
+      }
+      if (!redisOk) {
+        errors.push('Backend Realtime Redis 处于不可用状态');
+        remediation.push(
+          '检查 mist-realtime-redis 容器状态及 MIST_REALTIME_REDIS_URL 配置',
+        );
+      }
+      if (!autoReconcileOk) {
+        errors.push(
+          'Backend 订阅生命周期自动对账处于禁用状态 (autoReconcile=false)',
+        );
+        remediation.push(
+          "在 MySQL 中执行: INSERT INTO runtime_configs (config_key, config_value) VALUES ('realtime_subscription_auto_reconcile', 'true') ON DUPLICATE KEY UPDATE config_value='true';",
+        );
+      }
     }
 
     // 2. Probe Signal health & runtime switches
-    try {
-      const res = await fetch(signalHealthUrl, {
-        signal: AbortSignal.timeout(5000),
-      });
-      if (!res.ok) {
-        errors.push(`Signal 服务健康端点返回 HTTP ${res.status}`);
+    const signalSnap = await this.probeJsonHealth(
+      signalHealthUrl,
+      PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
+      probeCache,
+    );
+    if (!signalSnap.ok) {
+      if (signalSnap.status != null) {
+        errors.push(`Signal 服务健康端点返回 HTTP ${signalSnap.status}`);
         statusBadges.signal = 'error';
       } else {
-        const body = (await res.json()) as Record<string, unknown>;
-        const data = (body['data'] ?? body) as Record<string, unknown>;
-        const realtimeMode = data['realtimeMode'];
-        statusBadges.signal = String(realtimeMode ?? 'unknown');
-
-        if (realtimeMode !== 'on') {
-          errors.push(`Signal 实时策略模式处于 ${realtimeMode} (必须为 on)`);
-          remediation.push(
-            '在 Windows 宿主机执行: Set-DockerEnvValue -Path F:\\MistDocker\\.env -Key REALTIME_STRATEGY_MODE -Value on; docker compose up -d --force-recreate mist-signal',
-          );
-        }
+        errors.push(`Signal 服务无法访问: ${signalSnap.error}`);
+        statusBadges.signal = 'unreachable';
       }
-    } catch (err) {
-      errors.push(`Signal 服务无法访问: ${toErrorMessage(err)}`);
-      statusBadges.signal = 'unreachable';
+    } else {
+      const data = (signalSnap.body['data'] ?? signalSnap.body) as Record<
+        string,
+        unknown
+      >;
+      const realtimeMode = data['realtimeMode'];
+      statusBadges.signal = String(realtimeMode ?? 'unknown');
+
+      if (realtimeMode !== 'on') {
+        errors.push(`Signal 实时策略模式处于 ${realtimeMode} (必须为 on)`);
+        remediation.push(
+          '在 Windows 宿主机执行: Set-DockerEnvValue -Path F:\\MistDocker\\.env -Key REALTIME_STRATEGY_MODE -Value on; docker compose up -d --force-recreate mist-signal',
+        );
+      }
     }
 
     // 3. Probe TDX datasource realtime mode
-    try {
-      const res = await fetch(`${tdxBase}/health`, {
-        signal: AbortSignal.timeout(5000),
-      });
-      if (res.ok) {
-        const body = (await res.json()) as Record<string, unknown>;
-        const mode = body['realtimeMode'];
-        statusBadges.tdx = String(mode ?? 'unknown');
-        if (mode !== 'builtin') {
-          errors.push(`TDX 数据源实时模式处于 ${mode} (必须为 builtin)`);
-        }
+    const tdxSnap = await this.probeJsonHealth(
+      `${tdxBase}${DIVIDEND_INSPECTION_CONFIG.HEALTH_PROBE_PATH}`,
+      PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
+      probeCache,
+    );
+    if (tdxSnap.ok) {
+      const mode = tdxSnap.body['realtimeMode'];
+      statusBadges.tdx = String(mode ?? 'unknown');
+      if (mode !== 'builtin') {
+        errors.push(`TDX 数据源实时模式处于 ${mode} (必须为 builtin)`);
       }
-    } catch {
+    } else if (tdxSnap.status == null) {
       statusBadges.tdx = 'unreachable';
     }
 
     // 4. Probe QMT datasource realtime mode
-    try {
-      const res = await fetch(`${qmtBase}/health`, {
-        signal: AbortSignal.timeout(5000),
-      });
-      if (res.ok) {
-        const body = (await res.json()) as Record<string, unknown>;
-        const mode = body['realtimeMode'];
-        statusBadges.qmt = String(mode ?? 'unknown');
-        if (mode !== 'builtin') {
-          errors.push(`QMT 数据源实时模式处于 ${mode} (必须为 builtin)`);
-        }
+    const qmtSnap = await this.probeJsonHealth(
+      `${qmtBase}${DIVIDEND_INSPECTION_CONFIG.HEALTH_PROBE_PATH}`,
+      PRE_MARKET_INSPECTION_CONFIG.DEFAULT_PROBE_TIMEOUT_MS,
+      probeCache,
+    );
+    if (qmtSnap.ok) {
+      const mode = qmtSnap.body['realtimeMode'];
+      statusBadges.qmt = String(mode ?? 'unknown');
+      if (mode !== 'builtin') {
+        errors.push(`QMT 数据源实时模式处于 ${mode} (必须为 builtin)`);
       }
-    } catch {
+    } else if (qmtSnap.status == null) {
       statusBadges.qmt = 'unreachable';
     }
 
@@ -1197,8 +1411,12 @@ export class PreMarketInspectionService {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(
+          PRE_MARKET_INSPECTION_CONFIG.FEISHU_WEBHOOK_TIMEOUT_MS,
+        ),
       });
       if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
         this.logger.error(
           `[PreMarketInspection] Feishu webhook returned HTTP ${res.status}`,
         );

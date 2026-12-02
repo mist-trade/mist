@@ -1,9 +1,42 @@
+import pl from 'nodejs-polars';
 import {
   computeMacdSeries,
   computeMacdObservation,
   IndicatorInputError,
   IndicatorValueError,
 } from '../index';
+
+function referenceBaselineMacd(
+  closes: readonly number[],
+  fastPeriod = 12,
+  slowPeriod = 26,
+  signalPeriod = 9,
+) {
+  const refEma = (arr: readonly number[], period: number): number[] => {
+    const s = pl.Series('v', arr as number[]).cast(pl.Float64);
+    const sma = s.rollingMean(period).toArray() as (number | null)[];
+    const seed = sma[period - 1] as number;
+    const tail = [seed, ...arr.slice(period)];
+    return pl
+      .Series('tail', tail)
+      .cast(pl.Float64)
+      .ewmMean(2 / (period + 1), false)
+      .toArray() as number[];
+  };
+  const fastTail = refEma(closes, fastPeriod);
+  const slowTail = refEma(closes, slowPeriod);
+  const fastForSlow = fastTail.slice(slowPeriod - fastPeriod);
+  const dif = fastForSlow.map((v, i) => v - slowTail[i]);
+  const signal = refEma(dif, signalPeriod);
+  const macd = dif.slice(signalPeriod - 1);
+  const histogram = macd.map((v, i) => v - signal[i]);
+  return {
+    begIndex: closes.length - macd.length,
+    macd,
+    signal,
+    histogram,
+  };
+}
 
 describe('computeMacdSeries', () => {
   const close = Array.from(
@@ -80,6 +113,32 @@ describe('computeMacdSeries', () => {
       IndicatorInputError,
     );
   });
+
+  it.each([80, 2000])(
+    'maintains < 1e-12 numerical parity vs rollingMean baseline on %i bars',
+    (length) => {
+      const series = Array.from(
+        { length },
+        (_, index) => 100 + Math.sin(index / 3) * 5 + index * 0.7,
+      );
+      const actual = computeMacdSeries(series);
+      const baseline = referenceBaselineMacd(series);
+
+      expect(actual.begIndex).toBe(baseline.begIndex);
+      expect(actual.macd.length).toBe(baseline.macd.length);
+
+      let maxDiff = 0;
+      for (let i = 0; i < actual.macd.length; i += 1) {
+        maxDiff = Math.max(
+          maxDiff,
+          Math.abs(actual.macd[i] - baseline.macd[i]),
+          Math.abs(actual.signal[i] - baseline.signal[i]),
+          Math.abs(actual.histogram[i] - baseline.histogram[i]),
+        );
+      }
+      expect(maxDiff).toBeLessThan(1e-12);
+    },
+  );
 });
 
 describe('computeMacdObservation', () => {

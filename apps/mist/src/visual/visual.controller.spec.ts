@@ -127,4 +127,18 @@ describe('VisualController', () => {
       .calls[0][0];
     expect(call.klines.length).toBe(600);
   });
+
+  it('declares explicit @Throttle rate-limit metadata on getCommands', () => {
+    const limit = Reflect.getMetadata(
+      'THROTTLER:LIMITdefault',
+      VisualController.prototype.getCommands,
+    );
+    const ttl = Reflect.getMetadata(
+      'THROTTLER:TTLdefault',
+      VisualController.prototype.getCommands,
+    );
+
+    expect(limit).toBe(20);
+    expect(ttl).toBe(60_000);
+  });
 });

@@ -5,6 +5,10 @@ export const DEFAULT_MACD_FAST_PERIOD = 12;
 export const DEFAULT_MACD_SLOW_PERIOD = 26;
 export const DEFAULT_MACD_SIGNAL_PERIOD = 9;
 
+const EMA_ALPHA_NUMERATOR = 2;
+const MACD_SERIES_NAME_VALUES = 'v';
+const MACD_SERIES_NAME_TAIL = 'tail';
+
 export interface MacdOptions {
   readonly fastPeriod?: number;
   readonly slowPeriod?: number;
@@ -24,17 +28,29 @@ export interface MacdObservation {
   readonly histogram: number;
 }
 
+function toFloat64Array(
+  values: readonly number[] | Float64Array,
+): Float64Array {
+  return values instanceof Float64Array ? values : Float64Array.from(values);
+}
+
 /**
  * Evaluates exponential moving average (EMA) seeded by the initial period SMA,
- * executing strictly via Polars native rollingMean and ewmMean operators.
+ * executing strictly via Polars native eager head-slice mean and ewmMean operators.
  */
-function computePolarsEma(arr: readonly number[], period: number): number[] {
-  const s = pl.Series('v', arr as any).cast(pl.Float64);
-  const sma = s.rollingMean(period).toArray() as (number | null)[];
-  const seed = sma[period - 1] as number;
-  const tail = [seed, ...arr.slice(period)];
-  const tailSeries = pl.Series('tail', tail as any).cast(pl.Float64);
-  return tailSeries.ewmMean(2 / (period + 1), false).toArray() as number[];
+function computePolarsEma(values: Float64Array, period: number): number[] {
+  const s = pl.Series(MACD_SERIES_NAME_VALUES, values as unknown as number[]);
+  const seed = s.slice(0, period).mean() as number;
+  const tail = new Float64Array(values.length - period + 1);
+  tail[0] = seed;
+  tail.set(values.subarray(period), 1);
+  const tailSeries = pl.Series(
+    MACD_SERIES_NAME_TAIL,
+    tail as unknown as number[],
+  );
+  return tailSeries
+    .ewmMean(EMA_ALPHA_NUMERATOR / (period + 1), false)
+    .toArray() as number[];
 }
 
 /** MACD full series computed via Polars vectorized operators. Warm-up positions carry no value; `out[i]` aligns to `in[i + begIndex]`. */
@@ -65,21 +81,22 @@ export function computeMacdSeries(
     };
   }
 
-  const fastTail = computePolarsEma(closes, fastPeriod);
-  const slowTail = computePolarsEma(closes, slowPeriod);
+  const closesBuffer = toFloat64Array(closes);
+  const fastTail = computePolarsEma(closesBuffer, fastPeriod);
+  const slowTail = computePolarsEma(closesBuffer, slowPeriod);
   const fastForSlow = fastTail.slice(slowPeriod - fastPeriod);
 
   const dif = pl
-    .Series(fastForSlow)
-    .sub(pl.Series(slowTail))
+    .Series(Float64Array.from(fastForSlow) as unknown as number[])
+    .sub(pl.Series(Float64Array.from(slowTail) as unknown as number[]))
     .toArray() as number[];
 
-  const signalTail = computePolarsEma(dif, signalPeriod);
+  const signalTail = computePolarsEma(Float64Array.from(dif), signalPeriod);
   const macd = dif.slice(signalPeriod - 1);
   const signal = signalTail;
   const histogram = pl
-    .Series(macd)
-    .sub(pl.Series(signal))
+    .Series(Float64Array.from(macd) as unknown as number[])
+    .sub(pl.Series(Float64Array.from(signal) as unknown as number[]))
     .toArray() as number[];
 
   return {

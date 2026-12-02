@@ -21,6 +21,19 @@ import {
 } from './date-format.constants';
 import { formatTradingDayString } from './trading-session.util';
 
+const TRADING_DAY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_SZSE_TIMEOUT_MS = 10_000;
+const DEFAULT_LOOKBACK_DAYS = 10;
+const SATURDAY_DAY_INDEX = 6;
+const DATE_KEY_PATTERN = 'yyyy-MM-dd';
+const YEAR_MONTH_PATTERN = 'yyyy-MM';
+const SZSE_TRADING_FLAG = '1';
+const SZSE_MONTH_LIST_URL =
+  'http://www.szse.cn/api/report/exchange/onepersistenthour/monthList';
+const BEIJING_TIME_SEPARATOR = 'T';
+const BEIJING_UTC_OFFSET = '+08:00';
+const MIDNIGHT_SUFFIX = '00:00:00';
+
 /**
  * SZSE API response type.
  */
@@ -44,15 +57,23 @@ export class TimezoneService {
   private tradingDayCache: Map<string, boolean> = new Map();
 
   /**
-   * Cache expiry time (in milliseconds). Default: 1 hour.
+   * Cache expiry time (in milliseconds). Default: 24 hours.
    */
-  private readonly cacheExpiry = 60 * 60 * 1000;
+  private readonly cacheExpiry = TRADING_DAY_CACHE_TTL_MS;
 
   /**
    * Cache timestamp map.
    * Key: 'yyyy-MM-dd', Value: timestamp when the entry was cached
    */
   private cacheTimestamps: Map<string, number> = new Map();
+
+  /**
+   * Single-flight in-progress month queries keyed by 'yyyy-MM'.
+   */
+  private readonly inFlightMonthQueries = new Map<
+    string,
+    Promise<Map<string, boolean>>
+  >();
 
   // The parameter exists for tests only. It MUST stay @Optional(): under the
   // webpack `transpileOnly` build the emitted `design:paramtypes` for an
@@ -62,7 +83,7 @@ export class TimezoneService {
     this.axios =
       axiosInstance ??
       axios.create({
-        timeout: 10000,
+        timeout: DEFAULT_SZSE_TIMEOUT_MS,
       });
   }
 
@@ -87,8 +108,11 @@ export class TimezoneService {
     }
 
     // Append " 00:00:00" if date-only, then convert to ISO with +08:00 offset
-    const normalized = dateStr.includes(' ') ? dateStr : `${dateStr} 00:00:00`;
-    const isoString = normalized.replace(' ', 'T') + '+08:00';
+    const normalized = dateStr.includes(' ')
+      ? dateStr
+      : `${dateStr} ${MIDNIGHT_SUFFIX}`;
+    const isoString =
+      normalized.replace(' ', BEIJING_TIME_SEPARATOR) + BEIJING_UTC_OFFSET;
     const result = parseISO(isoString);
 
     if (isNaN(result.getTime())) {
@@ -117,7 +141,7 @@ export class TimezoneService {
    * Format Date object to Beijing date string (YYYY-MM-DD).
    */
   formatDate(date: Date): string {
-    return format(date, 'yyyy-MM-dd');
+    return format(date, DATE_KEY_PATTERN);
   }
 
   /**
@@ -136,7 +160,7 @@ export class TimezoneService {
    */
   async resolvePreviousTradingDay(
     currentDate: Date,
-    maxLookbackDays = 10,
+    maxLookbackDays = DEFAULT_LOOKBACK_DAYS,
   ): Promise<Date | null> {
     for (let i = 1; i <= maxLookbackDays; i++) {
       const candidate = subDays(currentDate, i);
@@ -151,13 +175,14 @@ export class TimezoneService {
    * Check if a given date is a trading day.
    *
    * Uses Shenzhen Stock Exchange (SZSE) API to get trading calendar.
-   * Implements caching to avoid excessive API calls.
+   * Populates the full month into the 24h TTL cache and deduplicates concurrent
+   * same-month queries via single-flight promises.
    *
    * @param date - Date to check
    * @returns Promise<boolean> - true if trading day, false otherwise
    */
   async isTradingDay(date: Date): Promise<boolean> {
-    const dateKey = format(date, 'yyyy-MM-dd');
+    const dateKey = format(date, DATE_KEY_PATTERN);
 
     // Check cache first
     const cached = this.getCachedTradingDay(dateKey);
@@ -165,11 +190,25 @@ export class TimezoneService {
       return cached;
     }
 
+    const yearMonth = format(date, YEAR_MONTH_PATTERN);
+
     try {
-      // Fetch from SZSE API
-      const isTradingDay = await this.fetchTradingDayFromSZSE(date);
-      this.setCachedTradingDay(dateKey, isTradingDay);
-      return isTradingDay;
+      let monthPromise = this.inFlightMonthQueries.get(yearMonth);
+      if (!monthPromise) {
+        monthPromise = this.fetchTradingMonthFromSZSE(yearMonth).finally(() => {
+          this.inFlightMonthQueries.delete(yearMonth);
+        });
+        this.inFlightMonthQueries.set(yearMonth, monthPromise);
+      }
+
+      const monthMap = await monthPromise;
+      const fromMonth = monthMap.get(dateKey);
+      if (fromMonth !== undefined) {
+        return fromMonth;
+      }
+
+      this.setCachedTradingDay(dateKey, false);
+      return false;
     } catch (error) {
       this.logger.error(
         `Failed to fetch trading day from SZSE API, using weekend fallback: ${error}`,
@@ -182,18 +221,17 @@ export class TimezoneService {
   }
 
   /**
-   * Fetch trading day status from SZSE API.
-   *
-   * @param date - Date to check
-   * @returns Promise<boolean> - true if trading day, false otherwise
+   * Fetch trading day status for an entire month from SZSE API and populate cache.
    */
-  private async fetchTradingDayFromSZSE(date: Date): Promise<boolean> {
+  private async fetchTradingMonthFromSZSE(
+    yearMonth: string,
+  ): Promise<Map<string, boolean>> {
     try {
       const response = await this.axios.get<SzseTradingDayResponse>(
-        'http://www.szse.cn/api/report/exchange/onepersistenthour/monthList',
+        SZSE_MONTH_LIST_URL,
         {
           params: {
-            yearMonth: format(date, 'yyyy-MM'),
+            yearMonth,
           },
         },
       );
@@ -205,14 +243,21 @@ export class TimezoneService {
         this.logger.warn(
           `SZSE API returned unexpected structure: ${JSON.stringify(response.data)}`,
         );
-        return false;
+        return new Map<string, boolean>();
       }
 
-      const tradingDay = tradingDays.find(
-        (day) => day.jyrq === format(date, 'yyyy-MM-dd') && day.jybz === '1',
-      );
+      const monthMap = new Map<string, boolean>();
+      const cachedAt = Date.now();
+      for (const day of tradingDays) {
+        if (day && typeof day.jyrq === 'string') {
+          const isTrading = day.jybz === SZSE_TRADING_FLAG;
+          monthMap.set(day.jyrq, isTrading);
+          this.tradingDayCache.set(day.jyrq, isTrading);
+          this.cacheTimestamps.set(day.jyrq, cachedAt);
+        }
+      }
 
-      return !!tradingDay;
+      return monthMap;
     } catch (error) {
       if (axios.isAxiosError(error)) {
         this.logger.error(
@@ -233,7 +278,7 @@ export class TimezoneService {
    */
   private isWeekend(date: Date): boolean {
     const day = date.getDay();
-    return day === 0 || day === 6;
+    return day === 0 || day === SATURDAY_DAY_INDEX;
   }
 
   /**
@@ -272,5 +317,6 @@ export class TimezoneService {
   clearTradingDayCache(): void {
     this.tradingDayCache.clear();
     this.cacheTimestamps.clear();
+    this.inFlightMonthQueries.clear();
   }
 }

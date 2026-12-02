@@ -141,6 +141,39 @@ describe('TimezoneService', () => {
         expect(result2).toBe(true);
         expect(mockAxios.get).toHaveBeenCalledTimes(1); // No additional call
       });
+
+      it('populates the full month on first fetch so distinct days in the same month reuse cache', async () => {
+        mockAxios.get.mockResolvedValue(mockAxiosResponse);
+
+        expect(await service.isTradingDay(new Date('2024-01-08'))).toBe(true);
+        expect(await service.isTradingDay(new Date('2024-01-12'))).toBe(true);
+        expect(await service.isTradingDay(new Date('2024-01-13'))).toBe(false);
+        expect(mockAxios.get).toHaveBeenCalledTimes(1);
+      });
+
+      it('deduplicates concurrent lookups for the same yearMonth via single-flight promise', async () => {
+        let resolveFetch!: (value: typeof mockAxiosResponse) => void;
+        mockAxios.get.mockImplementation(
+          () =>
+            new Promise((resolve) => {
+              resolveFetch = resolve;
+            }),
+        );
+
+        const p1 = service.isTradingDay(new Date('2024-01-08'));
+        const p2 = service.isTradingDay(new Date('2024-01-09'));
+        const p3 = service.isTradingDay(new Date('2024-01-13'));
+
+        expect(mockAxios.get).toHaveBeenCalledTimes(1);
+        resolveFetch(mockAxiosResponse);
+
+        await expect(Promise.all([p1, p2, p3])).resolves.toEqual([
+          true,
+          true,
+          false,
+        ]);
+        expect(mockAxios.get).toHaveBeenCalledTimes(1);
+      });
     });
 
     describe('API error fallback', () => {

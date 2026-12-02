@@ -1,3 +1,4 @@
+import * as macdCore from '../../../indicators/src/classic/macd';
 import { ChanCore, ChannelType } from '@app/chancore';
 import type { ChanK } from '@app/chancore';
 import { ChanVisualAdapter } from './chan-visual.adapter';
@@ -403,6 +404,22 @@ describe('ChanVisualAdapter', () => {
     const bspBiCommands = commands.filter((c) => c.layer === 'chan_bsp_bi');
     if (bspBiCommands.length > 0) {
       expect(bspBiCommands[0].id).toMatch(/^chan_bsp_bi_/);
+    }
+  });
+
+  it('computes MACD at most once when includeBsp is true and zero times when includeBsp is false', () => {
+    const klines = generateRealKlines();
+    const macdSpy = jest.spyOn(macdCore, 'computeMacdSeries');
+
+    try {
+      ChanVisualAdapter.convert(klines, { includeBsp: true });
+      expect(macdSpy).toHaveBeenCalledTimes(1);
+
+      macdSpy.mockClear();
+      ChanVisualAdapter.convert(klines, { includeBsp: false });
+      expect(macdSpy).not.toHaveBeenCalled();
+    } finally {
+      macdSpy.mockRestore();
     }
   });
 });

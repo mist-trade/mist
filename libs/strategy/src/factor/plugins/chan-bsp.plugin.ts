@@ -15,6 +15,8 @@ import {
 import {
   computeChanUnitForces,
   checkZhongshuZeroRetracement,
+  computeMacdSeries,
+  type ChanForcePrecomputedContext,
 } from '@app/indicators';
 import {
   detectLatestConfirmedFenxing,
@@ -422,18 +424,29 @@ export class ChanBspFactorPlugin implements FactorPlugin {
     readonly geometry: ChanGeometryPayload;
     readonly events: readonly ChanBspDetectedEvent[];
   } {
+    const kTimes = klines.map((k) => k.time);
+    const macd = computeMacdSeries(klines.map((k) => k.close));
+    const precomputedMacd: ChanForcePrecomputedContext = { macd, kTimes };
+
     const { validBis, bspUnits, zhongshus } = this.computeStructurePrimitives(
       klines,
       units,
+      precomputedMacd,
     );
     const geometry = this.buildGeometryPayload(klines, validBis, zhongshus);
-    const events = this.detectEvents(klines, units, { bspUnits, zhongshus });
+    const events = this.detectEvents(
+      klines,
+      units,
+      { bspUnits, zhongshus },
+      precomputedMacd,
+    );
     return { geometry, events };
   }
 
   private computeStructurePrimitives(
     klines: readonly ChanK[],
     units: ChanBspUnitLevel,
+    precomputedMacd?: ChanForcePrecomputedContext,
   ): {
     readonly validBis: readonly ChanBi[];
     readonly bspUnits: readonly ChanBspUnit[];
@@ -451,7 +464,11 @@ export class ChanBspFactorPlugin implements FactorPlugin {
       const bspUnits = validDuans.map(ChanCore.toBspUnit);
       const zhongshus = duanChannels.phaseB.map((ch) => {
         const zs = ChanCore.toZhongshu(ch);
-        const difRetracedToZero = checkZhongshuZeroRetracement(klines, zs);
+        const difRetracedToZero = checkZhongshuZeroRetracement(
+          klines,
+          zs,
+          precomputedMacd,
+        );
         return ChanCore.toZhongshu(ch, difRetracedToZero);
       });
       return { validBis: [], bspUnits, zhongshus };
@@ -546,11 +563,13 @@ export class ChanBspFactorPlugin implements FactorPlugin {
       readonly bspUnits: readonly ChanBspUnit[];
       readonly zhongshus: readonly ChanDivergenceZhongshu[];
     },
+    precomputedMacd?: ChanForcePrecomputedContext,
   ): readonly ChanBspDetectedEvent[] {
     const { bspUnits, zhongshus } =
-      precomputed ?? this.computeStructurePrimitives(klines, units);
+      precomputed ??
+      this.computeStructurePrimitives(klines, units, precomputedMacd);
 
-    const forces = computeChanUnitForces(klines, bspUnits);
+    const forces = computeChanUnitForces(klines, bspUnits, precomputedMacd);
     const rawPoints = ChanCore.detectBuySellPoints({
       units: bspUnits,
       zhongshus,

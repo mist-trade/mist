@@ -1,3 +1,4 @@
+import * as riskPerfCore from '../../../indicators/src/risk-performance/risk-performance';
 import { formatShanghaiDateString } from '@app/timezone';
 import {
   MarketRiskRegime,
@@ -514,6 +515,26 @@ describe('A 股五大历史极端事件压力测试套件 (Stress Testing Suite)
       expect(report.healthCard.keyRecommendations.join(';')).toContain(
         '跌停流动性冻结',
       );
+    });
+
+    it('reuses metrics.dailyReturns without calling computeDailyReturns again', async () => {
+      const orchestrator = new StressTestingSuiteOrchestrator();
+      const dailyReturnsSpy = jest.spyOn(riskPerfCore, 'computeDailyReturns');
+
+      try {
+        await orchestrator.execute({
+          scenarios: ['CIRCUIT_2016', 'PULSE_2024'],
+          runner: async () => ({
+            navSeries: [1_000_000, 960_000, 920_000, 950_000],
+            trades: [{ realizedPnl: -50_000, returnRatio: -0.05 }],
+            initialCash: 1_000_000,
+          }),
+        });
+
+        expect(dailyReturnsSpy).not.toHaveBeenCalled();
+      } finally {
+        dailyReturnsSpy.mockRestore();
+      }
     });
   });
 });

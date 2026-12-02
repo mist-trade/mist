@@ -26,6 +26,8 @@ export const SORTINO_MIN_DOWNSIDE_EPSILON = 1e-12;
 const SHARPE_MIN_STD_EPSILON = 1e-15;
 const MIN_RETURN_SAMPLES_FOR_RATIO = 2;
 const FLOAT64_ARRAY_TAG = 'Float64Array';
+const VAR_95_QUANTILE = 0.05;
+const VAR_99_QUANTILE = 0.01;
 
 const COL_NAV = 'nav';
 const COL_RET = 'ret';
@@ -59,6 +61,10 @@ const COL_WIN_COUNT = 'winCount';
 const COL_WIN_TOTAL = 'winTotal';
 const COL_LOSS_TOTAL = 'lossTotal';
 const COL_CVAR = 'cvar';
+const COL_CVAR_95 = 'cvar95';
+const COL_CVAR_99 = 'cvar99';
+const COL_Q05 = 'q05';
+const COL_Q01 = 'q01';
 const COL_IS_UNDERWATER = 'is_underwater';
 const COL_RUN_GROUP = 'run_group';
 const COL_RUN_LEN = 'run_len';
@@ -823,29 +829,264 @@ export function computeOverfittingRatio(
 
 /**
  * 汇总计算常规绩效与极端压力风险全景指标报告（一条龙输出）。
+ * 融合为 2 个 Polars 计划（1 个 NAV/收益/尾部风险/水下期计划 + 1 个闭环交易/滑点计划），
+ * 并透传可复用的日度收益率序列以消除下游重复计算。
  */
 export function computeComprehensiveRiskPerformance(
   navSeries: readonly number[],
   closedTrades: readonly ClosedTradeInput[],
   options?: PerformanceSummaryOptions,
 ): ComprehensiveRiskPerformanceResult {
-  const summary = computePerformanceSummary(navSeries, closedTrades, options);
-  const { returns } = computeDailyReturns(navSeries);
+  const len = navSeries.length;
+  if (len === 0) {
+    return {
+      totalReturn: 0,
+      annualizedReturn: 0,
+      maxDrawdown: 0,
+      sharpeRatio: 0,
+      calmarRatio: 0,
+      winRate: 0,
+      profitLossRatio: 0,
+      tradeCount: 0,
+      var95: 0,
+      var99: 0,
+      cvar95: 0,
+      cvar99: 0,
+      maxUnderwaterDuration: 0,
+      totalLiquidityDelayPenalty:
+        closedTrades.length > 0
+          ? computeLiquidityDelayPenalty(closedTrades)
+          : 0,
+      dailyReturns: [],
+    };
+  }
 
-  const var95 = computeValueAtRisk(returns, 0.95);
-  const var99 = computeValueAtRisk(returns, 0.99);
-  const cvar95 = computeConditionalVaR(returns, 0.95);
-  const cvar99 = computeConditionalVaR(returns, 0.99);
-  const maxUnderwaterDuration = computeUnderwaterDuration(navSeries);
-  const totalLiquidityDelayPenalty = computeLiquidityDelayPenalty(closedTrades);
+  const initialNav =
+    options?.initialCash && options.initialCash > 0
+      ? options.initialCash
+      : navSeries[0];
+  const finalNav = navSeries[len - 1];
+  const totalReturn = initialNav > 0 ? (finalNav - initialNav) / initialNav : 0;
+
+  const tradingDaysPerYear =
+    options?.tradingDaysPerYear ?? DEFAULT_TRADING_DAYS_PER_YEAR;
+  const annualRiskFreeRate =
+    options?.annualRiskFreeRate ?? DEFAULT_ANNUAL_RISK_FREE_RATE;
+  const dailyRf = annualRiskFreeRate / tradingDaysPerYear;
+
+  let annualizedReturn = 0;
+  if (len > 1 && totalReturn > -1.0) {
+    const years = (len - 1) / tradingDaysPerYear;
+    if (years > 0) {
+      annualizedReturn = Math.pow(1.0 + totalReturn, 1.0 / years) - 1.0;
+    }
+  }
+
+  // Plan 1: NAV / Daily Returns / Drawdown / Sharpe / VaR / CVaR / Underwater Duration
+  let rawMaxDrawdown = 0;
+  let sharpeRatio = 0;
+  let var95 = 0;
+  let var99 = 0;
+  let cvar95 = 0;
+  let cvar99 = 0;
+  let maxUnderwaterDuration = 0;
+  let dailyReturns: number[] = [];
+
+  if (len >= MIN_RETURN_SAMPLES_FOR_RATIO) {
+    const retCount = len - 1;
+    const navDf = pl.DataFrame({
+      [COL_NAV]: toFloat64Series(COL_NAV, navSeries),
+    });
+    const prevExpr = pl.col(COL_NAV).shift(1);
+    const retExpr = pl
+      .when(prevExpr.gt(0))
+      .then(pl.col(COL_NAV).sub(prevExpr).div(prevExpr))
+      .otherwise(pl.lit(0.0));
+    const peakExpr = pl.col(COL_NAV).cumMax();
+    const ddExpr = pl
+      .when(peakExpr.gt(0))
+      .then(peakExpr.sub(pl.col(COL_NAV)).div(peakExpr))
+      .otherwise(pl.lit(0.0));
+    const isUnderwaterExpr = pl.col(COL_NAV).lt(peakExpr);
+
+    const annotatedNavDf = navDf.withColumns(
+      retExpr.alias(COL_RET),
+      ddExpr.alias(COL_DD),
+      isUnderwaterExpr.alias(COL_IS_UNDERWATER),
+    );
+
+    const retSlice = pl.col(COL_RET).slice(1, retCount);
+    const agg = annotatedNavDf.select(
+      pl.col(COL_DD).max().alias(COL_MAX_DD),
+      retSlice.mean().alias(COL_MEAN),
+      retSlice.std().alias(COL_STD),
+      retSlice.quantile(VAR_95_QUANTILE).alias(COL_Q05),
+      retSlice.quantile(VAR_99_QUANTILE).alias(COL_Q01),
+    );
+
+    rawMaxDrawdown = Math.max(
+      0,
+      (agg.getColumn(COL_MAX_DD).get(0) as number) ?? 0,
+    );
+    const mean = agg.getColumn(COL_MEAN).get(0) as number | null;
+    const std = agg.getColumn(COL_STD).get(0) as number | null;
+    const q05 = (agg.getColumn(COL_Q05).get(0) as number) ?? 0;
+    const q01 = (agg.getColumn(COL_Q01).get(0) as number) ?? 0;
+
+    var95 =
+      Math.round(Math.min(0, q05) * RATIO_ROUNDING_SCALE) /
+      RATIO_ROUNDING_SCALE;
+    var99 =
+      Math.round(Math.min(0, q01) * RATIO_ROUNDING_SCALE) /
+      RATIO_ROUNDING_SCALE;
+
+    dailyReturns = annotatedNavDf
+      .getColumn(COL_RET)
+      .slice(1, retCount)
+      .toArray() as number[];
+
+    if (dailyReturns.length >= MIN_RETURN_SAMPLES_FOR_RATIO) {
+      sharpeRatio = finalizeSharpeRatio(
+        mean,
+        std,
+        dailyRf,
+        Math.sqrt(tradingDaysPerYear),
+      );
+    }
+
+    if (var95 < 0 || var99 < 0) {
+      const cvarRes = annotatedNavDf
+        .slice(1, retCount)
+        .select(
+          pl
+            .col(COL_RET)
+            .filter(pl.col(COL_RET).ltEq(var95))
+            .mean()
+            .alias(COL_CVAR_95),
+          pl
+            .col(COL_RET)
+            .filter(pl.col(COL_RET).ltEq(var99))
+            .mean()
+            .alias(COL_CVAR_99),
+        );
+      if (var95 < 0) {
+        const rawCvar95 =
+          (cvarRes.getColumn(COL_CVAR_95).get(0) as number) ?? 0;
+        cvar95 =
+          Math.round(Math.min(0, rawCvar95) * RATIO_ROUNDING_SCALE) /
+          RATIO_ROUNDING_SCALE;
+      }
+      if (var99 < 0) {
+        const rawCvar99 =
+          (cvarRes.getColumn(COL_CVAR_99).get(0) as number) ?? 0;
+        cvar99 =
+          Math.round(Math.min(0, rawCvar99) * RATIO_ROUNDING_SCALE) /
+          RATIO_ROUNDING_SCALE;
+      }
+    }
+
+    const underwaterRuns = annotatedNavDf
+      .withColumns(
+        pl
+          .col(COL_IS_UNDERWATER)
+          .neq(pl.col(COL_IS_UNDERWATER).shift(1).fillNull(pl.lit(false)))
+          .cumSum()
+          .alias(COL_RUN_GROUP),
+      )
+      .filter(pl.col(COL_IS_UNDERWATER).eq(true))
+      .groupBy(COL_RUN_GROUP)
+      .agg(pl.col(COL_IS_UNDERWATER).count().alias(COL_RUN_LEN));
+
+    if (underwaterRuns.height > 0) {
+      maxUnderwaterDuration =
+        (underwaterRuns
+          .select(pl.col(COL_RUN_LEN).max().alias(COL_MAX_LEN))
+          .getColumn(COL_MAX_LEN)
+          .get(0) as number) ?? 0;
+    }
+  }
+
+  const calmarRatio = computeCalmarRatio(annualizedReturn, rawMaxDrawdown);
+
+  // Plan 2: Closed Trades (Win Rate, Profit/Loss Ratio, Liquidity Delay Penalty)
+  let winRate = 0;
+  let profitLossRatio = 0;
+  let totalLiquidityDelayPenalty = 0;
+  const tradeCount = closedTrades.length;
+
+  if (tradeCount > 0) {
+    const pnlArray = new Float64Array(tradeCount);
+    const slippageArray = new Float64Array(tradeCount);
+    for (let i = 0; i < tradeCount; i += 1) {
+      const trade = closedTrades[i];
+      pnlArray[i] = trade.realizedPnl;
+      slippageArray[i] =
+        trade.isBlockedDelayed === true
+          ? Math.max(0, trade.slippageLoss ?? 0)
+          : 0;
+    }
+
+    const tradeDf = pl.DataFrame({
+      [COL_PNL]: pl.Series(COL_PNL, pnlArray as unknown as number[]),
+      [COL_SLIPPAGE]: pl.Series(
+        COL_SLIPPAGE,
+        slippageArray as unknown as number[],
+      ),
+    });
+
+    const stats = tradeDf.select(
+      pl
+        .col(COL_PNL)
+        .filter(pl.col(COL_PNL).gt(0))
+        .count()
+        .alias(COL_WIN_COUNT),
+      pl.col(COL_PNL).filter(pl.col(COL_PNL).gt(0)).sum().alias(COL_WIN_TOTAL),
+      pl.col(COL_PNL).filter(pl.col(COL_PNL).lt(0)).sum().alias(COL_LOSS_TOTAL),
+      pl.col(COL_SLIPPAGE).sum().alias(COL_TOTAL),
+    );
+
+    const winCount = (stats.getColumn(COL_WIN_COUNT).get(0) as number) ?? 0;
+    const winTotal = (stats.getColumn(COL_WIN_TOTAL).get(0) as number) ?? 0;
+    const lossTotal = (stats.getColumn(COL_LOSS_TOTAL).get(0) as number) ?? 0;
+    const totalLoss = (stats.getColumn(COL_TOTAL).get(0) as number) ?? 0;
+
+    winRate =
+      Math.round((winCount / tradeCount) * RATIO_ROUNDING_SCALE) /
+      RATIO_ROUNDING_SCALE;
+
+    const absLoss = Math.abs(lossTotal);
+    if (absLoss > 0) {
+      const plRatio = winTotal / absLoss;
+      profitLossRatio =
+        Math.round(
+          Math.min(MAX_PROFIT_LOSS_RATIO_CAP, plRatio) * RATIO_ROUNDING_SCALE,
+        ) / RATIO_ROUNDING_SCALE;
+    } else {
+      profitLossRatio = winTotal > 0 ? MAX_PROFIT_LOSS_RATIO_CAP : 0;
+    }
+
+    totalLiquidityDelayPenalty = Math.round(totalLoss * 100) / 100;
+  }
 
   return {
-    ...summary,
+    totalReturn:
+      Math.round(totalReturn * RATIO_ROUNDING_SCALE) / RATIO_ROUNDING_SCALE,
+    annualizedReturn:
+      Math.round(annualizedReturn * RATIO_ROUNDING_SCALE) /
+      RATIO_ROUNDING_SCALE,
+    maxDrawdown:
+      Math.round(rawMaxDrawdown * RATIO_ROUNDING_SCALE) / RATIO_ROUNDING_SCALE,
+    sharpeRatio,
+    calmarRatio,
+    winRate,
+    profitLossRatio,
+    tradeCount,
     var95,
     var99,
     cvar95,
     cvar99,
     maxUnderwaterDuration,
     totalLiquidityDelayPenalty,
+    dailyReturns,
   };
 }

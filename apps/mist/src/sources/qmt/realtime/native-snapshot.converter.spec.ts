@@ -30,7 +30,7 @@ describe('QMT native snapshot converter', () => {
     expect(snapshot.providerSymbol).toBe('300502.SZ');
     expect(snapshot.eventTime).toBe('2026-07-22T02:01:02.000Z');
     expect(snapshot.native).toEqual(native);
-    expect(snapshot.native).not.toBe(native);
+    expect(snapshot.native).toBe(native);
     expect(snapshot.quality.aggregationEligible).toBe(true);
     expect(snapshot.cumulativeVolume).toBe('1000');
     expect(snapshot.cumulativeAmount).toBe('100.25');

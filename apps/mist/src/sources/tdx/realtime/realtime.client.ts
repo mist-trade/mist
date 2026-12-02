@@ -37,6 +37,9 @@ import {
   DEFAULT_SUBSCRIPTION_CONTROL_TIMEOUT_MS,
   CONTROL_REQUEST_TYPES,
   CONTROL_RESPONSE_TYPES,
+  WS_MAX_PAYLOAD_BYTES,
+  WS_PER_MESSAGE_DEFLATE,
+  REALTIME_DEBUG_NATIVE_KEYS_LIMIT,
 } from '../../constants';
 
 type ControlRequest =
@@ -224,7 +227,10 @@ export class TdxRealtimeClient
     this.logger.log(
       `tdx realtime ws event=connecting connectionId=${connectionId} wsUrl=${this.wsUrl}`,
     );
-    this.ws = new WebSocket(this.wsUrl);
+    this.ws = new WebSocket(this.wsUrl, {
+      maxPayload: WS_MAX_PAYLOAD_BYTES,
+      perMessageDeflate: WS_PER_MESSAGE_DEFLATE,
+    });
     this.ws.on('open', () => {
       this.transportReady = false;
       this.logger.log(
@@ -408,14 +414,16 @@ export class TdxRealtimeClient
           capturedAt: decoded.data.capturedAt,
           native: value,
         });
-        const nativeRecord = isRecord(value) ? value : {};
-        const nativeKeys = Object.keys(nativeRecord)
-          .sort()
-          .slice(0, 20)
-          .join(',');
-        this.logger.debug(
-          `candle ingest start source=tdx symbol=${providerSymbol} capturedAt=${decoded.data.capturedAt} nativeKeys=${nativeKeys} asOf=${nativeField(nativeRecord['AsOf'])} volume=${nativeField(nativeRecord['Volume'])} amount=${nativeField(nativeRecord['Amount'])}`,
-        );
+        if (Logger.isLevelEnabled('debug')) {
+          const nativeRecord = isRecord(value) ? value : {};
+          const nativeKeys = Object.keys(nativeRecord)
+            .sort()
+            .slice(0, REALTIME_DEBUG_NATIVE_KEYS_LIMIT)
+            .join(',');
+          this.logger.debug(
+            `candle ingest start source=tdx symbol=${providerSymbol} capturedAt=${decoded.data.capturedAt} nativeKeys=${nativeKeys} asOf=${nativeField(nativeRecord['AsOf'])} volume=${nativeField(nativeRecord['Volume'])} amount=${nativeField(nativeRecord['Amount'])}`,
+          );
+        }
         this.ingress?.handleSnapshot(snapshot);
         this.store.recordAccepted(decoded.data.capturedAt);
         span.setStatus({ code: SpanStatusCode.OK });

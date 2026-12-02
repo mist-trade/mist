@@ -1,23 +1,33 @@
 import { NestFactory } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { installHttpRequestContext } from '@app/transport/http';
 import { Logger } from 'nestjs-pino';
 import { AppModule } from './app.module';
 
+const PRODUCTION_NODE_ENV = 'production';
+const EXPRESS_JSON_BODY_LIMIT = '5mb';
+const DEFAULT_PORT = 8001;
+const DEFAULT_PRODUCTIZATION_MODE = 'off';
+const SWAGGER_API_DOCS_PATH = 'api-docs';
+
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  app.useBodyParser('json', { limit: EXPRESS_JSON_BODY_LIMIT });
   app.useLogger(app.get(Logger));
   const productizationMode =
-    app.get(ConfigService).get<string>('REALTIME_PRODUCTIZATION_MODE') ?? 'off';
+    app.get(ConfigService).get<string>('REALTIME_PRODUCTIZATION_MODE') ??
+    DEFAULT_PRODUCTIZATION_MODE;
   app.get(Logger).log(`realtime productization mode=${productizationMode}`);
   installHttpRequestContext(app);
 
-  // Swagger API Documentation configuration
-  const config = new DocumentBuilder()
-    .setTitle('Mist API')
-    .setDescription(
-      `Stock market analysis and alert system - Technical indicators and Chan Theory analysis
+  if (process.env.NODE_ENV !== PRODUCTION_NODE_ENV) {
+    // Swagger API Documentation configuration
+    const config = new DocumentBuilder()
+      .setTitle('Mist API')
+      .setDescription(
+        `Stock market analysis and alert system - Technical indicators and Chan Theory analysis
 
 ## Multi-Data Source Support
 
@@ -40,22 +50,23 @@ If not provided, the default source for the application will be used.
 ## Unified Response Format
 
 All HTTP endpoints return responses in a unified format with \`success\`, \`statusCode\`, \`message\`, \`data\`, \`timestamp\`, and \`requestId\` fields.`,
-    )
-    .setVersion('2.0')
-    .addTag('health', 'Health check endpoints')
-    .addTag('indicator', 'Technical Indicators - MACD, RSI, KDJ, K-line data')
-    .addTag('chan', 'Chan Theory Analysis - Merge K, Bi, Fenxing, Channel')
-    .addTag('security v1', 'Security management endpoints (v1)')
-    .addTag(
-      'realtime subscriptions v1',
-      'Immutable realtime routing assignments and convergence inventory',
-    )
-    .addServer('http://localhost:8001', 'Local development')
-    .build();
+      )
+      .setVersion('2.0')
+      .addTag('health', 'Health check endpoints')
+      .addTag('indicator', 'Technical Indicators - MACD, RSI, KDJ, K-line data')
+      .addTag('chan', 'Chan Theory Analysis - Merge K, Bi, Fenxing, Channel')
+      .addTag('security v1', 'Security management endpoints (v1)')
+      .addTag(
+        'realtime subscriptions v1',
+        'Immutable realtime routing assignments and convergence inventory',
+      )
+      .addServer('http://localhost:8001', 'Local development')
+      .build();
 
-  const document = SwaggerModule.createDocument(app, config);
-  SwaggerModule.setup('api-docs', app, document);
+    const document = SwaggerModule.createDocument(app, config);
+    SwaggerModule.setup(SWAGGER_API_DOCS_PATH, app, document);
+  }
 
-  await app.listen(process.env.PORT ?? 8001);
+  await app.listen(process.env.PORT ?? DEFAULT_PORT);
 }
 bootstrap();
