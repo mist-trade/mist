@@ -1,6 +1,7 @@
 export {
   PANEL_ASSET_CLASSES,
   PANEL_ASSET_CLASS_SET,
+  PANEL_ATR_INIT_MODES,
   PANEL_BIT_PACKING,
   PANEL_CACHE_DEFAULTS,
   PANEL_COLUMNS,
@@ -20,6 +21,7 @@ export type {
   IntradayBarsQuery,
   IntradayHoldingRange,
   PanelAssetClass,
+  PanelAtrInitMode,
   PanelCacheOptions,
   PanelColumnsView,
   PanelDataPort,

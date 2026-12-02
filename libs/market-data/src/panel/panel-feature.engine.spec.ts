@@ -371,6 +371,186 @@ describe('panel-feature.engine', () => {
           },
         ]),
       ).toThrow(TypeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'ema',
+            alias: 'emaBadMin',
+            sourceCol: 'close',
+            period: 5,
+            minPeriods: 0,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          { kind: 'ema', alias: 'emaBase', sourceCol: 'close', period: 5 },
+          {
+            kind: 'ema',
+            alias: 'emaFromStage1',
+            sourceCol: 'emaBase' as never,
+            period: 3,
+          },
+        ]),
+      ).toThrow(TypeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'atr',
+            alias: 'atrBadMode',
+            period: 14,
+            initMode: 'sma' as never,
+          },
+        ]),
+      ).toThrow(TypeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'atr',
+            alias: 'atrWilderMin',
+            period: 14,
+            initMode: 'wilder_sma',
+            minPeriods: 14,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'atr',
+            alias: 'atrEwmBadMin',
+            period: 14,
+            initMode: 'ewm',
+            minPeriods: 0,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'rolling_std',
+            alias: 'stdBadDdof',
+            sourceCol: 'close',
+            windowSize: 5,
+            ddof: 2 as never,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'rolling_std',
+            alias: 'stdPopPartial',
+            sourceCol: 'close',
+            windowSize: 5,
+            minPeriods: 3,
+            ddof: 0,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'down_bar_max_volume',
+            alias: 'dbmvZero',
+            windowSize: 0,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'down_bar_max_volume',
+            alias: 'dbmvOverflow',
+            windowSize: 5,
+            minPeriods: 6,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'shift',
+            alias: 'futureClose',
+            sourceCol: 'close',
+            periods: 0,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'shift',
+            alias: 'negShift',
+            sourceCol: 'close',
+            periods: -1,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'shift',
+            alias: 'unknownShift',
+            sourceCol: 'missingCol',
+            periods: 1,
+          },
+        ]),
+      ).toThrow(TypeError);
+      // Forward reference rejected
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'rolling_max',
+            alias: 'prevCloseMax',
+            sourceCol: 'prevClose',
+            windowSize: 3,
+          },
+          {
+            kind: 'shift',
+            alias: 'prevClose',
+            sourceCol: 'close',
+            periods: 1,
+          },
+        ]),
+      ).toThrow(TypeError);
+      // Stage 2 -> Stage 2 rejected
+      expect(() =>
+        computePanelFeatures(df, [
+          { kind: 'atr', alias: 'atr14', period: 14 },
+          {
+            kind: 'rolling_mean',
+            alias: 'atrMean',
+            sourceCol: 'atr14',
+            windowSize: 5,
+          },
+        ]),
+      ).toThrow(TypeError);
+      // Stage 3 -> Stage 2 rejected
+      expect(() =>
+        computePanelFeatures(df, [
+          { kind: 'cs_rank', alias: 'rkClose', sourceCol: 'close' },
+          {
+            kind: 'rolling_mean',
+            alias: 'rkMean',
+            sourceCol: 'rkClose',
+            windowSize: 5,
+          },
+        ]),
+      ).toThrow(TypeError);
+      // Stage 3 -> Stage 3 rejected
+      expect(() =>
+        computePanelFeatures(df, [
+          { kind: 'cs_zscore', alias: 'zClose', sourceCol: 'close' },
+          { kind: 'cs_rank', alias: 'rkZ', sourceCol: 'zClose' },
+        ]),
+      ).toThrow(TypeError);
+      // Unsupported kind rejected
+      expect(() =>
+        computePanelFeatures(df, [
+          { kind: 'unsupported_op' as never, alias: 'badKind' },
+        ]),
+      ).toThrow(TypeError);
     });
   });
 

@@ -32,10 +32,10 @@
 
 ## 2. SI-02：面板 Polars 算子补齐、三阶段依赖校验与 `< 1e-8` 零漂移基准单测
 
-- [ ] 2.1 扩展面板算子契约与常量：在 `libs/market-data/src/panel/panel-data.port.ts` 新增 `PanelAtrInitMode = 'ewm' | 'wilder_sma'`，为 `ema` 增加 `minPeriods?`，为 `atr` 增加 `initMode?` 与 `minPeriods?`，为 `rolling_std` 增加 `ddof?: 0 | 1`，并新增 `down_bar_max_volume`、`clv` 与 `shift` 三类 `PanelFeatureSpec`；在 `panel.constants.ts` 补齐 `PANEL_ATR_INIT_MODES`、`PANEL_FEATURE_KINDS`、`PANEL_INTERNAL_COLUMNS` 与 `PANEL_MASK_SENTINELS`（`NEUTRAL_CLV = 0.5` 等），并在 `libs/market-data/src/panel/index.ts` 统一导出。
-- [ ] 2.2 落地三阶段依赖分层校验与全部 SI-02 向量化算子：在 `libs/market-data/src/panel/panel-feature.engine.ts` 的 `validateFeatureSpecs` 与 `appendFeaturePipeline` 实现确定性 `base -> Stage 1 -> TR -> Stage 2a/2b/2c -> Stage 3a/3b` 依赖图（Stage 1 计算基础列 `ema`/`clv`/`listed_days`/`rolling_*`/`shift`；Stage 2 计算引用 Stage 1 派生别名的 `rolling_*`/`shift` 及 `atr(ewm/wilder_sma)`/`cyc`/`return_n`/`down_bar_max_volume`；Stage 3 计算跨截面的 `cs_rank`/`cs_zscore`），拦截非法跨层/前向引用（`TypeError`）、`rolling_std` `ddof === 0 && minPeriods !== undefined && minPeriods !== windowSize`（`RangeError`）、`atr(wilder_sma)` 显式 `minPeriods`（`RangeError`）及 `shift.periods < 1`（`RangeError`）；实现 `rolling_std(windowSize === 1) -> 0.0`、纯向量化 `atr(wilder_sma)`、先 `shift(1)` 后 `rollingMax` 的 `down_bar_max_volume` 与一字板保护 `clv`；同步在 `panel-feature.engine.spec.ts` 补齐全部 fail-closed 校验单测。
-- [ ] 2.3 新增 `libs/market-data/src/panel/panel-feature-parity.spec.ts` 零漂移对比基准单测：逐日对比 `atr(wilder_sma)` vs `@app/indicators` `computeAtrSeries`、`atr(ewm, minPeriods: 20)` 与 `ema(minPeriods: 10/12/20)` vs 独立 JS 递推、`cyc` vs `computeCycSeries`、`rolling_*`（含 `rolling_std` `ddof=0/1` 与 `windowSize=1`）vs `computeDualMaSeries`/`computeVolumeSeries`/`computeRollingStdSeries`/`computeBollingerBandsSeries`，断言所有有效位误差 `< 1e-8`、warmup 位严格 `=== null`（零 `NaN`/`Infinity`）、`down_bar_max_volume` 篡改第 `t` 根不改变第 `t` 根结果、`clv` 一字板返回 `0.5`、Stage 1 `shift(close, 1)` 接 Stage 2 `rolling_max` 无 `ColumnNotFoundError`，并内置 36 万行全套 SI-02 算子 `< 500ms` 性能用例。
-- [ ] 2.4 运行 SI-02 定向 Jest 套件并确认全部通过：
+- [x] 2.1 扩展面板算子契约与常量：在 `libs/market-data/src/panel/panel-data.port.ts` 新增 `PanelAtrInitMode = 'ewm' | 'wilder_sma'`，为 `ema` 增加 `minPeriods?`，为 `atr` 增加 `initMode?` 与 `minPeriods?`，为 `rolling_std` 增加 `ddof?: 0 | 1`，并新增 `down_bar_max_volume`、`clv` 与 `shift` 三类 `PanelFeatureSpec`；在 `panel.constants.ts` 补齐 `PANEL_ATR_INIT_MODES`、`PANEL_FEATURE_KINDS`、`PANEL_INTERNAL_COLUMNS` 与 `PANEL_MASK_SENTINELS`（`NEUTRAL_CLV = 0.5` 等），并在 `libs/market-data/src/panel/index.ts` 统一导出。
+- [x] 2.2 落地三阶段依赖分层校验与全部 SI-02 向量化算子：在 `libs/market-data/src/panel/panel-feature.engine.ts` 的 `validateFeatureSpecs` 与 `appendFeaturePipeline` 实现确定性 `base -> Stage 1 -> TR -> Stage 2a/2b/2c -> Stage 3a/3b` 依赖图（Stage 1 计算基础列 `ema`/`clv`/`listed_days`/`rolling_*`/`shift`；Stage 2 计算引用 Stage 1 派生别名的 `rolling_*`/`shift` 及 `atr(ewm/wilder_sma)`/`cyc`/`return_n`/`down_bar_max_volume`；Stage 3 计算跨截面的 `cs_rank`/`cs_zscore`），拦截非法跨层/前向引用（`TypeError`）、`rolling_std` `ddof === 0 && minPeriods !== undefined && minPeriods !== windowSize`（`RangeError`）、`atr(wilder_sma)` 显式 `minPeriods`（`RangeError`）及 `shift.periods < 1`（`RangeError`）；实现 `rolling_std(windowSize === 1) -> 0.0`、纯向量化 `atr(wilder_sma)`、先 `shift(1)` 后 `rollingMax` 的 `down_bar_max_volume` 与一字板保护 `clv`；同步在 `panel-feature.engine.spec.ts` 补齐全部 fail-closed 校验单测。
+- [x] 2.3 新增 `libs/market-data/src/panel/panel-feature-parity.spec.ts` 零漂移对比基准单测：逐日对比 `atr(wilder_sma)` vs `@app/indicators` `computeAtrSeries`、`atr(ewm, minPeriods: 20)` 与 `ema(minPeriods: 10/12/20)` vs 独立 JS 递推、`cyc` vs `computeCycSeries`、`rolling_*`（含 `rolling_std` `ddof=0/1` 与 `windowSize=1`）vs `computeDualMaSeries`/`computeVolumeSeries`/`computeRollingStdSeries`/`computeBollingerBandsSeries`，断言所有有效位误差 `< 1e-8`、warmup 位严格 `=== null`（零 `NaN`/`Infinity`）、`down_bar_max_volume` 篡改第 `t` 根不改变第 `t` 根结果、`clv` 一字板返回 `0.5`、Stage 1 `shift(close, 1)` 接 Stage 2 `rolling_max` 无 `ColumnNotFoundError`，并内置 36 万行全套 SI-02 算子 `< 500ms` 性能用例。
+- [x] 2.4 运行 SI-02 定向 Jest 套件并确认全部通过：
   ```bash
   pnpm exec jest --runInBand --watchman=false \
     libs/market-data/src/panel/panel-feature-parity.spec.ts \
@@ -48,20 +48,20 @@
 
 ## 3. 性能门禁、本机 Parquet 干跑与全量收口门禁
 
-- [ ] 3.1 运行 36 万行（150 ETF × 2,400 日）严格性能门禁（`< 500ms`）并确认通过：
+- [x] 3.1 运行 36 万行（150 ETF × 2,400 日）严格性能门禁（`< 500ms`）并确认通过：
   ```bash
   PANEL_STRICT_PERF_GATE=true pnpm exec jest --runInBand --watchman=false \
     libs/market-data/src/panel/panel-feature.engine.spec.ts \
     libs/market-data/src/panel/panel-feature-parity.spec.ts
   ```
-- [ ] 3.2 对本机真实 `~/股票数据/etf_basic_data.parquet` 执行零写库离线干跑核验，确认输出 `etf_basic_manifest.json` 覆盖 1,826 只标准场内 ETF（含 14 只 `530xxx.SH` 与 12 只 `551xxx.SH`、`nullListDateRows = 33`、`fallbackTrackingIndexRows = 1826`）：
+- [x] 3.2 对本机真实 `~/股票数据/etf_basic_data.parquet` 执行零写库离线干跑核验，确认输出 `etf_basic_manifest.json` 覆盖 1,826 只标准场内 ETF（含 14 只 `530xxx.SH` 与 12 只 `551xxx.SH`、`nullListDateRows = 33`、`fallbackTrackingIndexRows = 1826`）：
   ```bash
   pnpm data:etf-basic-import -- \
     --input ~/股票数据/etf_basic_data.parquet \
     --out-dir /tmp/mist-etf-basic-import \
     --dry-run --offline
   ```
-- [ ] 3.3 顺序执行全部 6 条全量收口门禁命令，确认全部零错误零回归通过（且 `mist-alpha-private/` 零改动）：
+- [x] 3.3 顺序执行全部 6 条全量收口门禁命令，确认全部零错误零回归通过（且 `mist-alpha-private/` 零改动）：
   ```bash
   pnpm run lint:check
   pnpm run typecheck

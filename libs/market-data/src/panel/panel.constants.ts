@@ -22,13 +22,18 @@ export const PANEL_INTERNAL_COLUMNS = Object.freeze({
   BASE_TRADABLE: '_baseTradable',
   ELIGIBLE_AMOUNT: '_eligibleAmount',
   TRACK_RANK: '_trackRank',
+  ROW_NUM: '_rowNum',
   PREV_CLOSE: '_prevClose',
   TR_12: '_tr12',
   TR_3: '_tr3',
   TRUE_RANGE: '_tr',
+  TRUE_RANGE_TALIB: '_trTalib',
+  TR_SMA: '_trSma',
+  TR_SEED: '_trSeed',
   EMA_AMOUNT: '_emaAmount',
   EMA_VOLUME: '_emaVolume',
   SHIFTED_CLOSE: '_shiftedClose',
+  SHIFTED_DOWN_VOL: '_shiftedDownVol',
   CS_MEAN: '_csMean',
   CS_STD: '_csStd',
 } as const);
@@ -108,6 +113,10 @@ export const PANEL_MASK_SENTINELS = Object.freeze({
   LIST_DATE_PATTERN: /^\d{4}-\d{2}-\d{2}$/,
   SHANGHAI_MIDNIGHT_SUFFIX: 'T00:00:00+08:00',
   ZERO_FLOAT: 0.0,
+  NEUTRAL_CLV: 0.5,
+  DEFAULT_EWM_MIN_PERIODS: 1,
+  DEFAULT_STD_DDOF: 1,
+  POPULATION_STD_DDOF: 0,
   ORDINAL_RANK_METHOD: 'ordinal',
   INTERNAL_COL_PREFIX: '_',
 } as const);
@@ -121,10 +130,18 @@ export const PANEL_FEATURE_KINDS = Object.freeze({
   ROLLING_MAX: 'rolling_max',
   ROLLING_MIN: 'rolling_min',
   ROLLING_SUM: 'rolling_sum',
+  DOWN_BAR_MAX_VOLUME: 'down_bar_max_volume',
+  CLV: 'clv',
+  SHIFT: 'shift',
   RETURN_N: 'return_n',
   LISTED_DAYS: 'listed_days',
   CS_RANK: 'cs_rank',
   CS_ZSCORE: 'cs_zscore',
+} as const);
+
+export const PANEL_ATR_INIT_MODES = Object.freeze({
+  EWM: 'ewm',
+  WILDER_SMA: 'wilder_sma',
 } as const);
 
 export const PANEL_SOURCE_KINDS = Object.freeze({

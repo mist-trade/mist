@@ -21,14 +21,23 @@ export type PanelFeatureSourceCol =
   | 'volume'
   | 'amount';
 
+export type PanelAtrInitMode = 'ewm' | 'wilder_sma';
+
 export type PanelFeatureSpec =
   | {
       readonly kind: 'ema';
       readonly alias: string;
       readonly sourceCol: PanelFeatureSourceCol;
       readonly period: number;
+      readonly minPeriods?: number;
     }
-  | { readonly kind: 'atr'; readonly alias: string; readonly period: number }
+  | {
+      readonly kind: 'atr';
+      readonly alias: string;
+      readonly period: number;
+      readonly initMode?: PanelAtrInitMode;
+      readonly minPeriods?: number;
+    }
   | { readonly kind: 'cyc'; readonly alias: string; readonly period: number }
   | {
       readonly kind: 'rolling_mean';
@@ -43,6 +52,7 @@ export type PanelFeatureSpec =
       readonly sourceCol: string;
       readonly windowSize: number;
       readonly minPeriods?: number;
+      readonly ddof?: 0 | 1;
     }
   | {
       readonly kind: 'rolling_max';
@@ -64,6 +74,22 @@ export type PanelFeatureSpec =
       readonly sourceCol: string;
       readonly windowSize: number;
       readonly minPeriods?: number;
+    }
+  | {
+      readonly kind: 'down_bar_max_volume';
+      readonly alias: string;
+      readonly windowSize: number;
+      readonly minPeriods?: number;
+    }
+  | {
+      readonly kind: 'clv';
+      readonly alias: string;
+    }
+  | {
+      readonly kind: 'shift';
+      readonly alias: string;
+      readonly sourceCol: string;
+      readonly periods: number;
     }
   | {
       readonly kind: 'return_n';

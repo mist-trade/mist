@@ -2,6 +2,7 @@ import { ASIA_SHANGHAI_TIMEZONE } from '@app/timezone';
 import { formatInTimeZone } from 'date-fns-tz';
 import pl from 'nodejs-polars';
 import {
+  PANEL_ATR_INIT_MODES,
   PANEL_BIT_PACKING,
   PANEL_COLUMNS,
   PANEL_FEATURE_KINDS,
@@ -235,15 +236,34 @@ function assertNonNegativeInt(value: number, label: string): void {
   }
 }
 
+function validateRollingWindowArgs(
+  kind: string,
+  alias: string,
+  windowSize: number,
+  minPeriods: number | undefined,
+): void {
+  assertPositiveInt(windowSize, `${kind}(${alias}).windowSize`);
+  if (minPeriods !== undefined) {
+    assertPositiveInt(minPeriods, `${kind}(${alias}).minPeriods`);
+    if (minPeriods > windowSize) {
+      throw new RangeError(
+        `${kind}(${alias}).minPeriods (${minPeriods}) exceeds windowSize (${windowSize})`,
+      );
+    }
+  }
+}
+
 function validateFeatureSpecs(
   features: readonly PanelFeatureSpec[],
   existingColumns: ReadonlySet<string>,
-): void {
+): ReadonlySet<string> {
   const seenAliases = new Set<string>();
-  const availableCols = new Set<string>([
+  const baseAvailableCols = new Set<string>([
     ...BASE_NUMERIC_COLUMNS,
     ...existingColumns,
   ]);
+  const stage1Aliases = new Set<string>();
+  const stage2Aliases = new Set<string>();
 
   for (const spec of features) {
     const alias = spec.alias.trim();
@@ -259,44 +279,140 @@ function validateFeatureSpecs(
 
     switch (spec.kind) {
       case PANEL_FEATURE_KINDS.EMA:
-      case PANEL_FEATURE_KINDS.ATR:
-      case PANEL_FEATURE_KINDS.CYC:
-      case PANEL_FEATURE_KINDS.RETURN_N:
         assertPositiveInt(spec.period, `${spec.kind}(${alias}).period`);
-        break;
-      case PANEL_FEATURE_KINDS.ROLLING_MEAN:
-      case PANEL_FEATURE_KINDS.ROLLING_STD:
-      case PANEL_FEATURE_KINDS.ROLLING_MAX:
-      case PANEL_FEATURE_KINDS.ROLLING_MIN:
-      case PANEL_FEATURE_KINDS.ROLLING_SUM:
-        assertPositiveInt(spec.windowSize, `${spec.kind}(${alias}).windowSize`);
         if (spec.minPeriods !== undefined) {
           assertPositiveInt(
             spec.minPeriods,
             `${spec.kind}(${alias}).minPeriods`,
           );
-          if (spec.minPeriods > spec.windowSize) {
+        }
+        if (!baseAvailableCols.has(spec.sourceCol)) {
+          throw new TypeError(
+            `Feature "${alias}" (${spec.kind}) references unknown or non-base sourceCol "${spec.sourceCol}"`,
+          );
+        }
+        stage1Aliases.add(alias);
+        break;
+      case PANEL_FEATURE_KINDS.LISTED_DAYS:
+      case PANEL_FEATURE_KINDS.CLV:
+        stage1Aliases.add(alias);
+        break;
+      case PANEL_FEATURE_KINDS.ATR: {
+        assertPositiveInt(spec.period, `${spec.kind}(${alias}).period`);
+        const initMode = spec.initMode ?? PANEL_ATR_INIT_MODES.EWM;
+        if (
+          initMode !== PANEL_ATR_INIT_MODES.EWM &&
+          initMode !== PANEL_ATR_INIT_MODES.WILDER_SMA
+        ) {
+          throw new TypeError(
+            `${spec.kind}(${alias}).initMode must be "${PANEL_ATR_INIT_MODES.EWM}" or "${PANEL_ATR_INIT_MODES.WILDER_SMA}", got "${String(spec.initMode)}"`,
+          );
+        }
+        if (initMode === PANEL_ATR_INIT_MODES.WILDER_SMA) {
+          if (spec.minPeriods !== undefined) {
             throw new RangeError(
-              `${spec.kind}(${alias}).minPeriods (${spec.minPeriods}) exceeds windowSize (${spec.windowSize})`,
+              `${spec.kind}(${alias}).minPeriods is not supported when initMode="${PANEL_ATR_INIT_MODES.WILDER_SMA}"`,
+            );
+          }
+        } else if (spec.minPeriods !== undefined) {
+          assertPositiveInt(
+            spec.minPeriods,
+            `${spec.kind}(${alias}).minPeriods`,
+          );
+        }
+        stage2Aliases.add(alias);
+        break;
+      }
+      case PANEL_FEATURE_KINDS.CYC:
+      case PANEL_FEATURE_KINDS.RETURN_N:
+        assertPositiveInt(spec.period, `${spec.kind}(${alias}).period`);
+        stage2Aliases.add(alias);
+        break;
+      case PANEL_FEATURE_KINDS.DOWN_BAR_MAX_VOLUME:
+        validateRollingWindowArgs(
+          spec.kind,
+          alias,
+          spec.windowSize,
+          spec.minPeriods,
+        );
+        stage2Aliases.add(alias);
+        break;
+      case PANEL_FEATURE_KINDS.ROLLING_MEAN:
+      case PANEL_FEATURE_KINDS.ROLLING_STD:
+      case PANEL_FEATURE_KINDS.ROLLING_MAX:
+      case PANEL_FEATURE_KINDS.ROLLING_MIN:
+      case PANEL_FEATURE_KINDS.ROLLING_SUM: {
+        validateRollingWindowArgs(
+          spec.kind,
+          alias,
+          spec.windowSize,
+          spec.minPeriods,
+        );
+        if (spec.kind === PANEL_FEATURE_KINDS.ROLLING_STD) {
+          const ddof = spec.ddof ?? PANEL_MASK_SENTINELS.DEFAULT_STD_DDOF;
+          if (
+            ddof !== PANEL_MASK_SENTINELS.POPULATION_STD_DDOF &&
+            ddof !== PANEL_MASK_SENTINELS.DEFAULT_STD_DDOF
+          ) {
+            throw new RangeError(
+              `${spec.kind}(${alias}).ddof must be 0 or 1, got ${String(spec.ddof)}`,
+            );
+          }
+          if (
+            ddof === PANEL_MASK_SENTINELS.POPULATION_STD_DDOF &&
+            spec.minPeriods !== undefined &&
+            spec.minPeriods !== spec.windowSize
+          ) {
+            throw new RangeError(
+              `${spec.kind}(${alias}) with ddof=0 requires minPeriods omitted or equal to windowSize (${spec.windowSize}), got ${spec.minPeriods}`,
             );
           }
         }
+        if (baseAvailableCols.has(spec.sourceCol)) {
+          stage1Aliases.add(alias);
+        } else if (stage1Aliases.has(spec.sourceCol)) {
+          stage2Aliases.add(alias);
+        } else {
+          throw new TypeError(
+            `Feature "${alias}" (${spec.kind}) references unknown or non-Stage-1 sourceCol "${spec.sourceCol}"`,
+          );
+        }
         break;
-      case PANEL_FEATURE_KINDS.LISTED_DAYS:
+      }
+      case PANEL_FEATURE_KINDS.SHIFT:
+        assertPositiveInt(spec.periods, `${spec.kind}(${alias}).periods`);
+        if (baseAvailableCols.has(spec.sourceCol)) {
+          stage1Aliases.add(alias);
+        } else if (stage1Aliases.has(spec.sourceCol)) {
+          stage2Aliases.add(alias);
+        } else {
+          throw new TypeError(
+            `Feature "${alias}" (${spec.kind}) references unknown or non-Stage-1 sourceCol "${spec.sourceCol}"`,
+          );
+        }
+        break;
       case PANEL_FEATURE_KINDS.CS_RANK:
       case PANEL_FEATURE_KINDS.CS_ZSCORE:
+        if (
+          !baseAvailableCols.has(spec.sourceCol) &&
+          !stage1Aliases.has(spec.sourceCol) &&
+          !stage2Aliases.has(spec.sourceCol)
+        ) {
+          throw new TypeError(
+            `Feature "${alias}" (${spec.kind}) references unknown or same-stage sourceCol "${spec.sourceCol}"`,
+          );
+        }
         break;
-    }
-
-    if ('sourceCol' in spec && !availableCols.has(spec.sourceCol)) {
-      throw new TypeError(
-        `Feature "${alias}" references unknown sourceCol "${spec.sourceCol}"`,
-      );
+      default:
+        throw new TypeError(
+          `Unsupported feature kind "${String((spec as { kind?: unknown }).kind)}"`,
+        );
     }
 
     seenAliases.add(alias);
-    availableCols.add(alias);
   }
+
+  return baseAvailableCols;
 }
 
 function buildRollingExpr(
@@ -319,9 +435,22 @@ function buildRollingExpr(
     case PANEL_FEATURE_KINDS.ROLLING_MEAN:
       rolled = colExpr.rollingMean({ windowSize: spec.windowSize, minPeriods });
       break;
-    case PANEL_FEATURE_KINDS.ROLLING_STD:
+    case PANEL_FEATURE_KINDS.ROLLING_STD: {
+      if (spec.windowSize === 1) {
+        return pl
+          .when(colExpr.isNotNull())
+          .then(pl.lit(PANEL_MASK_SENTINELS.ZERO_FLOAT))
+          .otherwise(pl.lit(null).cast(pl.Float64))
+          .alias(spec.alias);
+      }
       rolled = colExpr.rollingStd({ windowSize: spec.windowSize, minPeriods });
+      const ddof = spec.ddof ?? PANEL_MASK_SENTINELS.DEFAULT_STD_DDOF;
+      if (ddof === PANEL_MASK_SENTINELS.POPULATION_STD_DDOF) {
+        const besselScale = Math.sqrt((spec.windowSize - 1) / spec.windowSize);
+        rolled = rolled.mul(besselScale);
+      }
       break;
+    }
     case PANEL_FEATURE_KINDS.ROLLING_MAX:
       rolled = colExpr.rollingMax({ windowSize: spec.windowSize, minPeriods });
       break;
@@ -344,26 +473,38 @@ function appendFeaturePipeline(
     return initialLazy;
   }
 
-  validateFeatureSpecs(features, existingColumns);
+  const baseAvailableCols = validateFeatureSpecs(features, existingColumns);
+  const hasExistingRowNum = existingColumns.has(
+    PANEL_COLUMNS.LISTED_TRADING_DAYS,
+  );
 
   let ldf = initialLazy;
   const stage1Exprs: pl.Expr[] = [];
   const stage2Exprs: pl.Expr[] = [];
+  const wilderAtrExprs: pl.Expr[] = [];
   const stage3PrepExprs: pl.Expr[] = [];
   const stage3FinalExprs: pl.Expr[] = [];
 
-  let needsAtrBase = false;
+  let needsEwmAtr = false;
+  let needsWilderSmaAtr = false;
+  let needsShiftedDownVol = false;
   const cycPeriodsAdded = new Set<number>();
   const returnPeriodsAdded = new Set<number>();
+  const wilderSmaPeriodsAdded = new Set<number>();
+  const rowNumCol = hasExistingRowNum
+    ? PANEL_COLUMNS.LISTED_TRADING_DAYS
+    : PANEL_INTERNAL_COLUMNS.ROW_NUM;
 
   for (const spec of features) {
     switch (spec.kind) {
       case PANEL_FEATURE_KINDS.EMA: {
         const alpha = FEATURE_EMA_NUMERATOR / (spec.period + 1);
+        const minPeriods =
+          spec.minPeriods ?? PANEL_MASK_SENTINELS.DEFAULT_EWM_MIN_PERIODS;
         stage1Exprs.push(
           pl
             .col(spec.sourceCol)
-            .ewmMean({ alpha, adjust: false })
+            .ewmMean({ alpha, adjust: false, minPeriods })
             .over(PANEL_INTERNAL_COLUMNS.SEC_IDX)
             .alias(spec.alias),
         );
@@ -371,28 +512,77 @@ function appendFeaturePipeline(
       }
       case PANEL_FEATURE_KINDS.LISTED_DAYS:
         stage1Exprs.push(
+          (hasExistingRowNum
+            ? pl.col(PANEL_COLUMNS.LISTED_TRADING_DAYS)
+            : pl
+                .col(PANEL_COLUMNS.CLOSE)
+                .cumCount()
+                .over(PANEL_INTERNAL_COLUMNS.SEC_IDX)
+                .cast(pl.Int32)
+          ).alias(spec.alias),
+        );
+        break;
+      case PANEL_FEATURE_KINDS.CLV:
+        stage1Exprs.push(
           pl
-            .col(PANEL_COLUMNS.CLOSE)
-            .cumCount()
-            .over(PANEL_INTERNAL_COLUMNS.SEC_IDX)
-            .cast(pl.Int32)
+            .when(pl.col(PANEL_COLUMNS.HIGH).gt(pl.col(PANEL_COLUMNS.LOW)))
+            .then(
+              pl
+                .col(PANEL_COLUMNS.CLOSE)
+                .sub(pl.col(PANEL_COLUMNS.LOW))
+                .div(pl.col(PANEL_COLUMNS.HIGH).sub(pl.col(PANEL_COLUMNS.LOW))),
+            )
+            .otherwise(pl.lit(PANEL_MASK_SENTINELS.NEUTRAL_CLV))
             .alias(spec.alias),
         );
         break;
+      case PANEL_FEATURE_KINDS.SHIFT: {
+        const shiftExpr = pl
+          .col(spec.sourceCol)
+          .shift(spec.periods)
+          .over(PANEL_INTERNAL_COLUMNS.SEC_IDX)
+          .alias(spec.alias);
+        if (baseAvailableCols.has(spec.sourceCol)) {
+          stage1Exprs.push(shiftExpr);
+        } else {
+          stage2Exprs.push(shiftExpr);
+        }
+        break;
+      }
       case PANEL_FEATURE_KINDS.ROLLING_MEAN:
       case PANEL_FEATURE_KINDS.ROLLING_STD:
       case PANEL_FEATURE_KINDS.ROLLING_MAX:
       case PANEL_FEATURE_KINDS.ROLLING_MIN:
       case PANEL_FEATURE_KINDS.ROLLING_SUM:
-        if (
-          BASE_NUMERIC_COLUMNS.has(spec.sourceCol) ||
-          existingColumns.has(spec.sourceCol)
-        ) {
+        if (baseAvailableCols.has(spec.sourceCol)) {
           stage1Exprs.push(buildRollingExpr(spec));
         } else {
           stage2Exprs.push(buildRollingExpr(spec));
         }
         break;
+      case PANEL_FEATURE_KINDS.DOWN_BAR_MAX_VOLUME: {
+        if (!needsShiftedDownVol) {
+          needsShiftedDownVol = true;
+          stage1Exprs.push(
+            pl
+              .when(pl.col(PANEL_COLUMNS.CLOSE).lt(pl.col(PANEL_COLUMNS.OPEN)))
+              .then(pl.col(PANEL_COLUMNS.VOLUME))
+              .otherwise(pl.lit(PANEL_MASK_SENTINELS.ZERO_FLOAT))
+              .shift(1)
+              .over(PANEL_INTERNAL_COLUMNS.SEC_IDX)
+              .alias(PANEL_INTERNAL_COLUMNS.SHIFTED_DOWN_VOL),
+          );
+        }
+        const minPeriods = spec.minPeriods ?? spec.windowSize;
+        stage2Exprs.push(
+          pl
+            .col(PANEL_INTERNAL_COLUMNS.SHIFTED_DOWN_VOL)
+            .rollingMax({ windowSize: spec.windowSize, minPeriods })
+            .over(PANEL_INTERNAL_COLUMNS.SEC_IDX)
+            .alias(spec.alias),
+        );
+        break;
+      }
       case PANEL_FEATURE_KINDS.RETURN_N: {
         const shiftedCol = `${PANEL_INTERNAL_COLUMNS.SHIFTED_CLOSE}_${spec.period}`;
         if (!returnPeriodsAdded.has(spec.period)) {
@@ -419,16 +609,54 @@ function appendFeaturePipeline(
         );
         break;
       }
-      case PANEL_FEATURE_KINDS.ATR:
-        needsAtrBase = true;
-        stage2Exprs.push(
-          pl
-            .col(PANEL_INTERNAL_COLUMNS.TRUE_RANGE)
-            .ewmMean({ alpha: 1 / spec.period, adjust: false })
-            .over(PANEL_INTERNAL_COLUMNS.SEC_IDX)
-            .alias(spec.alias),
-        );
+      case PANEL_FEATURE_KINDS.ATR: {
+        const initMode = spec.initMode ?? PANEL_ATR_INIT_MODES.EWM;
+        if (initMode === PANEL_ATR_INIT_MODES.WILDER_SMA) {
+          needsWilderSmaAtr = true;
+          const trSmaCol = `${PANEL_INTERNAL_COLUMNS.TR_SMA}_${spec.period}`;
+          if (!wilderSmaPeriodsAdded.has(spec.period)) {
+            wilderSmaPeriodsAdded.add(spec.period);
+            stage2Exprs.push(
+              pl
+                .col(PANEL_INTERNAL_COLUMNS.TRUE_RANGE_TALIB)
+                .rollingMean({
+                  windowSize: spec.period,
+                  minPeriods: spec.period,
+                })
+                .over(PANEL_INTERNAL_COLUMNS.SEC_IDX)
+                .alias(trSmaCol),
+            );
+          }
+          const seedRowNum = spec.period + 1;
+          wilderAtrExprs.push(
+            pl
+              .when(pl.col(rowNumCol).lt(seedRowNum))
+              .then(pl.lit(null).cast(pl.Float64))
+              .when(pl.col(rowNumCol).eq(seedRowNum))
+              .then(pl.col(trSmaCol))
+              .otherwise(pl.col(PANEL_INTERNAL_COLUMNS.TRUE_RANGE_TALIB))
+              .ewmMean({
+                alpha: 1 / spec.period,
+                adjust: false,
+                minPeriods: PANEL_MASK_SENTINELS.DEFAULT_EWM_MIN_PERIODS,
+              })
+              .over(PANEL_INTERNAL_COLUMNS.SEC_IDX)
+              .alias(spec.alias),
+          );
+        } else {
+          needsEwmAtr = true;
+          const minPeriods =
+            spec.minPeriods ?? PANEL_MASK_SENTINELS.DEFAULT_EWM_MIN_PERIODS;
+          stage2Exprs.push(
+            pl
+              .col(PANEL_INTERNAL_COLUMNS.TRUE_RANGE)
+              .ewmMean({ alpha: 1 / spec.period, adjust: false, minPeriods })
+              .over(PANEL_INTERNAL_COLUMNS.SEC_IDX)
+              .alias(spec.alias),
+          );
+        }
         break;
+      }
       case PANEL_FEATURE_KINDS.CYC: {
         const emaAmtCol = `${PANEL_INTERNAL_COLUMNS.EMA_AMOUNT}_${spec.period}`;
         const emaVolCol = `${PANEL_INTERNAL_COLUMNS.EMA_VOLUME}_${spec.period}`;
@@ -503,6 +731,7 @@ function appendFeaturePipeline(
     }
   }
 
+  const needsAtrBase = needsEwmAtr || needsWilderSmaAtr;
   if (needsAtrBase) {
     stage1Exprs.push(
       pl
@@ -510,6 +739,16 @@ function appendFeaturePipeline(
         .shift(1)
         .over(PANEL_INTERNAL_COLUMNS.SEC_IDX)
         .alias(PANEL_INTERNAL_COLUMNS.PREV_CLOSE),
+    );
+  }
+  if (needsWilderSmaAtr && !hasExistingRowNum) {
+    stage1Exprs.push(
+      pl
+        .col(PANEL_COLUMNS.CLOSE)
+        .cumCount()
+        .over(PANEL_INTERNAL_COLUMNS.SEC_IDX)
+        .cast(pl.Int32)
+        .alias(PANEL_INTERNAL_COLUMNS.ROW_NUM),
     );
   }
 
@@ -521,29 +760,45 @@ function appendFeaturePipeline(
     const highMinusLow = pl
       .col(PANEL_COLUMNS.HIGH)
       .sub(pl.col(PANEL_COLUMNS.LOW));
-    ldf = ldf.withColumns(
+    const trueRangeTail = pl.maxHorizontal([
+      highMinusLow,
       pl
-        .when(pl.col(PANEL_INTERNAL_COLUMNS.PREV_CLOSE).isNull())
-        .then(highMinusLow)
-        .otherwise(
-          pl.maxHorizontal([
-            highMinusLow,
-            pl
-              .col(PANEL_COLUMNS.HIGH)
-              .sub(pl.col(PANEL_INTERNAL_COLUMNS.PREV_CLOSE))
-              .abs(),
-            pl
-              .col(PANEL_COLUMNS.LOW)
-              .sub(pl.col(PANEL_INTERNAL_COLUMNS.PREV_CLOSE))
-              .abs(),
-          ]),
-        )
-        .alias(PANEL_INTERNAL_COLUMNS.TRUE_RANGE),
-    );
+        .col(PANEL_COLUMNS.HIGH)
+        .sub(pl.col(PANEL_INTERNAL_COLUMNS.PREV_CLOSE))
+        .abs(),
+      pl
+        .col(PANEL_COLUMNS.LOW)
+        .sub(pl.col(PANEL_INTERNAL_COLUMNS.PREV_CLOSE))
+        .abs(),
+    ]);
+    const trExprs: pl.Expr[] = [];
+    if (needsEwmAtr) {
+      trExprs.push(
+        pl
+          .when(pl.col(PANEL_INTERNAL_COLUMNS.PREV_CLOSE).isNull())
+          .then(highMinusLow)
+          .otherwise(trueRangeTail)
+          .alias(PANEL_INTERNAL_COLUMNS.TRUE_RANGE),
+      );
+    }
+    if (needsWilderSmaAtr) {
+      trExprs.push(
+        pl
+          .when(pl.col(PANEL_INTERNAL_COLUMNS.PREV_CLOSE).isNull())
+          .then(pl.lit(null).cast(pl.Float64))
+          .otherwise(trueRangeTail)
+          .alias(PANEL_INTERNAL_COLUMNS.TRUE_RANGE_TALIB),
+      );
+    }
+    ldf = ldf.withColumns(...trExprs);
   }
 
   if (stage2Exprs.length > 0) {
     ldf = ldf.withColumns(...stage2Exprs);
+  }
+
+  if (wilderAtrExprs.length > 0) {
+    ldf = ldf.withColumns(...wilderAtrExprs);
   }
 
   if (stage3PrepExprs.length > 0) {
@@ -638,22 +893,25 @@ function buildMaskAuxArrays(
   options?: TradableMaskOptions,
   securityMetaByCode?: ReadonlyMap<string, PanelSecurityMetadata>,
 ): {
-  readonly listDateMs: BigInt64Array;
+  readonly listDateMs: BigInt64Array | null;
   readonly tsTrackKey: BigInt64Array | null;
   readonly assetClassAllowed: Uint8Array | null;
 } {
   const allowedAssetClassSet = resolveAllowedAssetClassSet(options);
   const rowCount = secIdx.length;
   const listDateMsBySec = new BigInt64Array(securityCodes.length);
+  let hasAnyListDate = false;
   const allowedBySec = allowedAssetClassSet
     ? new Uint8Array(securityCodes.length)
     : null;
   for (let i = 0; i < securityCodes.length; i += 1) {
     const meta = securityMetaByCode?.get(securityCodes[i]);
-    listDateMsBySec[i] =
-      meta?.listDate !== undefined
-        ? parseShanghaiMidnightMs(meta.listDate)
-        : PANEL_MASK_SENTINELS.NO_LIST_DATE_MS;
+    if (meta?.listDate !== undefined) {
+      hasAnyListDate = true;
+      listDateMsBySec[i] = parseShanghaiMidnightMs(meta.listDate);
+    } else {
+      listDateMsBySec[i] = PANEL_MASK_SENTINELS.NO_LIST_DATE_MS;
+    }
     if (allowedBySec && allowedAssetClassSet) {
       allowedBySec[i] =
         meta?.assetClass !== undefined &&
@@ -663,12 +921,17 @@ function buildMaskAuxArrays(
     }
   }
 
-  const listDateMs = new BigInt64Array(rowCount);
+  const listDateMs = hasAnyListDate ? new BigInt64Array(rowCount) : null;
   const assetClassAllowed = allowedBySec ? new Uint8Array(rowCount) : null;
-  for (let i = 0; i < rowCount; i += 1) {
-    listDateMs[i] = listDateMsBySec[secIdx[i]];
-    if (assetClassAllowed && allowedBySec) {
-      assetClassAllowed[i] = allowedBySec[secIdx[i]];
+  if (listDateMs || assetClassAllowed) {
+    for (let i = 0; i < rowCount; i += 1) {
+      const s = secIdx[i];
+      if (listDateMs) {
+        listDateMs[i] = listDateMsBySec[s];
+      }
+      if (assetClassAllowed && allowedBySec) {
+        assetClassAllowed[i] = allowedBySec[s];
+      }
     }
   }
 
@@ -677,10 +940,11 @@ function buildMaskAuxArrays(
     tsTrackKey = new BigInt64Array(rowCount);
     const { MS_PER_MINUTE, TRACK_KEY_MULTIPLIER } = PANEL_BIT_PACKING;
     const { trackIdxBySecIdx } = trackPlan;
+    const trackBigInts = Array.from(trackIdxBySecIdx, (v) => BigInt(v));
     for (let i = 0; i < rowCount; i += 1) {
       tsTrackKey[i] =
         (timestampMs[i] / MS_PER_MINUTE) * TRACK_KEY_MULTIPLIER +
-        BigInt(trackIdxBySecIdx[secIdx[i]]);
+        trackBigInts[secIdx[i]];
     }
   }
 
@@ -690,6 +954,7 @@ function buildMaskAuxArrays(
 function appendTradableMaskPipeline(
   ldf: pl.LazyDataFrame,
   hasExplicitTracks: boolean,
+  hasListDateCol: boolean,
   options?: TradableMaskOptions,
 ): pl.LazyDataFrame {
   const minListedTradingDays =
@@ -731,19 +996,23 @@ function appendTradableMaskPipeline(
       .alias(PANEL_COLUMNS.AVG_AMOUNT_20),
   );
 
-  const isListedExpr = pl
-    .when(pl.col(PANEL_INTERNAL_COLUMNS.LIST_DATE_MS).lt(0))
-    .then(pl.lit(true))
-    .otherwise(
-      pl
-        .col(PANEL_COLUMNS.TIMESTAMP_MS)
-        .gtEq(pl.col(PANEL_INTERNAL_COLUMNS.LIST_DATE_MS)),
-    );
-
-  let baseTradableExpr = isListedExpr
-    .and(pl.col(PANEL_COLUMNS.IS_SUSPENDED).not())
+  let baseTradableExpr = pl
+    .col(PANEL_COLUMNS.IS_SUSPENDED)
+    .not()
     .and(pl.col(PANEL_COLUMNS.LISTED_TRADING_DAYS).gtEq(minListedTradingDays))
     .and(pl.col(PANEL_COLUMNS.AVG_AMOUNT_20).gtEq(minAvgAmount));
+
+  if (hasListDateCol) {
+    const isListedExpr = pl
+      .when(pl.col(PANEL_INTERNAL_COLUMNS.LIST_DATE_MS).lt(0))
+      .then(pl.lit(true))
+      .otherwise(
+        pl
+          .col(PANEL_COLUMNS.TIMESTAMP_MS)
+          .gtEq(pl.col(PANEL_INTERNAL_COLUMNS.LIST_DATE_MS)),
+      );
+    baseTradableExpr = isListedExpr.and(baseTradableExpr);
+  }
 
   if (requirePositiveTurnover) {
     baseTradableExpr = baseTradableExpr
@@ -757,20 +1026,17 @@ function appendTradableMaskPipeline(
     );
   }
 
+  if (!hasExplicitTracks) {
+    return withStats.withColumns(
+      baseTradableExpr.fillNull(false).alias(PANEL_COLUMNS.TRADABLE_MASK),
+    );
+  }
+
   const withBase = withStats.withColumns(
     baseTradableExpr
       .fillNull(false)
       .alias(PANEL_INTERNAL_COLUMNS.BASE_TRADABLE),
   );
-
-  if (!hasExplicitTracks) {
-    return withBase.withColumns(
-      pl
-        .col(PANEL_INTERNAL_COLUMNS.BASE_TRADABLE)
-        .fillNull(false)
-        .alias(PANEL_COLUMNS.TRADABLE_MASK),
-    );
-  }
 
   return withBase
     .withColumns(
@@ -778,11 +1044,6 @@ function appendTradableMaskPipeline(
         .when(pl.col(PANEL_INTERNAL_COLUMNS.BASE_TRADABLE))
         .then(pl.col(PANEL_COLUMNS.AVG_AMOUNT_20))
         .otherwise(pl.lit(null).cast(pl.Float64))
-        .alias(PANEL_INTERNAL_COLUMNS.ELIGIBLE_AMOUNT),
-    )
-    .withColumns(
-      pl
-        .col(PANEL_INTERNAL_COLUMNS.ELIGIBLE_AMOUNT)
         .rank({
           method: PANEL_MASK_SENTINELS.ORDINAL_RANK_METHOD,
           descending: true,
@@ -864,6 +1125,47 @@ export function computePanelFeatures(
   return collectDroppingInternalColumns(ldf);
 }
 
+function attachMaskAuxColumns(
+  df: pl.DataFrame,
+  aux: {
+    readonly listDateMs: BigInt64Array | null;
+    readonly tsTrackKey: BigInt64Array | null;
+    readonly assetClassAllowed: Uint8Array | null;
+  },
+  rowCount: number,
+): pl.DataFrame {
+  const auxSeries: pl.Series[] = [];
+  if (aux.listDateMs !== null) {
+    auxSeries.push(
+      pl.Series(
+        PANEL_INTERNAL_COLUMNS.LIST_DATE_MS,
+        rowCount === 0 ? [] : aux.listDateMs,
+        pl.Int64,
+      ),
+    );
+  }
+  if (aux.tsTrackKey !== null) {
+    auxSeries.push(
+      pl.Series(
+        PANEL_INTERNAL_COLUMNS.TS_TRACK_KEY,
+        rowCount === 0 ? [] : aux.tsTrackKey,
+        pl.Int64,
+      ),
+    );
+  }
+  if (aux.assetClassAllowed !== null) {
+    auxSeries.push(
+      rowCount === 0
+        ? pl.Series(PANEL_INTERNAL_COLUMNS.ASSET_CLASS_ALLOWED, [], pl.Bool)
+        : typedSeries(
+            PANEL_INTERNAL_COLUMNS.ASSET_CLASS_ALLOWED,
+            aux.assetClassAllowed,
+          ).cast(pl.Bool),
+    );
+  }
+  return auxSeries.length > 0 ? df.withColumns(...auxSeries) : df;
+}
+
 /**
  * Computes the dynamic boolean `tradableMask` (listing age, suspension, turnover,
  * liquidity, and optional track-group ranking) and strips all internal `_`-prefixed columns.
@@ -889,36 +1191,15 @@ export function computeTradableMask(
     securityMetaByCode,
   );
 
-  const extraSeries: pl.Series[] = [
-    pl.Series(
-      PANEL_INTERNAL_COLUMNS.LIST_DATE_MS,
-      aux.listDateMs.length === 0 ? [] : aux.listDateMs,
-      pl.Int64,
-    ),
-  ];
-  if (aux.tsTrackKey !== null) {
-    extraSeries.push(
-      pl.Series(
-        PANEL_INTERNAL_COLUMNS.TS_TRACK_KEY,
-        aux.tsTrackKey.length === 0 ? [] : aux.tsTrackKey,
-        pl.Int64,
-      ),
-    );
-  }
-  if (aux.assetClassAllowed !== null) {
-    extraSeries.push(
-      aux.assetClassAllowed.length === 0
-        ? pl.Series(PANEL_INTERNAL_COLUMNS.ASSET_CLASS_ALLOWED, [], pl.Bool)
-        : typedSeries(
-            PANEL_INTERNAL_COLUMNS.ASSET_CLASS_ALLOWED,
-            aux.assetClassAllowed,
-          ).cast(pl.Bool),
-    );
-  }
-  const dfPrepared = dfWithSecIdx.withColumns(...extraSeries);
+  const dfPrepared = attachMaskAuxColumns(
+    dfWithSecIdx,
+    aux,
+    timestampMs.length,
+  );
   const ldf = appendTradableMaskPipeline(
     dfPrepared.lazy(),
     trackPlan.hasExplicitTracks,
+    aux.listDateMs !== null,
     options,
   );
   return collectDroppingInternalColumns(ldf);
@@ -1036,37 +1317,12 @@ export function materializePanelFrame(
   );
 
   const baseDf = buildPanelDataFrame(raw);
-  const auxSeries: pl.Series[] = [
-    pl.Series(
-      PANEL_INTERNAL_COLUMNS.LIST_DATE_MS,
-      raw.rowCount === 0 ? [] : aux.listDateMs,
-      pl.Int64,
-    ),
-  ];
-  if (aux.tsTrackKey !== null) {
-    auxSeries.push(
-      pl.Series(
-        PANEL_INTERNAL_COLUMNS.TS_TRACK_KEY,
-        raw.rowCount === 0 ? [] : aux.tsTrackKey,
-        pl.Int64,
-      ),
-    );
-  }
-  if (aux.assetClassAllowed !== null) {
-    auxSeries.push(
-      raw.rowCount === 0
-        ? pl.Series(PANEL_INTERNAL_COLUMNS.ASSET_CLASS_ALLOWED, [], pl.Bool)
-        : typedSeries(
-            PANEL_INTERNAL_COLUMNS.ASSET_CLASS_ALLOWED,
-            aux.assetClassAllowed,
-          ).cast(pl.Bool),
-    );
-  }
-  const dfWithAux = baseDf.withColumns(...auxSeries);
+  const dfWithAux = attachMaskAuxColumns(baseDf, aux, raw.rowCount);
 
   let ldf = appendTradableMaskPipeline(
     dfWithAux.lazy(),
     trackPlan.hasExplicitTracks,
+    aux.listDateMs !== null,
     tradableMask,
   );
   const featureBaseColumns = new Set<string>([
