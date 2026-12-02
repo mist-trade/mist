@@ -26,7 +26,7 @@ import {
   TdxDividendFactorItem,
 } from './types';
 import { DATASOURCE_HTTP_TIMEOUT_MS } from '../constants';
-import { saveBaseK } from '../k-save.helper';
+import { saveBaseK, upsertExtensionInBatches } from '../k-save.helper';
 import { normalizeTdxBarQuantity } from '../k-quantity-normalization';
 
 const TDX_BAR_FIELDS = [
@@ -44,6 +44,7 @@ const MARKET_TIME_ZONE = ASIA_SHANGHAI_TIMEZONE;
 
 // TypeORM .orUpdate() expects DATABASE column names, not entity property names.
 // These match the @Column name: values in KExtensionTdx.
+const TDX_EXTENSION_CONFLICT_COLUMNS = ['k_id'];
 const TDX_EXTENSION_UPSERT_COLUMNS = [
   'forward_factor',
   'vol_in_stock',
@@ -258,14 +259,13 @@ export class TdxSource implements ITdxSourceFetcher {
           priceToBookRatio: extension.priceToBookRatio,
         }));
 
-        await manager
-          .createQueryBuilder()
-          .insert()
-          .into(KExtensionTdx)
-          .values(extensionValues)
-          .orUpdate(TDX_EXTENSION_UPSERT_COLUMNS, ['k_id'])
-          .updateEntity(false)
-          .execute();
+        await upsertExtensionInBatches(
+          manager,
+          KExtensionTdx,
+          extensionValues,
+          TDX_EXTENSION_UPSERT_COLUMNS,
+          TDX_EXTENSION_CONFLICT_COLUMNS,
+        );
       }
     });
   }

@@ -19,7 +19,7 @@ describe('SyncCheckpointManager', () => {
     }
   });
 
-  it('initializes empty checkpoints and updates single checkpoint correctly', () => {
+  it('initializes empty checkpoints and updates single checkpoint asynchronously with flush()', async () => {
     const manager = new SyncCheckpointManager(testFile);
     expect(manager.getCheckpoint('tdx', '880003')).toBeNull();
 
@@ -29,13 +29,15 @@ describe('SyncCheckpointManager', () => {
     expect(cp?.verifiedUntil).toBe('2026-11-10');
     expect(cp?.symbol).toBe('880003');
 
+    await manager.flush();
+
     // Persistence check: read from disk with another manager instance
     const manager2 = new SyncCheckpointManager(testFile);
     const cp2 = manager2.getCheckpoint('tdx', '880003');
     expect(cp2?.verifiedUntil).toBe('2026-11-10');
   });
 
-  it('guarantees monotonic advance of verifiedUntil', () => {
+  it('guarantees monotonic advance of verifiedUntil and preserves order under rapid concurrent updates', async () => {
     const manager = new SyncCheckpointManager(testFile);
     manager.updateCheckpoint(1, '600000', 'qmt', '2026-11-10');
 
@@ -45,9 +47,21 @@ describe('SyncCheckpointManager', () => {
       '2026-11-10',
     );
 
-    // Monotonic advance succeeds
+    // Rapid sequential updates stay serialized and persist final state
+    manager.updateCheckpoint(1, '600000', 'qmt', '2026-11-11');
     manager.updateCheckpoint(1, '600000', 'qmt', '2026-11-12');
+    manager.updateCheckpoint(2, '000001', 'tdx', '2026-11-12');
     expect(manager.getCheckpoint('qmt', '600000')?.verifiedUntil).toBe(
+      '2026-11-12',
+    );
+
+    await manager.onModuleDestroy();
+
+    const manager2 = new SyncCheckpointManager(testFile);
+    expect(manager2.getCheckpoint('qmt', '600000')?.verifiedUntil).toBe(
+      '2026-11-12',
+    );
+    expect(manager2.getCheckpoint('tdx', '000001')?.verifiedUntil).toBe(
       '2026-11-12',
     );
   });
@@ -60,9 +74,15 @@ describe('SyncCheckpointManager', () => {
     const manager = moduleRef.get<SyncCheckpointManager>(SyncCheckpointManager);
     expect(manager).toBeDefined();
     expect(manager).toBeInstanceOf(SyncCheckpointManager);
+    await moduleRef.close();
   });
 
-  it('falls back to /tmp if primary path cannot be written', () => {
+  it('falls back to /tmp if primary path cannot be written', async () => {
+    const fallbackPath = path.resolve('/tmp', 'sync-checkpoints.json');
+    if (fs.existsSync(fallbackPath)) {
+      fs.unlinkSync(fallbackPath);
+    }
+
     const unwritablePath = '/root/non-existent-subpath/checkpoints.json';
     const manager = new SyncCheckpointManager(unwritablePath);
     manager.updateCheckpoint(2, '600519', 'tdx', '2026-11-16');
@@ -71,7 +91,13 @@ describe('SyncCheckpointManager', () => {
       '2026-11-16',
     );
 
-    const fallbackPath = path.resolve('/tmp', 'sync-checkpoints.json');
+    await manager.flush();
+    expect(fs.existsSync(fallbackPath)).toBe(true);
+    const manager2 = new SyncCheckpointManager(unwritablePath);
+    expect(manager2.getCheckpoint('tdx', '600519')?.verifiedUntil).toBe(
+      '2026-11-16',
+    );
+
     if (fs.existsSync(fallbackPath)) {
       fs.unlinkSync(fallbackPath);
     }

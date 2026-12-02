@@ -2,10 +2,13 @@ import { OoAlertDeliveryWorker } from './oo-alert-delivery.worker';
 import { buildInfraEnvelope } from './infra-alert.envelope';
 import { SEVERITY_BY_PREFIX } from './oo-alert.constants';
 
-function createWorker(channels = 'wechat') {
+function createWorker(
+  channels = 'wechat',
+  extraConfig: Record<string, string | undefined> = {},
+) {
   const config = {
     get: (key: string) =>
-      key === 'NOTIFICATION_CHANNELS' ? channels : undefined,
+      key === 'NOTIFICATION_CHANNELS' ? channels : extraConfig[key],
   };
   const wecom = { channel: 'WECHAT', send: jest.fn() };
   const feishu = {
@@ -85,6 +88,26 @@ describe('OoAlertDeliveryWorker', () => {
     wecom.send.mockResolvedValue({ status: 'permanent_failure', error: 'bad' });
     await worker.process({ data: JOB } as never);
     expect(counters.recordFailure).toHaveBeenCalledWith('WECHAT');
+  });
+
+  it('isolates channel failures via Promise.allSettled so Feishu and QQ still deliver before rethrowing', async () => {
+    const { worker, wecom, feishu, qq, counters } = createWorker('wechat,qq', {
+      OO_ALERT_FEISHU_WEBHOOK: 'https://open.feishu.cn/hook/test',
+    });
+    wecom.send.mockResolvedValue({
+      status: 'transient_failure',
+      error: 'wecom rate limited',
+    });
+    feishu.send.mockResolvedValue({ status: 'sent' });
+    qq.send.mockResolvedValue({ status: 'sent' });
+
+    await expect(worker.process({ data: JOB } as never)).rejects.toThrow(
+      'wecom rate limited',
+    );
+    expect(feishu.send).toHaveBeenCalledTimes(1);
+    expect(qq.send).toHaveBeenCalledTimes(1);
+    expect(counters.recordSent).toHaveBeenCalledWith('FEISHU');
+    expect(counters.recordSent).toHaveBeenCalledWith('QQ');
   });
 });
 

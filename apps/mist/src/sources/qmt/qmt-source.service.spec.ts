@@ -13,7 +13,11 @@ import {
 import { UtilsService } from '@app/utils';
 import { PeriodMappingService } from '../services';
 import { DATASOURCE_HTTP_TIMEOUT_MS } from '../constants';
-import { QMT_CANONICAL_DIVIDEND_TYPE, QmtSource } from './qmt-source.service';
+import {
+  QMT_CANONICAL_DIVIDEND_TYPE,
+  QMT_PRE_CLOSE_BATCH_SIZE,
+  QmtSource,
+} from './qmt-source.service';
 import { QmtResponse } from './types';
 import { createInsertBuilderMock } from '../testing/typeorm-mock-helpers';
 
@@ -708,6 +712,145 @@ describe('QmtSource', () => {
     });
   });
 
+  describe('fetchPreCloseBatch', () => {
+    const previousTradingDay = new Date('2026-08-24T00:00:00+08:00');
+    const targetDate = new Date('2026-08-25T09:00:00+08:00');
+
+    it('chunks 120 unique symbols into 50-symbol batches (50, 50, 20) and maps preClose', async () => {
+      expect(QMT_PRE_CLOSE_BATCH_SIZE).toBe(50);
+      const formatCodes = Array.from(
+        { length: 120 },
+        (_, idx) => `${String(600000 + idx)}.SH`,
+      );
+      mockAxiosPost.mockImplementation(
+        async (_path: string, body: { stock_list: string[] }) => {
+          const marketData: Record<string, unknown> = {};
+          for (const symbol of body.stock_list) {
+            marketData[symbol] = {
+              open: { '20260825': 10.0 },
+              high: { '20260825': 10.5 },
+              low: { '20260825': 9.8 },
+              close: { '20260825': 10.2 },
+              volume: { '20260825': '100' },
+              amount: { '20260825': '1020' },
+              stime: { '20260825': '20260825' },
+              preClose: { '20260825': 9.9 },
+            };
+          }
+          return {
+            data: {
+              ok: true,
+              provider: 'qmt',
+              data: { marketData },
+              meta: null,
+              error: null,
+            },
+          };
+        },
+      );
+
+      const results = await service.fetchPreCloseBatch({
+        formatCodes: [...formatCodes, formatCodes[0]],
+        previousTradingDay,
+        targetDate,
+      });
+
+      expect(mockAxiosPost).toHaveBeenCalledTimes(3);
+      expect(mockAxiosPost.mock.calls[0][1].stock_list).toHaveLength(50);
+      expect(mockAxiosPost.mock.calls[1][1].stock_list).toHaveLength(50);
+      expect(mockAxiosPost.mock.calls[2][1].stock_list).toHaveLength(20);
+      expect(results.size).toBe(120);
+      expect(results.get('600000.SH')).toEqual({ ok: true, preClose: 9.9 });
+      expect(results.get('600119.SH')).toEqual({ ok: true, preClose: 9.9 });
+    });
+
+    it('isolates per-symbol mapping failures without aborting remaining symbols in the batch', async () => {
+      mockAxiosPost.mockResolvedValueOnce({
+        data: {
+          ok: true,
+          provider: 'qmt',
+          data: {
+            marketData: {
+              '510300.SH': {
+                open: { '20260825': 3.8 },
+                high: { '20260825': 3.9 },
+                low: { '20260825': 3.7 },
+                close: { '20260825': 3.85 },
+                volume: { '20260825': '100' },
+                amount: { '20260825': '385' },
+                stime: { '20260825': '20260825' },
+                preClose: { '20260825': 3.82 },
+              },
+              '000001.SZ': {
+                open: { '20260825': 10.0 },
+                high: { '20260825': 10.5 },
+                low: { '20260825': 9.8 },
+                close: { '20260825': 'bad-price' },
+                volume: { '20260825': '100' },
+                amount: { '20260825': '1000' },
+                stime: { '20260825': '20260825' },
+              },
+            },
+          },
+          meta: null,
+          error: null,
+        },
+      });
+
+      const results = await service.fetchPreCloseBatch({
+        formatCodes: ['510300.SH', '000001.SZ', '300750.SZ'],
+        previousTradingDay,
+        targetDate,
+      });
+
+      expect(results.get('510300.SH')).toEqual({ ok: true, preClose: 3.82 });
+      expect(results.get('000001.SZ')).toEqual({
+        ok: false,
+        error: expect.stringContaining('QMT_INVALID_REQUIRED_OHLC'),
+      });
+      expect(results.get('300750.SZ')).toEqual({ ok: true, preClose: null });
+    });
+
+    it('isolates chunk transport failures so subsequent batches still execute', async () => {
+      mockAxiosPost
+        .mockRejectedValueOnce(new Error('chunk 1 timeout'))
+        .mockResolvedValueOnce({
+          data: {
+            ok: true,
+            provider: 'qmt',
+            data: {
+              marketData: {
+                '000002.SZ': {
+                  open: { '20260824': 8.0 },
+                  high: { '20260824': 8.2 },
+                  low: { '20260824': 7.9 },
+                  close: { '20260824': 8.1 },
+                  volume: { '20260824': '100' },
+                  amount: { '20260824': '810' },
+                  stime: { '20260824': '20260824' },
+                },
+              },
+            },
+            meta: null,
+            error: null,
+          },
+        });
+
+      const results = await service.fetchPreCloseBatch({
+        formatCodes: ['000001.SZ', '000002.SZ'],
+        previousTradingDay,
+        targetDate,
+        batchSize: 1,
+      });
+
+      expect(results.get('000001.SZ')).toEqual({
+        ok: false,
+        error: 'chunk 1 timeout',
+      });
+      expect(results.get('000002.SZ')).toEqual({ ok: true, preClose: 8.1 });
+    });
+  });
+
   describe('refreshHistoricalFrontRatio', () => {
     const security = { id: 10, code: '510300' } as Security;
 
@@ -737,7 +880,7 @@ describe('QmtSource', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
-    it('chunks Period.ONE_MIN into 90-day sequential windows and overwrites via saveK with front_ratio', async () => {
+    it('chunks Period.ONE_MIN into 30-day sequential windows and overwrites via saveK with front_ratio', async () => {
       const fetchSpy = jest
         .spyOn(service, 'fetchK')
         .mockResolvedValueOnce([
@@ -755,7 +898,7 @@ describe('QmtSource', () => {
         .mockResolvedValueOnce([])
         .mockResolvedValueOnce([
           {
-            timestamp: new Date('2025-07-10T10:00:00+08:00'),
+            timestamp: new Date('2025-03-10T10:00:00+08:00'),
             open: 3.7,
             high: 3.8,
             low: 3.6,
@@ -767,13 +910,13 @@ describe('QmtSource', () => {
         ]);
       const saveSpy = jest.spyOn(service, 'saveK').mockResolvedValue();
 
-      // 200 days span -> 90 + 90 + 20 = 3 windows
+      // 70 days span -> 30 + 30 + 10 = 3 windows
       const total = await service.refreshHistoricalFrontRatio({
         security,
         formatCode: '510300.SH',
         period: Period.ONE_MIN,
         startDate: new Date('2025-01-01T00:00:00+08:00'),
-        endDate: new Date('2025-07-20T00:00:00+08:00'),
+        endDate: new Date('2025-03-11T00:00:00+08:00'),
       });
 
       expect(total).toBe(2);
@@ -793,7 +936,7 @@ describe('QmtSource', () => {
       );
     });
 
-    it('chunks other intraday periods (e.g. FIVE_MIN) into 365-day windows', async () => {
+    it('chunks other intraday periods (e.g. FIVE_MIN) into 180-day windows', async () => {
       const fetchSpy = jest.spyOn(service, 'fetchK').mockResolvedValue([
         {
           timestamp: new Date('2025-01-02T09:35:00+08:00'),
@@ -808,7 +951,7 @@ describe('QmtSource', () => {
       ]);
       const saveSpy = jest.spyOn(service, 'saveK').mockResolvedValue();
 
-      // ~400 days -> 2 windows (365 + 35)
+      // ~400 days -> 3 windows (180 + 180 + 40)
       const total = await service.refreshHistoricalFrontRatio({
         security,
         formatCode: '510300.SH',
@@ -817,9 +960,9 @@ describe('QmtSource', () => {
         endDate: new Date('2026-02-05T00:00:00+08:00'),
       });
 
-      expect(total).toBe(2);
-      expect(fetchSpy).toHaveBeenCalledTimes(2);
-      expect(saveSpy).toHaveBeenCalledTimes(2);
+      expect(total).toBe(3);
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      expect(saveSpy).toHaveBeenCalledTimes(3);
     });
 
     it('fetches Period.DAY and longer periods in a single window with dividend_type=front_ratio', async () => {

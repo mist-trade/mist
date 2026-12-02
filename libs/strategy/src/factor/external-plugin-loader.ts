@@ -72,6 +72,10 @@ export class ExternalFactorPluginLoader {
   private static customPaths: string[] = [];
   private static disabled = false;
   private static isLoadingPlugins = false;
+  private static readonly entryFilesCache = new Map<
+    string,
+    readonly string[]
+  >();
 
   /**
    * 设置是否禁用外部插件加载（主要用于单元测试与基线隔离）
@@ -85,6 +89,7 @@ export class ExternalFactorPluginLoader {
    */
   public static setCustomPaths(paths: string[]): void {
     this.customPaths = [...paths];
+    this.entryFilesCache.clear();
   }
 
   /**
@@ -94,6 +99,7 @@ export class ExternalFactorPluginLoader {
     this.customPaths = [];
     this.disabled = false;
     this.isLoadingPlugins = false;
+    this.entryFilesCache.clear();
   }
 
   /**
@@ -245,9 +251,20 @@ export class ExternalFactorPluginLoader {
   }
 
   /**
-   * 解析候选路径中的入口文件列表
+   * 解析候选路径中的入口文件列表（按候选基路径进程级缓存）
    */
   private static resolveEntryFiles(basePath: string): string[] {
+    const cached = this.entryFilesCache.get(basePath);
+    if (cached !== undefined) {
+      return [...cached];
+    }
+
+    const discovered = this.discoverEntryFiles(basePath);
+    this.entryFilesCache.set(basePath, Object.freeze([...discovered]));
+    return discovered;
+  }
+
+  private static discoverEntryFiles(basePath: string): string[] {
     if (!fs.existsSync(basePath)) {
       return [];
     }

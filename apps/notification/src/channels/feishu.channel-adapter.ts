@@ -88,6 +88,13 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(timeoutMs),
       });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        return {
+          status: 'transient_failure',
+          error: `Feishu HTTP ${res.status}`,
+        };
+      }
       const json = (await res.json()) as FeishuWebhookResponse;
       const code =
         typeof json.StatusCode === 'number'

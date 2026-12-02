@@ -20,7 +20,7 @@ import {
   KFetchParams,
   QmtExtension,
 } from '../source-fetcher.interface';
-import { saveBaseK } from '../k-save.helper';
+import { saveBaseK, upsertExtensionInBatches } from '../k-save.helper';
 import { normalizeQmtVolume } from '../k-quantity-normalization';
 import { ASIA_SHANGHAI_TIMEZONE } from '@app/timezone';
 import {
@@ -33,9 +33,10 @@ import {
 
 const MARKET_TIME_ZONE = ASIA_SHANGHAI_TIMEZONE;
 export const QMT_CANONICAL_DIVIDEND_TYPE = 'front_ratio';
-const QMT_EXTENSION_SAVE_BATCH_SIZE = 500;
-const QMT_ONE_MIN_REFRESH_CHUNK_DAYS = 90;
-const QMT_INTRADAY_REFRESH_CHUNK_DAYS = 365;
+export const QMT_PRE_CLOSE_BATCH_SIZE = 50;
+const QMT_BARS_QUERY_PATH = '/v1/bars/query';
+const QMT_ONE_MIN_REFRESH_CHUNK_DAYS = 30;
+const QMT_INTRADAY_REFRESH_CHUNK_DAYS = 180;
 const QMT_DAY_DATE_PATTERN = 'yyyy-MM-dd';
 const MILLISECONDS_PER_DAY = 86_400_000;
 const QMT_EXTENSION_CONFLICT_COLUMNS = ['k_id'];
@@ -46,6 +47,17 @@ export interface QmtPreCloseQueryParams {
   readonly previousTradingDay: Date;
   readonly targetDate: Date;
 }
+
+export interface QmtPreCloseBatchQueryParams {
+  readonly formatCodes: readonly string[];
+  readonly previousTradingDay: Date;
+  readonly targetDate: Date;
+  readonly batchSize?: number;
+}
+
+export type QmtBatchPreCloseEntry =
+  | { readonly ok: true; readonly preClose: number | null }
+  | { readonly ok: false; readonly error: string };
 
 export interface QmtRefreshFrontRatioParams {
   readonly security: Security;
@@ -108,7 +120,7 @@ export class QmtSource implements ISourceFetcher<QmtResponse> {
 
     try {
       const response = await this.axios.post<QmtEnvelope<QmtBarsResponseData>>(
-        '/v1/bars/query',
+        QMT_BARS_QUERY_PATH,
         {
           fields: QMT_DEFAULT_FIELDS,
           stock_list: [formatCode],
@@ -191,27 +203,13 @@ export class QmtSource implements ISourceFetcher<QmtResponse> {
         settle: extension.settle,
       }));
 
-      for (
-        let offset = 0;
-        offset < extensionValues.length;
-        offset += QMT_EXTENSION_SAVE_BATCH_SIZE
-      ) {
-        const batch = extensionValues.slice(
-          offset,
-          offset + QMT_EXTENSION_SAVE_BATCH_SIZE,
-        );
-        await manager
-          .createQueryBuilder()
-          .insert()
-          .into(KExtensionQmt)
-          .values(batch)
-          .orUpdate(
-            QMT_EXTENSION_UPSERT_COLUMNS,
-            QMT_EXTENSION_CONFLICT_COLUMNS,
-          )
-          .updateEntity(false)
-          .execute();
-      }
+      await upsertExtensionInBatches(
+        manager,
+        KExtensionQmt,
+        extensionValues,
+        QMT_EXTENSION_UPSERT_COLUMNS,
+        QMT_EXTENSION_CONFLICT_COLUMNS,
+      );
     });
   }
 
@@ -235,6 +233,108 @@ export class QmtSource implements ISourceFetcher<QmtResponse> {
       QMT_DAY_DATE_PATTERN,
     );
 
+    return this.resolvePreCloseFromBars(bars, targetDateStr, prevDateStr);
+  }
+
+  async fetchPreCloseBatch(
+    params: QmtPreCloseBatchQueryParams,
+  ): Promise<Map<string, QmtBatchPreCloseEntry>> {
+    const results = new Map<string, QmtBatchPreCloseEntry>();
+    const uniqueCodes = Array.from(new Set(params.formatCodes));
+    if (uniqueCodes.length === 0) {
+      return results;
+    }
+
+    const batchSize = Math.max(1, params.batchSize ?? QMT_PRE_CLOSE_BATCH_SIZE);
+    const nativePeriod = this.periodMappingService.toSourceFormat(
+      Period.DAY,
+      DataSource.QMT,
+    );
+    const startTime = this.formatRequestTime(
+      params.previousTradingDay,
+      Period.DAY,
+    );
+    const endTime = this.formatRequestTime(params.targetDate, Period.DAY);
+    const targetDateStr = formatInTimeZone(
+      params.targetDate,
+      MARKET_TIME_ZONE,
+      QMT_DAY_DATE_PATTERN,
+    );
+    const prevDateStr = formatInTimeZone(
+      params.previousTradingDay,
+      MARKET_TIME_ZONE,
+      QMT_DAY_DATE_PATTERN,
+    );
+
+    for (let offset = 0; offset < uniqueCodes.length; offset += batchSize) {
+      const chunk = uniqueCodes.slice(offset, offset + batchSize);
+      try {
+        const response = await this.axios.post<
+          QmtEnvelope<QmtBarsResponseData>
+        >(QMT_BARS_QUERY_PATH, {
+          fields: QMT_DEFAULT_FIELDS,
+          stock_list: chunk,
+          period: nativePeriod,
+          start_time: startTime,
+          end_time: endTime,
+          count: -1,
+          dividend_type: QMT_CANONICAL_DIVIDEND_TYPE,
+          fill_data: false,
+          include_raw: false,
+        });
+        const envelope = response.data;
+        if (!envelope?.ok) {
+          this.throwEnvelopeError(envelope, 'QMT batch pre-close query failed');
+        }
+        const marketData = envelope.data?.marketData;
+        if (!marketData) {
+          throw new HttpException(
+            'Invalid normalized QMT bars response',
+            HttpStatus.BAD_GATEWAY,
+          );
+        }
+
+        for (const formatCode of chunk) {
+          const symbolData = marketData[formatCode];
+          if (!symbolData) {
+            results.set(formatCode, { ok: true, preClose: null });
+            continue;
+          }
+          try {
+            const bars = this.mapSymbolMarketData(
+              formatCode,
+              symbolData,
+              Period.DAY,
+            );
+            const preClose = this.resolvePreCloseFromBars(
+              bars,
+              targetDateStr,
+              prevDateStr,
+            );
+            results.set(formatCode, { ok: true, preClose });
+          } catch (symbolError) {
+            results.set(formatCode, {
+              ok: false,
+              error: toErrorMessage(symbolError),
+            });
+          }
+        }
+      } catch (chunkError) {
+        const message = toErrorMessage(chunkError);
+        for (const formatCode of chunk) {
+          results.set(formatCode, { ok: false, error: message });
+        }
+      }
+    }
+
+    return results;
+  }
+
+  private resolvePreCloseFromBars(
+    bars: readonly QmtResponse[],
+    targetDateStr: string,
+    prevDateStr: string,
+  ): number | null {
     const todayBar = bars.find(
       (bar) =>
         formatInTimeZone(

@@ -88,12 +88,20 @@ export class OoAlertDeliveryWorker extends WorkerHost {
   }
 
   private async dispatch(envelope: ChannelMessage): Promise<void> {
-    await this.sendChannel(this.wecom, envelope);
-    if (this.feishuConfigured) {
-      await this.sendChannel(this.feishu, envelope);
-    }
-    if (this.qqEnabled) {
-      await this.sendChannel(this.qq, envelope);
+    const targets: ChannelAdapter[] = [
+      this.wecom,
+      ...(this.feishuConfigured ? [this.feishu] : []),
+      ...(this.qqEnabled ? [this.qq] : []),
+    ];
+    const outcomes = await Promise.allSettled(
+      targets.map((adapter) => this.sendChannel(adapter, envelope)),
+    );
+    const rejected = outcomes.find(
+      (outcome): outcome is PromiseRejectedResult =>
+        outcome.status === 'rejected',
+    );
+    if (rejected) {
+      throw rejected.reason;
     }
   }
 

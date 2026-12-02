@@ -398,6 +398,60 @@ describe('TdxSource', () => {
       expect(extensionCreateCall?.[1]).not.toHaveProperty('backwardFactor', 0);
       expect(extensionCreateCall?.[1]).not.toHaveProperty('volumeRatio', 0);
     });
+
+    it('chunks KExtensionTdx upserts at 500 rows', async () => {
+      const totalRows = 501;
+      const baseMs = Date.parse('2026-07-03T09:30:00+08:00');
+      const data: TdxResponse[] = Array.from(
+        { length: totalRows },
+        (_, idx) => ({
+          timestamp: new Date(baseMs + idx * 60_000),
+          open: 10,
+          high: 11,
+          low: 9,
+          close: 10.5,
+          volume: '100',
+          amount: '1050',
+          extensions: {
+            forwardFactor: 0.75,
+          },
+        }),
+      );
+      const security = { id: 1, code: '000001' } as Security;
+      const kInsertBuilder = createInsertBuilderMock();
+      const extensionInsertBuilder = createInsertBuilderMock();
+      const manager = {
+        create: jest.fn((entity, payload) => ({ entity, ...payload })),
+        find: jest.fn((entity, options) => {
+          if (entity === K) {
+            const timestamps: Date[] = options?.where?.timestamp?.value ?? [];
+            return Promise.resolve(
+              timestamps.map((ts, idx) => ({ id: idx + 1, timestamp: ts })),
+            );
+          }
+          return Promise.resolve([]);
+        }),
+        createQueryBuilder: jest.fn(() => {
+          if (manager.createQueryBuilder.mock.calls.length <= 2) {
+            return kInsertBuilder;
+          }
+          return extensionInsertBuilder;
+        }),
+      };
+      mockTypeOrmDataSource.transaction.mockImplementation(
+        async (...args: any[]) => {
+          const callback = args.find((arg) => typeof arg === 'function');
+          return callback(manager as any);
+        },
+      );
+
+      await service.saveK(data, security, Period.ONE_MIN);
+
+      expect(kInsertBuilder.execute).toHaveBeenCalledTimes(2);
+      expect(extensionInsertBuilder.execute).toHaveBeenCalledTimes(2);
+      expect(extensionInsertBuilder.values.mock.calls[0][0]).toHaveLength(500);
+      expect(extensionInsertBuilder.values.mock.calls[1][0]).toHaveLength(1);
+    });
   });
 
   describe('fetchDividFactors', () => {

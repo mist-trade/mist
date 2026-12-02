@@ -5,6 +5,7 @@ export const DEFAULT_SUBSCRIPTION_CONTROL_TIMEOUT_MS = 10000;
 export const WS_MAX_PAYLOAD_BYTES = 1_048_576;
 export const WS_PER_MESSAGE_DEFLATE = false;
 export const REALTIME_DEBUG_NATIVE_KEYS_LIMIT = 20;
+export const EXTENSION_SAVE_BATCH_SIZE = 500;
 export const DEFAULT_QMT_BASE_URL = 'http://127.0.0.1:9002';
 export const DEFAULT_TDX_BASE_URL = 'http://127.0.0.1:9001';
 export const DEFAULT_QMT_WS_CLIENT_ID = 'mist-backend-qmt-realtime';

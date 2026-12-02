@@ -72,6 +72,13 @@ export class QqChannelAdapter implements ChannelAdapter {
         body,
         signal: AbortSignal.timeout(timeoutMs),
       });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        return {
+          status: 'transient_failure',
+          error: `QQ HTTP ${res.status}`,
+        };
+      }
       const json = (await res.json()) as OneBotSendMsgResponse;
       if (json.status === 'ok' || json.retcode === 0) {
         const messageId = json.data?.message_id;

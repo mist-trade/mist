@@ -1,7 +1,9 @@
 import { Decimal8 } from '@app/decimal';
 import { DataSource, K, Period, Security } from '@app/shared-data';
 import { isValidDate } from '@app/utils';
-import { EntityManager, In } from 'typeorm';
+import { EntityManager, EntityTarget, In, ObjectLiteral } from 'typeorm';
+import type { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity';
+import { EXTENSION_SAVE_BATCH_SIZE } from './constants';
 
 export const K_SAVE_BATCH_SIZE = 500;
 
@@ -129,4 +131,25 @@ export async function saveBaseK(
 function assertCanonicalQuantity(value: string | null): string | null {
   if (value === null) return null;
   return Decimal8.parseCanonical(value).formatCanonical();
+}
+
+export async function upsertExtensionInBatches<T extends ObjectLiteral>(
+  manager: EntityManager,
+  entity: EntityTarget<T>,
+  rows: readonly QueryDeepPartialEntity<T>[],
+  upsertColumns: string[],
+  conflictColumns: string[],
+  batchSize = EXTENSION_SAVE_BATCH_SIZE,
+): Promise<void> {
+  for (let offset = 0; offset < rows.length; offset += batchSize) {
+    const batch = rows.slice(offset, offset + batchSize);
+    await manager
+      .createQueryBuilder()
+      .insert()
+      .into(entity)
+      .values(batch as QueryDeepPartialEntity<T>[])
+      .orUpdate(upsertColumns, conflictColumns)
+      .updateEntity(false)
+      .execute();
+  }
 }

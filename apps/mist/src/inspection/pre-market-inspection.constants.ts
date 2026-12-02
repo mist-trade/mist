@@ -4,6 +4,7 @@
 
 export const PRE_MARKET_INSPECTION_CONFIG = Object.freeze({
   DEFAULT_PROBE_TIMEOUT_MS: 5_000,
+  FEISHU_WEBHOOK_TIMEOUT_MS: 10_000,
   DEFAULT_TDX_BASE_URL: 'http://tdx-datasource:9001',
   DEFAULT_QMT_BASE_URL: 'http://qmt-datasource:9002',
   DEFAULT_SIGNAL_HEALTH_URL: 'http://signal:8010/health',
@@ -28,6 +29,8 @@ export const DIVIDEND_INSPECTION_CONFIG = Object.freeze({
   PERCENT_MULTIPLIER: 100,
   PERCENT_DECIMALS: 2,
   PRICE_DECIMALS: 4,
+  PRE_CLOSE_BATCH_SIZE: 50,
+  REFRESH_CONCURRENCY: 2,
 } as const);
 
 export const DIVIDEND_INSPECTION_STATUS = Object.freeze({

@@ -37,20 +37,20 @@
 
 ## 6. [Batch 2] P1-1：消除 `mist-datasource` N+1 HTTP/SQL 循环、连接池/载荷防护与扩展表分批写入
 
-- [ ] 6.1 在 `libs/utils/src/utils.service.ts` 保持 `import axios, { AxiosInstance } from 'axios';` 独占行不变（满足 `ci:contracts`），配置共享 `http.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 8, keepAliveMsecs: 1000 })`、`maxContentLength`/`maxBodyLength`（20 MB），并为幂等 `/v1/bars/query` 补齐最多 1 次 `ECONNRESET`/`EPIPE` 重试拦截器；更新 `libs/utils/src/utils.service.spec.ts` 覆盖连接池、载荷上限、1 次重试与非幂等路径不重试，跑通 `pnpm exec jest --runInBand --watchman=false libs/utils/src/utils.service.spec.ts && pnpm run ci:contracts`。
-- [ ] 6.2 在 `apps/mist/src/sources/qmt/qmt-source.service.ts` 新增 `fetchPreCloseBatch`（50 标的/批、复用 `/v1/bars/query` `stock_list` 契约与单标的异常隔离）并收紧日内 `refreshHistoricalFrontRatio` 窗口（`1m` 为 30 天、其他日内周期为 180 天）；在 `apps/mist/src/sources/constants.ts` 抽出 `EXTENSION_SAVE_BATCH_SIZE = 500`，使 `tdx-source.service.ts` 与 `east-money-source.service.ts` 扩展表 upsert 按 500 行分批；更新 `qmt-source.service.spec.ts`、`tdx-source.service.spec.ts`、`east-money-source.service.spec.ts` 并跑通 `pnpm exec jest --runInBand --watchman=false apps/mist/src/sources/qmt/qmt-source.service.spec.ts apps/mist/src/sources/tdx/tdx-source.service.spec.ts apps/mist/src/sources/east-money/east-money-source.service.spec.ts`。
-- [ ] 6.3 在 `apps/mist/src/inspection/pre-market-inspection.constants.ts` 与 `pre-market-inspection.service.ts` 重构 `runDividendCheck`（MySQL 批量查最新前收盘价 + `fetchPreCloseBatch` 50 标的/批 + 除权回补并发限流为 2 + 单标的失败隔离），在 `runInspection` 内将 TDX/QMT/Signal `/health` 探测去重为各 1 次，在 `postFeishuPost` 补齐 `AbortSignal.timeout(10_000)` 与非 2xx 分支 `res.body?.cancel()` 释放流；更新 `pre-market-inspection.service.spec.ts` 断言 `/health` 仅各调 1 次、批量查询与并发上限为 2，跑通 `pnpm exec jest --runInBand --watchman=false apps/mist/src/inspection/`。
+- [x] 6.1 在 `libs/utils/src/utils.service.ts` 保持 `import axios, { AxiosInstance } from 'axios';` 独占行不变（满足 `ci:contracts`），配置共享 `http.Agent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 8, keepAliveMsecs: 1000 })`、`maxContentLength`/`maxBodyLength`（20 MB），并为幂等 `/v1/bars/query` 补齐最多 1 次 `ECONNRESET`/`EPIPE` 重试拦截器；更新 `libs/utils/src/utils.service.spec.ts` 覆盖连接池、载荷上限、1 次重试与非幂等路径不重试，跑通 `pnpm exec jest --runInBand --watchman=false libs/utils/src/utils.service.spec.ts && pnpm run ci:contracts`。
+- [x] 6.2 在 `apps/mist/src/sources/qmt/qmt-source.service.ts` 新增 `fetchPreCloseBatch`（50 标的/批、复用 `/v1/bars/query` `stock_list` 契约与单标的异常隔离）并收紧日内 `refreshHistoricalFrontRatio` 窗口（`1m` 为 30 天、其他日内周期为 180 天）；在 `apps/mist/src/sources/constants.ts` 抽出 `EXTENSION_SAVE_BATCH_SIZE = 500`，使 `tdx-source.service.ts` 与 `east-money-source.service.ts` 扩展表 upsert 按 500 行分批；更新 `qmt-source.service.spec.ts`、`tdx-source.service.spec.ts`、`east-money-source.service.spec.ts` 并跑通 `pnpm exec jest --runInBand --watchman=false apps/mist/src/sources/qmt/qmt-source.service.spec.ts apps/mist/src/sources/tdx/tdx-source.service.spec.ts apps/mist/src/sources/east-money/east-money-source.service.spec.ts`。
+- [x] 6.3 在 `apps/mist/src/inspection/pre-market-inspection.constants.ts` 与 `pre-market-inspection.service.ts` 重构 `runDividendCheck`（MySQL 批量查最新前收盘价 + `fetchPreCloseBatch` 50 标的/批 + 除权回补并发限流为 2 + 单标的失败隔离），在 `runInspection` 内将 TDX/QMT/Signal `/health` 探测去重为各 1 次，在 `postFeishuPost` 补齐 `AbortSignal.timeout(10_000)` 与非 2xx 分支 `res.body?.cancel()` 释放流；更新 `pre-market-inspection.service.spec.ts` 断言 `/health` 仅各调 1 次、批量查询与并发上限为 2，跑通 `pnpm exec jest --runInBand --watchman=false apps/mist/src/inspection/`。
 
 ## 7. [Batch 2] P1-3：整月交易日缓存、异步原子 Checkpoint、插件扫描缓存与告警通道隔离
 
-- [ ] 7.1 在 `libs/timezone/src/timezone.service.ts` 将 SZSE 月度响应全月一次写入 24h TTL 缓存，并按 `yearMonth` 增加 `inFlightMonthQueries` 单飞去重；在 `libs/timezone/src/timezone.service.spec.ts` 补齐同月多日单次请求、并发同月单飞去重与 `clearTradingDayCache` 清空断言并跑通 `pnpm exec jest --runInBand --watchman=false libs/timezone/src/`。
-- [ ] 7.2 在 `apps/mist/src/collector/helpers/sync-checkpoint.manager.ts` 改为异步 `fs.promises.writeFile` + 唯一临时后缀 `.tmp.${process.pid}.${nonce}` + 原子 `fs.promises.rename` + 串行写队列，暴露 `flush(): Promise<void>` 并实现 `OnModuleDestroy`；更新 `sync-checkpoint.manager.spec.ts`（覆盖并发写入保序、`flush()` 落盘与 `/tmp` 回退）并跑通 `pnpm exec jest --runInBand --watchman=false apps/mist/src/collector/`。
-- [ ] 7.3 在 `libs/strategy/src/factor/external-plugin-loader.ts` 为 `resolveEntryFiles()` 增加进程级 `entryFilesCache`（在 `setCustomPaths` 与 `resetConfiguration` 时失效）；在 `external-plugin-loader.spec.ts` 补齐重复调用零重复 `readdirSync` 与配置重置失效断言并跑通 `pnpm exec jest --runInBand --watchman=false libs/strategy/src/factor/external-plugin-loader.spec.ts libs/strategy/src/factor/external-isolation.guard.spec.ts`。
-- [ ] 7.4 在 `apps/notification/src/oo-alert/oo-alert-delivery.worker.ts` 将 `dispatch()` 改为 `Promise.allSettled` 实现通道隔离（单通道瞬态失败不阻断其余通道，全部 settle 后再抛错触发 BullMQ 重试）；在 `apps/notification/src/channels/{wechat,feishu,qq}.channel-adapter.ts` 的 `res.json()` 前校验 `res.ok` 并在非 2xx 时取消响应体返回 `transient_failure`；同步更新 `oo-alert-delivery.worker.spec.ts` 与 3 个 `*.channel-adapter.spec.ts`（补齐 mock `ok: true, status: 200` 及 HTTP 502 非 JSON 回归用例），跑通 `pnpm exec jest --runInBand --watchman=false apps/notification/src/`。
+- [x] 7.1 在 `libs/timezone/src/timezone.service.ts` 将 SZSE 月度响应全月一次写入 24h TTL 缓存，并按 `yearMonth` 增加 `inFlightMonthQueries` 单飞去重；在 `libs/timezone/src/timezone.service.spec.ts` 补齐同月多日单次请求、并发同月单飞去重与 `clearTradingDayCache` 清空断言并跑通 `pnpm exec jest --runInBand --watchman=false libs/timezone/src/`。
+- [x] 7.2 在 `apps/mist/src/collector/helpers/sync-checkpoint.manager.ts` 改为异步 `fs.promises.writeFile` + 唯一临时后缀 `.tmp.${process.pid}.${nonce}` + 原子 `fs.promises.rename` + 串行写队列，暴露 `flush(): Promise<void>` 并实现 `OnModuleDestroy`；更新 `sync-checkpoint.manager.spec.ts`（覆盖并发写入保序、`flush()` 落盘与 `/tmp` 回退）并跑通 `pnpm exec jest --runInBand --watchman=false apps/mist/src/collector/`。
+- [x] 7.3 在 `libs/strategy/src/factor/external-plugin-loader.ts` 为 `resolveEntryFiles()` 增加进程级 `entryFilesCache`（在 `setCustomPaths` 与 `resetConfiguration` 时失效）；在 `external-plugin-loader.spec.ts` 补齐重复调用零重复 `readdirSync` 与配置重置失效断言并跑通 `pnpm exec jest --runInBand --watchman=false libs/strategy/src/factor/external-plugin-loader.spec.ts libs/strategy/src/factor/external-isolation.guard.spec.ts`。
+- [x] 7.4 在 `apps/notification/src/oo-alert/oo-alert-delivery.worker.ts` 将 `dispatch()` 改为 `Promise.allSettled` 实现通道隔离（单通道瞬态失败不阻断其余通道，全部 settle 后再抛错触发 BullMQ 重试）；在 `apps/notification/src/channels/{wechat,feishu,qq}.channel-adapter.ts` 的 `res.json()` 前校验 `res.ok` 并在非 2xx 时取消响应体返回 `transient_failure`；同步更新 `oo-alert-delivery.worker.spec.ts` 与 3 个 `*.channel-adapter.spec.ts`（补齐 mock `ok: true, status: 200` 及 HTTP 502 非 JSON 回归用例），跑通 `pnpm exec jest --runInBand --watchman=false apps/notification/src/`。
 
 ## 8. [Batch 2] 全仓最终门禁、三链路同构与回归验真
 
-- [ ] 8.1 顺序执行全仓静态类型、代码风格、魔数门禁、跨仓契约、三链路同构与完整单测覆盖率门禁，确认全部 26 个 `*.guard.spec.ts` 零放宽全绿、`mist-alpha-private/` 零变更，并在具备本地对账环境时执行 `pnpm run test:parity`：
+- [x] 8.1 顺序执行全仓静态类型、代码风格、魔数门禁、跨仓契约、三链路同构与完整单测覆盖率门禁，确认全部 26 个 `*.guard.spec.ts` 零放宽全绿、`mist-alpha-private/` 零变更，并在具备本地对账环境时执行 `pnpm run test:parity`：
   ```bash
   pnpm run typecheck
   pnpm run lint:check
@@ -60,7 +60,7 @@
   pnpm run test:ci
   pnpm run test:coverage
   ```
-- [ ] 8.2 执行最终微基准复核与 `git diff --stat` 审计，确认无多余变更、无已退役评分词项、全部 OpenSpec 验收条目勾选闭环。
+- [x] 8.2 执行最终微基准复核与 `git diff --stat` 审计，确认无多余变更、无已退役评分词项、全部 OpenSpec 验收条目勾选闭环。
 
 ## Workflow follow-up
 

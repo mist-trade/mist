@@ -654,5 +654,55 @@ describe('EastMoneySource', () => {
       );
       expect(mockExtensionInsertBuilder.execute).not.toHaveBeenCalled();
     });
+
+    it('chunks KExtensionEf upserts at 500 rows', async () => {
+      const totalRows = 501;
+      const baseMs = Date.parse('2024-01-01T09:30:00+08:00');
+      const mockData: KData[] = Array.from({ length: totalRows }, (_, idx) => ({
+        timestamp: new Date(baseMs + idx * 60_000),
+        open: 10.5,
+        high: 11.0,
+        low: 10.3,
+        close: 10.8,
+        volume: '1000',
+        amount: '10800',
+        period: Period.ONE_MIN,
+        extensions: {
+          amplitude: 2.5,
+          changePct: 1.2,
+          changeAmt: 0.13,
+          turnoverRate: 0.5,
+        } as EfExtension,
+      }));
+      const mockSecurity = { id: 1, code: '000001' } as Security;
+      const kInsertBuilder = createInsertBuilderMock();
+      const extensionInsertBuilder = createInsertBuilderMock();
+      const manager = {
+        create: jest.fn((_, data) => data),
+        find: jest.fn((entity, options) => {
+          if (entity === K) {
+            const timestamps: Date[] = options?.where?.timestamp?.value ?? [];
+            return Promise.resolve(
+              timestamps.map((ts, idx) => ({ id: idx + 1, timestamp: ts })),
+            );
+          }
+          return Promise.resolve([]);
+        }),
+        createQueryBuilder: jest.fn(() => {
+          if (manager.createQueryBuilder.mock.calls.length <= 2) {
+            return kInsertBuilder;
+          }
+          return extensionInsertBuilder;
+        }),
+      };
+      ds.transaction = jest.fn((cb) => cb(manager));
+
+      await service.saveK(mockData, mockSecurity, Period.ONE_MIN);
+
+      expect(kInsertBuilder.execute).toHaveBeenCalledTimes(2);
+      expect(extensionInsertBuilder.execute).toHaveBeenCalledTimes(2);
+      expect(extensionInsertBuilder.values.mock.calls[0][0]).toHaveLength(500);
+      expect(extensionInsertBuilder.values.mock.calls[1][0]).toHaveLength(1);
+    });
   });
 });

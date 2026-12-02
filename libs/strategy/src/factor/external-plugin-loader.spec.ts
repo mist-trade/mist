@@ -384,5 +384,89 @@ describe('ExternalFactorPluginLoader', () => {
       // Fallback PriceLevelExitPolicy must have received onExternalExit and stay silent on D2
       expect(policy.onBar(d2, 1440)).toHaveLength(0);
     });
+
+    it('caches resolved entry files per process and invalidates on setCustomPaths and resetConfiguration', () => {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mist-plugin-cache-'));
+      const pluginsSubdir = path.join(tempDir, 'plugins');
+      fs.mkdirSync(pluginsSubdir, { recursive: true });
+      fs.writeFileSync(
+        path.join(pluginsSubdir, 'cached1.plugin.js'),
+        `
+        exports.plugins = [{
+          id: 'plugin.cache.test1',
+          name: 'Cached Plugin 1',
+          category: 'TECHNICAL',
+          version: '1.0.0',
+          description: 'Cached 1',
+          evaluate: async () => ({ action: 'NEUTRAL', reason: 'ok' })
+        }];
+      `,
+        'utf8',
+      );
+
+      const prevPrivateDir = process.env.MIST_PRIVATE_PLUGINS_DIR;
+      const discoverSpy = jest.spyOn(
+        ExternalFactorPluginLoader as unknown as {
+          discoverEntryFiles: (basePath: string) => string[];
+        },
+        'discoverEntryFiles',
+      );
+      try {
+        ExternalFactorPluginLoader.setCustomPaths([tempDir]);
+        expect(ExternalFactorPluginLoader.loadPlugins()).toHaveLength(1);
+        expect(discoverSpy).toHaveBeenCalledTimes(1);
+
+        // Write a second plugin file on disk; cached entry list skips re-scanning
+        fs.writeFileSync(
+          path.join(pluginsSubdir, 'cached2.plugin.js'),
+          `
+          exports.plugins = [{
+            id: 'plugin.cache.test2',
+            name: 'Cached Plugin 2',
+            category: 'TECHNICAL',
+            version: '1.0.0',
+            description: 'Cached 2',
+            evaluate: async () => ({ action: 'NEUTRAL', reason: 'ok' })
+          }];
+        `,
+          'utf8',
+        );
+        expect(ExternalFactorPluginLoader.loadPlugins()).toHaveLength(1);
+        ExternalFactorPluginLoader.createVirtualExitPolicy();
+        expect(discoverSpy).toHaveBeenCalledTimes(1);
+
+        // setCustomPaths invalidates the cache and discovers the new file
+        ExternalFactorPluginLoader.setCustomPaths([tempDir]);
+        expect(ExternalFactorPluginLoader.loadPlugins()).toHaveLength(2);
+        expect(discoverSpy).toHaveBeenCalledTimes(2);
+
+        // resetConfiguration invalidates the cache without calling setCustomPaths
+        fs.writeFileSync(
+          path.join(pluginsSubdir, 'cached3.plugin.js'),
+          `
+          exports.plugins = [{
+            id: 'plugin.cache.test3',
+            name: 'Cached Plugin 3',
+            category: 'TECHNICAL',
+            version: '1.0.0',
+            description: 'Cached 3',
+            evaluate: async () => ({ action: 'NEUTRAL', reason: 'ok' })
+          }];
+        `,
+          'utf8',
+        );
+        process.env.MIST_PRIVATE_PLUGINS_DIR = tempDir;
+        ExternalFactorPluginLoader.resetConfiguration();
+        expect(ExternalFactorPluginLoader.loadPlugins()).toHaveLength(3);
+        expect(discoverSpy).toHaveBeenCalledTimes(3);
+      } finally {
+        if (prevPrivateDir === undefined) {
+          delete process.env.MIST_PRIVATE_PLUGINS_DIR;
+        } else {
+          process.env.MIST_PRIVATE_PLUGINS_DIR = prevPrivateDir;
+        }
+        discoverSpy.mockRestore();
+      }
+    });
   });
 });
