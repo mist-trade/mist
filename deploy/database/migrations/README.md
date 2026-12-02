@@ -403,3 +403,11 @@ Forward-only. 将 `k` 表的 `open`、`high`、`low`、`close` 四列前向扩�
 2. **部署与维护窗口要求**：在生产大表上扩展 `DECIMAL` 存储宽度需要表重建（`ALGORITHM=COPY`），必须在非交易时段维护窗口内执行，并预留至少 1 倍 `k` 表大小的可用磁盘空间。
 3. **回滚策略**：普通应用回滚应保留扩容后的 `DECIMAL(20,4)` 列宽而不执行缩容 `ALTER TABLE`，避免截断已写入的 3–4 位 ETF 精度数据。
 
+## 041 — create_etf_metadata
+
+Forward-only. 新建独立 1:1 关联表 `etf_metadata`，承载 ETF 静态分类元数据，零锁表不修改 `securities`：
+1. 以有符号 `security_id int NOT NULL` + 唯一键 `uq_etf_metadata_security_id` + 外键 `fk_etf_metadata_security`（`ON DELETE CASCADE ON UPDATE RESTRICT`）绑定 `securities(id)`。
+2. 唯一键 `uq_etf_metadata_ts_code` 绑定带后缀代码 `ts_code varchar(20) NOT NULL`；`tracking_index_code` 与 `tracking_index_name` 均为 `varchar(128) NULL`，支持上游官方指数代码及缺失时的 `NAME:<normalized_index_name>` 归一化派生键。
+3. 提供 7 项 `asset_class` 枚举与 4 个二级索引（`idx_etf_metadata_asset_class`、`idx_etf_metadata_tracking_index`、`idx_etf_metadata_theme_group`、`idx_etf_metadata_list_date`），以及 `datetime(6)` 审计时间戳 `created_at` / `updated_at`。
+4. **回滚策略**：应用回滚时保留 `etf_metadata` 表不执行破坏性 `DROP TABLE`，既有忽略该表的查询路径不受影响。
+

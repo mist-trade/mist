@@ -1,3 +1,4 @@
+import { EtfAssetClass } from '@app/shared-data';
 import {
   buildPanelDataFrame,
   computePanelFeatures,
@@ -370,6 +371,186 @@ describe('panel-feature.engine', () => {
           },
         ]),
       ).toThrow(TypeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'ema',
+            alias: 'emaBadMin',
+            sourceCol: 'close',
+            period: 5,
+            minPeriods: 0,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          { kind: 'ema', alias: 'emaBase', sourceCol: 'close', period: 5 },
+          {
+            kind: 'ema',
+            alias: 'emaFromStage1',
+            sourceCol: 'emaBase' as never,
+            period: 3,
+          },
+        ]),
+      ).toThrow(TypeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'atr',
+            alias: 'atrBadMode',
+            period: 14,
+            initMode: 'sma' as never,
+          },
+        ]),
+      ).toThrow(TypeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'atr',
+            alias: 'atrWilderMin',
+            period: 14,
+            initMode: 'wilder_sma',
+            minPeriods: 14,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'atr',
+            alias: 'atrEwmBadMin',
+            period: 14,
+            initMode: 'ewm',
+            minPeriods: 0,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'rolling_std',
+            alias: 'stdBadDdof',
+            sourceCol: 'close',
+            windowSize: 5,
+            ddof: 2 as never,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'rolling_std',
+            alias: 'stdPopPartial',
+            sourceCol: 'close',
+            windowSize: 5,
+            minPeriods: 3,
+            ddof: 0,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'down_bar_max_volume',
+            alias: 'dbmvZero',
+            windowSize: 0,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'down_bar_max_volume',
+            alias: 'dbmvOverflow',
+            windowSize: 5,
+            minPeriods: 6,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'shift',
+            alias: 'futureClose',
+            sourceCol: 'close',
+            periods: 0,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'shift',
+            alias: 'negShift',
+            sourceCol: 'close',
+            periods: -1,
+          },
+        ]),
+      ).toThrow(RangeError);
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'shift',
+            alias: 'unknownShift',
+            sourceCol: 'missingCol',
+            periods: 1,
+          },
+        ]),
+      ).toThrow(TypeError);
+      // Forward reference rejected
+      expect(() =>
+        computePanelFeatures(df, [
+          {
+            kind: 'rolling_max',
+            alias: 'prevCloseMax',
+            sourceCol: 'prevClose',
+            windowSize: 3,
+          },
+          {
+            kind: 'shift',
+            alias: 'prevClose',
+            sourceCol: 'close',
+            periods: 1,
+          },
+        ]),
+      ).toThrow(TypeError);
+      // Stage 2 -> Stage 2 rejected
+      expect(() =>
+        computePanelFeatures(df, [
+          { kind: 'atr', alias: 'atr14', period: 14 },
+          {
+            kind: 'rolling_mean',
+            alias: 'atrMean',
+            sourceCol: 'atr14',
+            windowSize: 5,
+          },
+        ]),
+      ).toThrow(TypeError);
+      // Stage 3 -> Stage 2 rejected
+      expect(() =>
+        computePanelFeatures(df, [
+          { kind: 'cs_rank', alias: 'rkClose', sourceCol: 'close' },
+          {
+            kind: 'rolling_mean',
+            alias: 'rkMean',
+            sourceCol: 'rkClose',
+            windowSize: 5,
+          },
+        ]),
+      ).toThrow(TypeError);
+      // Stage 3 -> Stage 3 rejected
+      expect(() =>
+        computePanelFeatures(df, [
+          { kind: 'cs_zscore', alias: 'zClose', sourceCol: 'close' },
+          { kind: 'cs_rank', alias: 'rkZ', sourceCol: 'zClose' },
+        ]),
+      ).toThrow(TypeError);
+      // Unsupported kind rejected
+      expect(() =>
+        computePanelFeatures(df, [
+          { kind: 'unsupported_op' as never, alias: 'badKind' },
+        ]),
+      ).toThrow(TypeError);
     });
   });
 
@@ -619,6 +800,94 @@ describe('panel-feature.engine', () => {
       expect(() =>
         computeTradableMask(df, { maxSecuritiesPerTrack: 0 }),
       ).toThrow(RangeError);
+      expect(() =>
+        computeTradableMask(df, { allowedAssetClasses: [] }),
+      ).toThrow(RangeError);
+      expect(() =>
+        materializePanelFrame({
+          raw: createEmptyRawColumnarData([]),
+          tradableMask: { allowedAssetClasses: [] },
+        }),
+      ).toThrow(RangeError);
+    });
+
+    it('filters allowedAssetClasses before same-track ranking and accepts both literals and EtfAssetClass', () => {
+      const raw = buildMultiSecurityRaw([
+        {
+          code: '510300.SH',
+          days: [
+            {
+              dayOffset: 0,
+              open: 1,
+              high: 1,
+              low: 1,
+              close: 1,
+              volume: 1000,
+              amount: 900_000_000,
+            },
+          ],
+        },
+        {
+          code: '512880.SH',
+          days: [
+            {
+              dayOffset: 0,
+              open: 1,
+              high: 1,
+              low: 1,
+              close: 1,
+              volume: 1000,
+              amount: 100_000_000,
+            },
+          ],
+        },
+        {
+          code: '511010.SH',
+          days: [
+            {
+              dayOffset: 0,
+              open: 1,
+              high: 1,
+              low: 1,
+              close: 1,
+              volume: 1000,
+              amount: 200_000_000,
+            },
+          ],
+        },
+      ]);
+
+      const meta = new Map<string, PanelSecurityMetadata>([
+        ['510300.SH', { assetClass: 'BROAD_ETF', trackGroup: 'SHARED_TRACK' }],
+        ['512880.SH', { assetClass: 'SECTOR_ETF', trackGroup: 'SHARED_TRACK' }],
+        ['511010.SH', { assetClass: 'BOND_ETF', trackGroup: 'OTHER_TRACK' }],
+      ]);
+
+      const masked = computeTradableMask(
+        buildPanelDataFrame(raw),
+        {
+          minListedTradingDays: 1,
+          avgAmountWindow: 1,
+          minAvgAmount: 50_000_000,
+          maxSecuritiesPerTrack: 1,
+          allowedAssetClasses: [EtfAssetClass.SECTOR_ETF],
+        },
+        meta,
+      );
+
+      const rows = masked.toRecords() as Array<{
+        securityCode: string;
+        tradableMask: boolean;
+      }>;
+      expect(
+        rows.find((r) => r.securityCode === '510300.SH')?.tradableMask,
+      ).toBe(false);
+      expect(
+        rows.find((r) => r.securityCode === '512880.SH')?.tradableMask,
+      ).toBe(true);
+      expect(
+        rows.find((r) => r.securityCode === '511010.SH')?.tradableMask,
+      ).toBe(false);
     });
   });
 

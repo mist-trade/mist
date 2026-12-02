@@ -85,7 +85,7 @@ describe('KPriceProjector — 阈值冻结', () => {
     },
   );
 
-  it.each(['510300.SH', '520500.SH', '159915.SZ'])(
+  it.each(['510300.SH', '520500.SH', '530060.SH', '551800.SH', '159915.SZ'])(
     'retains 3-4 decimals for ETF securityCode %s',
     (securityCode) => {
       expect(KPriceProjector('0.501', { securityCode })).toBe(0.501);

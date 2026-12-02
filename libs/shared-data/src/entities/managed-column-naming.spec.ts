@@ -6,6 +6,7 @@ import { K } from './k.entity';
 import { SecuritySourceConfig } from './security-source-config.entity';
 import { RealtimeSubscriptionAssignment } from './realtime-subscription-assignment.entity';
 import { MarketMacroIndicator } from './market-macro-indicator.entity';
+import { EtfMetadata } from './etf-metadata.entity';
 
 describe('managed physical column naming metadata', () => {
   const storage = getMetadataArgsStorage();
@@ -60,6 +61,22 @@ describe('managed physical column naming metadata', () => {
     [MarketMacroIndicator, 'erpPercentile10y', 'erp_percentile_10y'],
     [MarketMacroIndicator, 'erpZScore10y', 'erp_zscore_10y'],
     [MarketMacroIndicator, 'sampleCount', 'sample_count'],
+    [EtfMetadata, 'securityId', 'security_id'],
+    [EtfMetadata, 'tsCode', 'ts_code'],
+    [EtfMetadata, 'csname', 'csname'],
+    [EtfMetadata, 'cname', 'cname'],
+    [EtfMetadata, 'etfType', 'etf_type'],
+    [EtfMetadata, 'assetClass', 'asset_class'],
+    [EtfMetadata, 'trackingIndexCode', 'tracking_index_code'],
+    [EtfMetadata, 'trackingIndexName', 'tracking_index_name'],
+    [EtfMetadata, 'themeGroup', 'theme_group'],
+    [EtfMetadata, 'setupDate', 'setup_date'],
+    [EtfMetadata, 'listDate', 'list_date'],
+    [EtfMetadata, 'listStatus', 'list_status'],
+    [EtfMetadata, 'exchange', 'exchange'],
+    [EtfMetadata, 'mgrName', 'mgr_name'],
+    [EtfMetadata, 'custodName', 'custod_name'],
+    [EtfMetadata, 'mgtFee', 'mgt_fee'],
   ])('%s.%s maps to %s', (target, propertyName, physicalColumnName) => {
     const column = storage.columns.find(
       (candidate) =>

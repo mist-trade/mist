@@ -193,3 +193,33 @@ pnpm data:etf-daily-import -- reconcile \
 
 - 校验项目：OHLC 相对偏差（默认 `<= 0.5%`）、相邻重叠日收益率差（默认 `<= 0.5%`）、成交量/成交额相对偏差（默认 `<= 2%`，可立即抓出漏乘 `100` / `1000`），以及除权基准日恒定比例偏移检测（`constantRatioShiftDetected`）。
 - 若任一校验不通过或重叠日为 `0`，命令打印异常明细并以非 `0` 状态码退出。
+
+---
+
+# ETF 静态分类元数据导入工具（`data:etf-basic-import`）
+
+将外购 Tushare `etf_basic_data.parquet` 清洗、归一化交易所与日期、推导两层 `tracking_index_code`（官方 `index_code` 优先，全空时剥离管理人前缀归一化为 `NAME:<tracking_index_name>` 并截断至 128 字符）及确定性 `asset_class` / `theme_group` 分类，按 500 行/批事务幂等 `ON DUPLICATE KEY UPDATE` 写入 MySQL `etf_metadata` 表。
+
+纯清洗与分类逻辑位于 `libs/market-data/src/vendor-import/etf-basic-import.ts`，本目录 CLI 仅负责 Parquet/CSV 读取与 MySQL 交互。
+
+## 用法
+
+```bash
+# 1. 零写库离线干跑校验 Parquet（输出 etf_basic_manifest.json 供核对）
+pnpm data:etf-basic-import -- \
+  --input ~/股票数据/etf_basic_data.parquet \
+  --out-dir /tmp/mist-etf-basic-import \
+  --dry-run --offline
+
+# 2. 在线干跑核对缺失标的（不写库）
+pnpm data:etf-basic-import -- \
+  --input ~/股票数据/etf_basic_data.parquet \
+  --out-dir /tmp/mist-etf-basic-import \
+  --dry-run
+
+# 3. 正式导入（如存在未建档 ETF，显式允许建档并同步写入 qmt source config）
+pnpm data:etf-basic-import -- \
+  --input ~/股票数据/etf_basic_data.parquet \
+  --out-dir /tmp/mist-etf-basic-import \
+  --register-missing-securities
+```

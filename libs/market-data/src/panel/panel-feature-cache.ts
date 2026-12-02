@@ -53,7 +53,15 @@ function normalizeTrackMap(
 function normalizeSecurityMeta(
   map: ReadonlyMap<string, PanelSecurityMetadata> | undefined,
 ): Array<
-  readonly [string, { listDate: string | null; trackGroup: string | null }]
+  readonly [
+    string,
+    {
+      listDate: string | null;
+      trackGroup: string | null;
+      assetClass: string | null;
+      themeGroup: string | null;
+    },
+  ]
 > {
   if (!map) {
     return [];
@@ -65,6 +73,8 @@ function normalizeSecurityMeta(
       {
         listDate: meta.listDate ?? null,
         trackGroup: meta.trackGroup ?? null,
+        assetClass: meta.assetClass ?? null,
+        themeGroup: meta.themeGroup ?? null,
       },
     ]);
 }
@@ -82,6 +92,9 @@ function normalizeTradableMask(
     requirePositiveTurnover: options.requirePositiveTurnover ?? null,
     maxSecuritiesPerTrack: options.maxSecuritiesPerTrack ?? null,
     trackGroupBySecurity: normalizeTrackMap(options.trackGroupBySecurity),
+    allowedAssetClasses: options.allowedAssetClasses
+      ? [...options.allowedAssetClasses].sort((a, b) => a.localeCompare(b))
+      : null,
   };
 }
 

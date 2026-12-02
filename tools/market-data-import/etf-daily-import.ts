@@ -64,6 +64,7 @@ const WALL_CLOCK_MIDNIGHT_SUFFIX = ' 00:00:00';
 const PARQUET_EXTENSION = '.parquet';
 const ETF_BASIC_TS_CODE_COL = 'ts_code';
 const ETF_BASIC_CSNAME_COL = 'csname';
+const ETF_BASIC_CNAME_COL = 'cname';
 const ETF_BASIC_NAME_COL = 'name';
 const QMT_SOURCE_LITERAL = DataSource.QMT;
 const VENDOR_SOURCE_LITERAL = ETF_DAILY_SOURCE;
@@ -415,32 +416,41 @@ function readEtfBasicNameMap(
     );
   }
 
-  const nameCol = cols.has(ETF_BASIC_CSNAME_COL)
-    ? ETF_BASIC_CSNAME_COL
-    : cols.has(ETF_BASIC_NAME_COL)
-      ? ETF_BASIC_NAME_COL
-      : null;
-  if (!nameCol) {
+  const nameArrays: unknown[][] = [];
+  if (cols.has(ETF_BASIC_CSNAME_COL)) {
+    nameArrays.push(df.getColumn(ETF_BASIC_CSNAME_COL).toArray());
+  }
+  if (cols.has(ETF_BASIC_CNAME_COL)) {
+    nameArrays.push(df.getColumn(ETF_BASIC_CNAME_COL).toArray());
+  }
+  if (cols.has(ETF_BASIC_NAME_COL)) {
+    nameArrays.push(df.getColumn(ETF_BASIC_NAME_COL).toArray());
+  }
+  if (nameArrays.length === 0) {
     return map;
   }
 
   const tsCodes = df.getColumn(ETF_BASIC_TS_CODE_COL).toArray();
-  const names = df.getColumn(nameCol).toArray();
   for (let i = 0; i < tsCodes.length; i += 1) {
     const rawCode = tsCodes[i];
-    const rawName = names[i];
-    if (typeof rawCode !== 'string' || typeof rawName !== 'string') {
-      continue;
-    }
-    const trimmedName = rawName.trim();
-    if (!trimmedName) {
+    if (typeof rawCode !== 'string') {
       continue;
     }
     const classified = classifyEtfTsCode(rawCode);
     if (classified.kind !== ETF_TS_CODE_KINDS.ETF) {
       continue;
     }
-    map.set(classified.tsCode, trimmedName);
+    for (const colValues of nameArrays) {
+      const rawName = colValues[i];
+      if (typeof rawName !== 'string') {
+        continue;
+      }
+      const trimmedName = rawName.trim();
+      if (trimmedName) {
+        map.set(classified.tsCode, trimmedName);
+        break;
+      }
+    }
   }
   return map;
 }

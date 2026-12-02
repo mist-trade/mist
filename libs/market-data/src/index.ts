@@ -67,6 +67,33 @@ export type {
   UnrepairableAdjFactorDetail,
 } from './vendor-import/etf-daily-import';
 export {
+  ETF_BASIC_FIELD_LIMITS,
+  ETF_BASIC_FIELD_NAMES,
+  ETF_BASIC_NAT_LITERALS,
+  ETF_BASIC_OPTIONAL_COLUMNS,
+  ETF_BASIC_REQUIRED_COLUMNS,
+  ETF_EXCHANGES,
+  ETF_RAW_TYPES,
+  ETF_THEME_GROUPS,
+  ETF_TRACKING_INDEX_NAME_PREFIX,
+} from './vendor-import/etf-basic-import.constants';
+export type { EtfThemeGroup } from './vendor-import/etf-basic-import.constants';
+export {
+  EtfBasicImportError,
+  classifyEtfAssetClass,
+  classifyEtfThemeGroup,
+  extractTrackingIndexFromCname,
+  normalizeOptionalEtfDate,
+  transformEtfBasicRows,
+} from './vendor-import/etf-basic-import';
+export type {
+  EtfBasicRawRow,
+  EtfBasicTransformResult,
+  EtfBasicTransformSummary,
+  MissingEtfBasicSecurity,
+  NormalizedEtfMetadataRow,
+} from './vendor-import/etf-basic-import';
+export {
   mapKToStrategyBar,
   assertOhlcTopology,
   createCanonicalStrategyBar,

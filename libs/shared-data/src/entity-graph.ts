@@ -4,6 +4,7 @@ import {
   BacktestTradeResult,
   MarketMacroIndicator,
   CollectorSyncEvent,
+  EtfMetadata,
   K,
   KExtensionEf,
   KExtensionQmt,
@@ -55,4 +56,5 @@ export const MIST_ENTITIES = [
   BacktestTradeResult,
   MarketMacroIndicator,
   CollectorSyncEvent,
+  EtfMetadata,
 ] as const;

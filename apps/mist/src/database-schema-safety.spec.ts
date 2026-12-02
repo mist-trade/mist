@@ -477,4 +477,71 @@ describe('database schema safety', () => {
     expect(readback).toContain('orphan_or_cross_security_assignment_count');
     expect(readback).toContain('ineligible_assignment_count');
   });
+
+  it('creates independent 1:1 etf_metadata table aligned with EtfMetadata in migration 041', () => {
+    const migration = readRepoFile(
+      'deploy/database/migrations/041_create_etf_metadata.sql',
+    );
+    const entity = readRepoFile(
+      'libs/shared-data/src/entities/etf-metadata.entity.ts',
+    );
+    const securityEntity = readRepoFile(
+      'libs/shared-data/src/entities/security.entity.ts',
+    );
+    const enumSource = readRepoFile(
+      'libs/shared-data/src/enums/etf-asset-class.enum.ts',
+    );
+
+    expect(migration).toContain('CREATE TABLE IF NOT EXISTS `etf_metadata`');
+    expect(migration).toContain('`security_id` int NOT NULL');
+    expect(migration).toContain('`ts_code` varchar(20) NOT NULL');
+    expect(migration).toContain('`tracking_index_code` varchar(128) NULL');
+    expect(migration).toContain('`tracking_index_name` varchar(128) NULL');
+    expect(migration).toContain(
+      "enum('SECTOR_ETF','BROAD_ETF','BOND_ETF','MONEY_ETF','COMMODITY_ETF','CROSS_BORDER_ETF','OTHER_ETF')",
+    );
+    expect(migration).toContain(
+      'UNIQUE KEY `uq_etf_metadata_security_id` (`security_id`)',
+    );
+    expect(migration).toContain(
+      'UNIQUE KEY `uq_etf_metadata_ts_code` (`ts_code`)',
+    );
+    expect(migration).toContain(
+      'KEY `idx_etf_metadata_asset_class` (`asset_class`)',
+    );
+    expect(migration).toContain(
+      'KEY `idx_etf_metadata_tracking_index` (`tracking_index_code`)',
+    );
+    expect(migration).toContain(
+      'KEY `idx_etf_metadata_theme_group` (`theme_group`)',
+    );
+    expect(migration).toContain(
+      'KEY `idx_etf_metadata_list_date` (`list_date`)',
+    );
+    expect(migration).toContain('CONSTRAINT `fk_etf_metadata_security`');
+    expect(migration).toContain(
+      'FOREIGN KEY (`security_id`) REFERENCES `securities` (`id`)',
+    );
+    expect(migration).toContain('ON DELETE CASCADE ON UPDATE RESTRICT');
+
+    expect(entity).toContain("@Entity({ name: 'etf_metadata' })");
+    expect(entity).toContain(
+      "foreignKeyConstraintName: 'fk_etf_metadata_security'",
+    );
+    expect(entity).toContain("onDelete: 'CASCADE'");
+    expect(entity).toContain("onUpdate: 'RESTRICT'");
+    expect(securityEntity).not.toContain('EtfMetadata');
+
+    for (const value of [
+      'SECTOR_ETF',
+      'BROAD_ETF',
+      'BOND_ETF',
+      'MONEY_ETF',
+      'COMMODITY_ETF',
+      'CROSS_BORDER_ETF',
+      'OTHER_ETF',
+    ]) {
+      expect(enumSource).toContain(`${value} = '${value}'`);
+    }
+  });
 });

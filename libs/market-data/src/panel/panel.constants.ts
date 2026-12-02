@@ -18,16 +18,22 @@ export const PANEL_INTERNAL_COLUMNS = Object.freeze({
   SEC_IDX: '_secIdx',
   TS_TRACK_KEY: '_tsTrackKey',
   LIST_DATE_MS: '_listDateMs',
+  ASSET_CLASS_ALLOWED: '_assetClassAllowed',
   BASE_TRADABLE: '_baseTradable',
   ELIGIBLE_AMOUNT: '_eligibleAmount',
   TRACK_RANK: '_trackRank',
+  ROW_NUM: '_rowNum',
   PREV_CLOSE: '_prevClose',
   TR_12: '_tr12',
   TR_3: '_tr3',
   TRUE_RANGE: '_tr',
+  TRUE_RANGE_TALIB: '_trTalib',
+  TR_SMA: '_trSma',
+  TR_SEED: '_trSeed',
   EMA_AMOUNT: '_emaAmount',
   EMA_VOLUME: '_emaVolume',
   SHIFTED_CLOSE: '_shiftedClose',
+  SHIFTED_DOWN_VOL: '_shiftedDownVol',
   CS_MEAN: '_csMean',
   CS_STD: '_csStd',
 } as const);
@@ -57,8 +63,22 @@ export const PANEL_BIT_PACKING = Object.freeze({
   TRACK_KEY_MULTIPLIER: 65_536n,
 } as const);
 
+export const PANEL_ASSET_CLASSES = Object.freeze([
+  'SECTOR_ETF',
+  'BROAD_ETF',
+  'BOND_ETF',
+  'MONEY_ETF',
+  'COMMODITY_ETF',
+  'CROSS_BORDER_ETF',
+  'OTHER_ETF',
+] as const);
+
+export const PANEL_ASSET_CLASS_SET: ReadonlySet<string> = new Set(
+  PANEL_ASSET_CLASSES,
+);
+
 export const PANEL_CACHE_DEFAULTS = Object.freeze({
-  SCHEMA_VERSION: 'v1',
+  SCHEMA_VERSION: 'v2',
   RELATIVE_DIR: '.data/panel-cache',
   PARQUET_EXT: '.parquet',
   META_EXT: '.meta.json',
@@ -93,6 +113,10 @@ export const PANEL_MASK_SENTINELS = Object.freeze({
   LIST_DATE_PATTERN: /^\d{4}-\d{2}-\d{2}$/,
   SHANGHAI_MIDNIGHT_SUFFIX: 'T00:00:00+08:00',
   ZERO_FLOAT: 0.0,
+  NEUTRAL_CLV: 0.5,
+  DEFAULT_EWM_MIN_PERIODS: 1,
+  DEFAULT_STD_DDOF: 1,
+  POPULATION_STD_DDOF: 0,
   ORDINAL_RANK_METHOD: 'ordinal',
   INTERNAL_COL_PREFIX: '_',
 } as const);
@@ -106,10 +130,18 @@ export const PANEL_FEATURE_KINDS = Object.freeze({
   ROLLING_MAX: 'rolling_max',
   ROLLING_MIN: 'rolling_min',
   ROLLING_SUM: 'rolling_sum',
+  DOWN_BAR_MAX_VOLUME: 'down_bar_max_volume',
+  CLV: 'clv',
+  SHIFT: 'shift',
   RETURN_N: 'return_n',
   LISTED_DAYS: 'listed_days',
   CS_RANK: 'cs_rank',
   CS_ZSCORE: 'cs_zscore',
+} as const);
+
+export const PANEL_ATR_INIT_MODES = Object.freeze({
+  EWM: 'ewm',
+  WILDER_SMA: 'wilder_sma',
 } as const);
 
 export const PANEL_SOURCE_KINDS = Object.freeze({
@@ -135,6 +167,8 @@ export const PANEL_SQL_FRAGMENTS = Object.freeze({
   UPPER_EXCLUSIVE_OP: '<',
   SELECT_SECURITIES_PREFIX:
     'SELECT `id`, `code` FROM `securities` WHERE `code` IN (',
+  SELECT_SECURITIES_WITH_META_PREFIX:
+    "SELECT s.`id`, s.`code`, DATE_FORMAT(m.`list_date`, '%Y-%m-%d'), m.`tracking_index_code`, m.`asset_class`, m.`theme_group` FROM `securities` s LEFT JOIN `etf_metadata` m ON m.`security_id` = s.`id` WHERE s.`code` IN (",
   SELECT_SECURITIES_SUFFIX: ')',
   SELECT_DAILY_PREFIX:
     "SELECT k.security_id, k.source, CAST(UNIX_TIMESTAMP(k.timestamp) AS SIGNED) * 1000 AS ts_ms, CAST(k.open AS DOUBLE), CAST(k.high AS DOUBLE), CAST(k.low AS DOUBLE), CAST(k.close AS DOUBLE), CAST(COALESCE(k.volume, 0) AS DOUBLE), CAST(COALESCE(k.amount, 0) AS DOUBLE), q.suspend_flag FROM k LEFT JOIN k_extensions_qmt q ON q.k_id = k.id AND k.source = 'qmt' WHERE k.security_id IN (",
