@@ -50,6 +50,16 @@ describe('trading/fees 整数厘规费', () => {
     expect(fees.stampDutyLi).toBe(0n);
   });
 
+  it('520xxx.SH 港股通 ETF 卖出免征印花税', () => {
+    const fees = calculateExecutionFeesLi(
+      ORDER_SIDES.SELL,
+      yuanToLi(0.565),
+      10000,
+      '520500.SH',
+    );
+    expect(fees.stampDutyLi).toBe(0n);
+  });
+
   it('双向滑点：买入上浮 / 卖出下浮', () => {
     const priceLi = yuanToLi(10); // 10000 厘
     // 默认滑点 0.001 → 10 厘

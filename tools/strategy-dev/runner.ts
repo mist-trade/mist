@@ -96,16 +96,24 @@ function toStrategyBar(
   period: number,
   securityId = 1,
   source: StrategyMarketSource = 'tdx',
+  securityCode?: string,
 ): StrategyBar {
+  const resolvedSecurityCode =
+    securityCode ||
+    (typeof rawK.symbol === 'string' && rawK.symbol.trim()
+      ? rawK.symbol
+      : undefined);
+  const priceOptions = { securityCode: resolvedSecurityCode };
   return Object.freeze({
     securityId,
+    ...(resolvedSecurityCode ? { securityCode: resolvedSecurityCode } : {}),
     source,
     period,
     timestamp: new Date(rawK.time || rawK.timestamp),
-    open: KPriceProjector(rawK.open),
-    high: KPriceProjector(rawK.high),
-    low: KPriceProjector(rawK.low),
-    close: KPriceProjector(rawK.close),
+    open: KPriceProjector(rawK.open, priceOptions),
+    high: KPriceProjector(rawK.high, priceOptions),
+    low: KPriceProjector(rawK.low, priceOptions),
+    close: KPriceProjector(rawK.close, priceOptions),
     volume:
       rawK.volume !== null && rawK.volume !== undefined
         ? normalizeExternalDecimalText(String(rawK.volume))
@@ -181,7 +189,9 @@ async function runStrategyDev(): Promise<void> {
   const surveillancePeriods = compiled.surveillancePeriods.filter(
     (p) => p < periodNum,
   );
-  const bars = klines.map((k) => toStrategyBar(k, periodNum));
+  const bars = klines.map((k) =>
+    toStrategyBar(k, periodNum, undefined, undefined, securityCode),
+  );
   const seriesMap = new Map<number, StrategyBar[]>([[periodNum, bars]]);
   const activeSurveillance: number[] = [];
   for (const survPeriod of surveillancePeriods) {
@@ -194,7 +204,9 @@ async function runStrategyDev(): Promise<void> {
       if (survKlines.length > 0) {
         seriesMap.set(
           survPeriod,
-          survKlines.map((k) => toStrategyBar(k, survPeriod)),
+          survKlines.map((k) =>
+            toStrategyBar(k, survPeriod, undefined, undefined, securityCode),
+          ),
         );
         activeSurveillance.push(survPeriod);
       }
@@ -214,7 +226,13 @@ async function runStrategyDev(): Promise<void> {
         });
         if (extKlines.length > 0) {
           const extBars = extKlines.map((k) =>
-            toStrategyBar(k, req.period, extSecurityId),
+            toStrategyBar(
+              k,
+              req.period,
+              extSecurityId,
+              undefined,
+              req.securityCode,
+            ),
           );
           let byPeriod = externalSeriesMap.get(extSecurityId);
           if (!byPeriod) {
@@ -241,7 +259,9 @@ async function runStrategyDev(): Promise<void> {
         if (ctxKlines.length > 0) {
           seriesMap.set(
             ctxPeriod,
-            ctxKlines.map((k) => toStrategyBar(k, ctxPeriod)),
+            ctxKlines.map((k) =>
+              toStrategyBar(k, ctxPeriod, undefined, undefined, securityCode),
+            ),
           );
         }
       } catch {

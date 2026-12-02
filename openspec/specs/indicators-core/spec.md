@@ -4,7 +4,9 @@
 Define the pure `@app/indicators` computation core: stateless series calculations and anchor
 observations for MACD/KDJ/RSI/ADX/ATR/DualMA, unit-force aggregation from the MACD histogram, public
 endpoint delegation and confinement of the `technicalindicators` dependency.
+
 ## Requirements
+
 ### Requirement: Indicator Computation Core Shall Provide Stateless Series Calculations
 
 `@app/indicators` SHALL expose stateless pure functions `computeMacdSeries`, `computeKdjSeries`,
@@ -98,12 +100,13 @@ existing signatures and behavior.
 
 ### Requirement: The Indicator Dependency Shall Be Confined To The Core
 
-The legacy `technicalindicators` npm package SHALL be completely retired and uninstalled. The `nodejs-polars` package SHALL be imported only by `libs/indicators` source files. Any other library or application SHALL consume indicator math through `@app/indicators` pure functions; a backtest or realtime runtime MAY import `@app/indicators` directly (pure functions, no HTTP, no database) and MUST NOT depend on the public Indicator HTTP API for indicator computation.
+The legacy `technicalindicators` package SHALL remain uninstalled. Direct `nodejs-polars` imports (including subpaths) SHALL be confined exclusively to two authorized directories: `libs/indicators/src/` and `libs/market-data/src/panel/`. All other libraries and applications SHALL consume indicator math through `@app/indicators` pure functions without depending on Indicator HTTP APIs.
 
 #### Scenario: The repository is scanned for the indicator dependency
-- **WHEN** all `libs/**` and `apps/**` TypeScript sources are scanned for math library imports
+- **WHEN** all `libs/**` and `apps/**` non-spec TypeScript sources are scanned for math library imports
 - **THEN** no source file MUST import `technicalindicators`
-- **AND** only files under `libs/indicators` MUST contain imports of `nodejs-polars`
+- **AND** only files under `libs/indicators/src/` or `libs/market-data/src/panel/` MUST contain imports of `nodejs-polars` or `nodejs-polars/*`
+- **AND** files under `apps/**`, `libs/strategy/**`, and non-panel `libs/market-data/src/` MUST remain forbidden from importing `nodejs-polars`
 
 #### Scenario: A runtime consumes indicator values without the public Indicator HTTP API
 - **WHEN** a backtest or realtime consumer needs indicator values
@@ -198,10 +201,7 @@ Each `compute*Series` function SHALL return `{ begIndex, values }` where `begInd
 
 ### Requirement: Indicator Computation Core Shall Confine Polars Dependency and Prevent Type Leakage
 
-The `@app/indicators` library SHALL encapsulate `nodejs-polars` strictly within `libs/indicators/src/time-series/` as an internal implementation detail.
-1. No Polars classes, types, or interfaces (including `DataFrame`, `Series`, `Expr`) SHALL be exported from `@app/indicators` or appear in public function signatures.
-2. All inputs SHALL be standard JavaScript/TypeScript primitives (`readonly number[]`, `number`, plain option objects) and all outputs SHALL be standard Mist structures (`TimeSeriesResult` or `number`).
-3. External modules in `apps/` or other `libs/` SHALL NOT import `nodejs-polars` directly; this boundary SHALL be enforced by `libs/indicators/src/indicators-boundary.guard.spec.ts`.
+`@app/indicators` SHALL encapsulate `nodejs-polars` internally without exporting Polars classes, types, or instances in its public signatures; inputs and outputs SHALL remain standard TypeScript primitives and Mist structures. Cross-repository `nodejs-polars` confinement SHALL be enforced by `indicators-boundary.guard.spec.ts` using an explicit two-root allowlist (`libs/indicators/src/` and `libs/market-data/src/panel/`).
 
 #### Scenario: An external consumer imports time-series primitives from @app/indicators
 - **WHEN** any external module imports from `@app/indicators`
@@ -209,8 +209,9 @@ The `@app/indicators` library SHALL encapsulate `nodejs-polars` strictly within 
 - **AND** no `nodejs-polars` classes, types, or instances MUST be accessible or required
 
 #### Scenario: Boundary guard verifies nodejs-polars confinement
-- **WHEN** `indicators-boundary.guard.spec.ts` runs
-- **THEN** it MUST assert that no file under `apps/` or `libs/` (outside `libs/indicators/src/`) imports `nodejs-polars`
+- **WHEN** `libs/indicators/src/indicators-boundary.guard.spec.ts` executes
+- **THEN** it MUST permit `nodejs-polars` imports only inside `libs/indicators/src/` and `libs/market-data/src/panel/`
+- **AND** it MUST fail on any `nodejs-polars` or `nodejs-polars/*` import outside those two directories (including `apps/` and `libs/strategy/`)
 
 ### Requirement: KDJ Indicator Shall Use The Classic SMA(X,3,1) Smoothing Convention
 
@@ -282,4 +283,3 @@ the returned series.
 
 - **WHEN** a normal trending series is evaluated
 - **THEN** the ADX values MUST match the Wilder RMA golden values (regression guard)
-

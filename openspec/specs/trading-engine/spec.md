@@ -10,7 +10,9 @@ There is no separate standalone "Aggregation Layer → Trading Layer" split. The
 2. **Decision & Ledger**: deterministic rule-pipeline arbitration (`TradingEngine.decide` / `surveilBar`), pluggable position sizing (`SizingStrategy`, default `AllInWithBuffer(0.95)`), event-sourced integer-li virtual ledger (`virtual_fill_events` + `foldVirtualFills`), and pure-accounting state machines (`PositionStateMachine` + `CapitalLedger`).
 3. **Matching**: `SimulatedBroker` (Next-Bar / Next-5m-Bar Open causal execution, A-share T+1, limit-up/limit-down queues, fees/slippage) for backtest/dev/research, or assumed-fill projection for realtime virtual ledger.
 4. **Formal Instruction Output**: structured `TradeInstruction[]`, auditable `TradeRejection[]`, and unified **Trading Manual** rendering (`buildTradingManual`).
+
 ## Requirements
+
 ### Requirement: Two-Layer Unidirectional Architecture And Ledger Closure
 The system SHALL operate as a strict two-layer unidirectional pipeline: **Signal Layer → Unified Trading Engine**.
 
@@ -148,9 +150,9 @@ Next-Bar Open execution adapters (`runTradingPipeline`, `BacktestRunExecutor`, a
 - **THEN** it MUST still update `prevCloseMap` and `lastBarCloseMap` cleanly and return `[]` on the fast path
 
 ### Requirement: Position State Machine Full-Liquidation Alignment And Broker Execution Guards
-- `PositionStateMachine` SHALL omit retired partial-exit APIs (`exitRatio`, `calculateExitQuantity`, `getExitRatio`, `PositionStateMachineOptions`), keeping liquidation quantity strictly owned by the unified TradingEngine / Broker execution boundary.
-- `SimulatedBroker.onBar` SHALL reject order matching cleanly on non-finite/non-positive `bar.open <= 0`, enforce `bar.open < order.limitPrice` gating for `LIMIT` `SELL` orders (symmetric to `LIMIT` `BUY`), and settle prior un-settled trading day frozen shares idempotently across day transitions.
-- `ETF_SECURITY_PATTERN` SHALL include both established and newer SH/SZ ETF code families (`/^(51\d|56\d|58[89]|159)\d{3}$/`).
+- `PositionStateMachine` SHALL omit retired partial-exit APIs, keeping liquidation quantity owned by the TradingEngine / Broker boundary.
+- `SimulatedBroker.onBar` SHALL reject non-finite/non-positive `bar.open`, enforce `bar.open < order.limitPrice` for `LIMIT` `SELL`, and unlock T+1 frozen shares idempotently across day transitions.
+- `ETF_SECURITY_PATTERN` SHALL include established and newer SH/SZ ETF families including `52xxxx`.
 
 #### Scenario: LIMIT SELL waits when bar opens below limitPrice and invalid open skips fills
 - **WHEN** a `LIMIT` `SELL` order with `limitPrice = 12.0` encounters `bar.open = 11.8` or an invalid bar with `bar.open <= 0`
@@ -160,3 +162,15 @@ Next-Bar Open execution adapters (`runTradingPipeline`, `BacktestRunExecutor`, a
 - **WHEN** a position bought on Day 1 advances to a Day 2 bar in `SimulatedBroker.onBar` without prior `settleDayClose(Day 1)`
 - **THEN** frozen shares MUST unlock cleanly on Day 2 transition without double-unlocking if `settleDayClose(Day 1)` was already invoked
 
+#### Scenario: 52-segment Hong Kong Connect ETF is recognized as ETF and exempt from sell stamp duty
+- **WHEN** `isEtfSecurity('520500.SH')` (matching `/^(51\d|52\d|56\d|58[89]|159)\d{3}$/`) and `calculateExecutionFeesLi('SELL', yuanToLi(0.565), 10000, '520500.SH')` are evaluated
+- **THEN** `isEtfSecurity` MUST return `true`
+- **AND** `stampDutyLi` MUST equal `0n`
+
+### Requirement: ETF Price Limits Shall Use 3-Decimal BigInt Half-Up Arithmetic
+`calculatePriceLimits(prevClose, securityCode?, securityName?)` SHALL compute statutory daily limit-up and limit-down prices using exact `BigInt` half-up integer arithmetic without IEEE-754 intermediate rounding error, preserving 3 decimal places when `securityCode` matches `isEtfSecurity(securityCode)` and 2 decimal places otherwise. `getPriceLimitRatio()` SHALL remain unchanged.
+
+#### Scenario: Low-priced ETF limit boundaries avoid float truncation and preserve 3 decimals
+- **WHEN** `calculatePriceLimits(0.565, '520500.SH')` is evaluated
+- **THEN** `limitUp` MUST equal `0.622` and `limitDown` MUST equal `0.509`
+- **AND** `isOneWordLimitUp` on a four-price-equal `520500.SH` bar at `0.621` MUST return `false` while `0.622` MUST return `true`

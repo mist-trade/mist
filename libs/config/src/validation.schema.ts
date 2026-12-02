@@ -303,6 +303,24 @@ export const notificationEnvSchema = commonEnvSchema.append({
   OO_ALERT_FEISHU_SECRET: Joi.string().allow('').default(''),
 });
 
+export const BACKTEST_EXECUTION_MODES = Object.freeze({
+  STANDARD: 'standard',
+  PORTFOLIO: 'portfolio',
+  UNLIMITED: 'unlimited',
+} as const);
+
+export type BacktestExecutionMode =
+  (typeof BACKTEST_EXECUTION_MODES)[keyof typeof BACKTEST_EXECUTION_MODES];
+
+export const BACKTEST_BAR_LIMITS = Object.freeze({
+  MIN: 10_000,
+  STANDARD_DEFAULT: 10_000_000,
+  STANDARD_MAX: 50_000_000,
+  PORTFOLIO_DEFAULT: 50_000_000,
+  PORTFOLIO_MAX: 200_000_000,
+  UNLIMITED_SENTINEL: 0,
+} as const);
+
 /**
  * Backtest owns the historical replay runtime and its internal TCP command
  * listener.  These limits are process admission/deadline controls, not
@@ -319,16 +337,56 @@ export const backtestEnvSchema = commonEnvSchema
       .min(60_000)
       .max(86_400_000)
       .default(1_800_000),
-    BACKTEST_MAX_BARS_PER_RUN: Joi.number()
-      .integer()
-      .min(10_000)
-      .max(50_000_000)
-      .default(10_000_000),
+    BACKTEST_EXECUTION_MODE: Joi.string()
+      .valid(
+        BACKTEST_EXECUTION_MODES.STANDARD,
+        BACKTEST_EXECUTION_MODES.PORTFOLIO,
+        BACKTEST_EXECUTION_MODES.UNLIMITED,
+      )
+      .default(BACKTEST_EXECUTION_MODES.STANDARD),
+    BACKTEST_MAX_BARS_PER_RUN: Joi.when('BACKTEST_EXECUTION_MODE', {
+      switch: [
+        {
+          is: BACKTEST_EXECUTION_MODES.PORTFOLIO,
+          then: Joi.number()
+            .integer()
+            .min(BACKTEST_BAR_LIMITS.MIN)
+            .max(BACKTEST_BAR_LIMITS.PORTFOLIO_MAX)
+            .default(BACKTEST_BAR_LIMITS.PORTFOLIO_DEFAULT),
+        },
+        {
+          is: BACKTEST_EXECUTION_MODES.UNLIMITED,
+          then: Joi.alternatives()
+            .try(
+              Joi.number().valid(BACKTEST_BAR_LIMITS.UNLIMITED_SENTINEL),
+              Joi.number()
+                .integer()
+                .min(BACKTEST_BAR_LIMITS.MIN)
+                .max(BACKTEST_BAR_LIMITS.PORTFOLIO_MAX),
+            )
+            .default(BACKTEST_BAR_LIMITS.UNLIMITED_SENTINEL),
+        },
+      ],
+      otherwise: Joi.number()
+        .integer()
+        .min(BACKTEST_BAR_LIMITS.MIN)
+        .max(BACKTEST_BAR_LIMITS.STANDARD_MAX)
+        .default(BACKTEST_BAR_LIMITS.STANDARD_DEFAULT),
+    }),
   })
   .custom((value: Record<string, unknown>, helpers) => {
     if (value.PORT === value.BACKTEST_RPC_PORT) {
       return helpers.message({
         custom: 'PORT and BACKTEST_RPC_PORT must be different',
+      });
+    }
+    if (
+      value.NODE_ENV === 'production' &&
+      value.BACKTEST_EXECUTION_MODE === BACKTEST_EXECUTION_MODES.UNLIMITED
+    ) {
+      return helpers.message({
+        custom:
+          'BACKTEST_EXECUTION_MODE=unlimited is forbidden when NODE_ENV=production',
       });
     }
     return value;

@@ -36,15 +36,24 @@ function loadFixture(): {
   return { tdx: fixture.cases.tdxOneEntry, qmt: fixture.cases.qmtOneEntry };
 }
 
+function assertScaleExact(
+  sealed: { open: number; high: number; low: number; close: number },
+  factor: 100 | 1_000,
+): void {
+  for (const value of [sealed.open, sealed.high, sealed.low, sealed.close]) {
+    expect(Math.abs(value * factor - Math.round(value * factor))).toBeLessThan(
+      1e-9,
+    );
+  }
+}
+
 function assertCentsExact(sealed: {
   open: number;
   high: number;
   low: number;
   close: number;
 }): void {
-  for (const value of [sealed.open, sealed.high, sealed.low, sealed.close]) {
-    expect(Math.abs(value * 100 - Math.round(value * 100))).toBeLessThan(1e-9);
-  }
+  assertScaleExact(sealed, 100);
 }
 
 describe('fixed-point candle contract (S2 gate)', () => {
@@ -250,5 +259,90 @@ describe('fixed-point candle contract (S2 gate)', () => {
     expect(sealed!.high).toBe(540);
     expect(sealed!.low).toBe(5.41);
     assertCentsExact(sealed!);
+  });
+
+  it('seals TDX ETF 520500.SH frame with 3-decimal fixed-point precision', () => {
+    const snapshot = convertTdxNativeSnapshot({
+      securityId: 520,
+      providerSymbol: '520500.SH',
+      capturedAt: '2026-07-25T10:00:00+08:00',
+      native: {
+        Now: 0.501,
+        Open: 0.5,
+        Max: 0.505,
+        Min: 0.498,
+        LastClose: 0.5,
+        Volume: '1000',
+        Amount: '5.01',
+        DateTime: '2026-07-25 10:00:00',
+        ErrorId: 0,
+      },
+    });
+
+    const agg = new OpenCandleAggregator();
+    agg.applySnapshot(snapshot, { priorClosingTotals: null });
+    const sealed = agg.freezeCandidate(
+      520,
+      'tdx',
+      resolveCandleBucket(snapshot.eventTime!)!.bucketStartMs,
+    );
+    expect(sealed).not.toBeNull();
+    assertScaleExact(sealed!, 1_000);
+    expect(sealed!.open).toBe(0.501);
+    expect(sealed!.high).toBe(0.501);
+    expect(sealed!.low).toBe(0.501);
+    expect(sealed!.close).toBe(0.501);
+  });
+
+  it('seals QMT ETF 159915.SZ with 3-decimal OHLC and Decimal8 VWAP clamping', () => {
+    const first = convertQmtNativeSnapshot({
+      securityId: 159,
+      providerSymbol: '159915.SZ',
+      capturedAt: '2026-07-25T10:00:00+08:00',
+      native: {
+        timetag: '20260725 10:00:00',
+        lastPrice: 1.234,
+        open: 1.23,
+        high: 1.236,
+        low: 1.228,
+        lastClose: 1.23,
+        volume: 10000,
+        amount: 1238600,
+      },
+    });
+    const second = convertQmtNativeSnapshot({
+      securityId: 159,
+      providerSymbol: '159915.SZ',
+      capturedAt: '2026-07-25T10:00:30+08:00',
+      native: {
+        timetag: '20260725 10:00:30',
+        lastPrice: 1.234,
+        open: 1.23,
+        high: 1.236,
+        low: 1.228,
+        lastClose: 1.23,
+        volume: 20000,
+        amount: 2477200,
+      },
+    });
+
+    const agg = new OpenCandleAggregator();
+    agg.applySnapshot(first, {
+      priorClosingTotals: {
+        tradingDay: '20260725',
+        cumulativeVolume: '1000000',
+        cumulativeAmount: '1238600',
+      },
+    });
+    agg.applySnapshot(second);
+    const sealed = agg.freezeCandidate(
+      159,
+      'qmt',
+      resolveCandleBucket(first.eventTime!)!.bucketStartMs,
+    );
+    expect(sealed).not.toBeNull();
+    assertScaleExact(sealed!, 1_000);
+    expect(sealed!.open).toBe(1.234);
+    expect(sealed!.high).toBe(1.239);
   });
 });

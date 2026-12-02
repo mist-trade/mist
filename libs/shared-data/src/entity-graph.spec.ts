@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import * as fs from 'fs';
 import * as path from 'path';
 import { DataSource } from 'typeorm';
+import { K } from './entities/k.entity';
 import { MIST_ENTITIES } from './entity-graph';
 
 /**
@@ -57,6 +58,28 @@ describe('TypeORM entity graph guard', () => {
         dataSource as unknown as { buildMetadatas(): Promise<unknown> }
       ).buildMetadatas(),
     ).resolves.toBeUndefined();
+  });
+
+  it('generates LEFT JOIN k_extensions_qmt ON k_id = k.id for K.kExtensionQmt', async () => {
+    const dataSource = new DataSource({
+      type: 'mysql',
+      database: 'metadata-only',
+      entities: [...MIST_ENTITIES],
+      synchronize: false,
+    });
+
+    await (
+      dataSource as unknown as { buildMetadatas(): Promise<unknown> }
+    ).buildMetadatas();
+
+    const sql = dataSource
+      .createQueryBuilder(K, 'k')
+      .leftJoin('k.kExtensionQmt', 'kExtQmt')
+      .getSql();
+
+    expect(sql).toMatch(
+      /LEFT JOIN [`"]?k_extensions_qmt[`"]? [`"]?kExtQmt[`"]? ON [`"]?kExtQmt[`"]?\.[`"]?k_id[`"]?\s*=\s*[`"]?k[`"]?\.[`"]?id[`"]?/,
+    );
   });
 
   it.each(ROOT_INCONFIG_FILES)(

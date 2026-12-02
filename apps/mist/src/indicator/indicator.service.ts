@@ -53,6 +53,21 @@ const K_PREDICATE = {
   AFTER: 'k.timestamp > :after',
 } as const;
 const K_COLUMN = { TIMESTAMP: 'k.timestamp' } as const;
+const CANONICAL_K_COLUMNS = [
+  'k.id',
+  'k.source',
+  'k.period',
+  'k.timestamp',
+  'k.open',
+  'k.high',
+  'k.low',
+  'k.close',
+  'k.volume',
+  'k.amount',
+] as const;
+const K_QMT_EXT_RELATION = 'k.kExtensionQmt';
+const K_QMT_EXT_ALIAS = 'kExtQmt';
+const K_QMT_EXT_COLUMNS = ['kExtQmt.id', 'kExtQmt.suspendFlag'] as const;
 
 interface FindKDataQuery {
   code: string;
@@ -175,18 +190,10 @@ export class IndicatorService {
   ): Promise<readonly StrategyBar[]> {
     const query = this.kRepository
       .createQueryBuilder(K_ALIAS)
-      .select([
-        'k.source',
-        'k.period',
-        'k.timestamp',
-        'k.open',
-        'k.high',
-        'k.low',
-        'k.close',
-        'k.volume',
-        'k.amount',
-      ])
+      .select([...CANONICAL_K_COLUMNS])
       .addSelect('k.securityId')
+      .leftJoin(K_QMT_EXT_RELATION, K_QMT_EXT_ALIAS)
+      .addSelect([...K_QMT_EXT_COLUMNS])
       .where(K_PREDICATE.SECURITY_ID, {
         securityId: params.securityId,
       })

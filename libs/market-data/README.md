@@ -8,10 +8,10 @@
 
 ## 🎯 模块职责
 
-- **精度门控**：`KPriceProjector` 对 `DECIMAL(20,2)` 的 `OHLC` 做 `Number(v).toFixed(2)` 归一，多零不算脏（`1.200` → `1.20`），超 `999999999999999999.99` clamp，`toFixed` 不等极少见已兜住；`volume/amount` `DECIMAL(36,8)` 走 `canonicalDecimalTransformer` → `string` 无损。
+- **精度门控**：`KPriceProjector` 对 `DECIMAL(20,4)` 的 `OHLC` 按证券类型进行精度门控（缺省按 4 位无损保留，显式传入 `securityCode` 时 ETF 保留至 4 位、股票/指数 `toFixed(2)` 归一），多零不算脏（`1.200` → `1.2`），超 `999999999999999999.99` clamp；`volume/amount` `DECIMAL(36,8)` 走 `canonicalDecimalTransformer` → `string` 无损。
 - **数据补全**：`StrategySeriesImputer`（`imputeSeries` / `hydrate + append + trim`，`backfilled/forwardFilled/unavailable`）跨日不补、`0` 是有效锚点、`null/NaN` 才补，`hydrate` 冻结后 `append` 仅 `forwardFill`。
 - **一口气统一**：`prepareMarketData({rawBars: K[]|StrategyBar[], period, requiredBars, historyBars?})` 内部先精度后补齐，原子化输出 `{projected, requestedKlines, droppedKlines, effectiveKlines, diagnostics}`；非法数据修复 + 数据补全一次完成，不留过渡。
-- **TypeORM 走 string 已确认**：`K` 实体的 `DECIMAL` 均经 `canonicalDecimalTransformer` 读为 `string`，再 `toFixed(2)` 基本不丢精度，只有超最大整数才 clamp。
+- **TypeORM 走 string 已确认**：`K` 实体的 `DECIMAL` 均经 `canonicalDecimalTransformer` 读为 `string`，再经 `KPriceProjector` 按证券类型精度门控，只有超最大整数才 clamp。
 
 ---
 
@@ -46,7 +46,7 @@ pipeline.droppedKlines; // 精度门控丢弃数（不作补齐锚点）
 
 ## 📂 关键文件速查
 
-- `src/k-price-projector.ts`：`DECIMAL(20,2)` 投影，多零归一，上限 clamp。
+- `src/k-price-projector.ts`：`DECIMAL(20,4)` 按证券类型精度门控，多零归一，上限 clamp。
 - `src/k-strategy-bar-mapper.ts`：`K → StrategyBar` 唯一真源（`libs/shared-data` 的旧 `mappers` 已直删，无过渡）。
 - `src/strategy-bar.ts` / `src/strategy-market-data.port.ts`：`StrategyBar` / `StrategyMarketDataPort` 领域类型（原 `libs/strategy` 已薄 shimed 到 `@app/market-data`）。
 - `src/projection/strategy-series-imputer.ts`：从 `libs/strategy/projection` 一口气搬入，补全不再单飞。

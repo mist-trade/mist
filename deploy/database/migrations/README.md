@@ -396,4 +396,10 @@ Forward-only. 物理移除信号置信度体系并停用含废弃决策流字段
 2. 保留 `strategy_versions.rule` 不可变审计历史，将 `kind = 'decision_flow'` 且 `status = 'enabled'`、其 `current_version_id` 对应 `rule` JSON 仍含 `minConfidence` 键或 `type = 'CONSENSUS'` 节点的 `strategy_definitions` 置为 `disabled`，防止运行时编译边界 fail-closed 启动报错。
 3. **部署顺序要求**：须先部署（或原子窗口同步部署）不再读写 `confidence` / `confidence_level` 的新版应用镜像，再在非交易时段（15:30 后）执行本迁移；回滚需从迁移前库备份恢复并回退应用镜像。
 
+## 040 — expand_k_price_decimal4
+
+Forward-only. 将 `k` 表的 `open`、`high`、`low`、`close` 四列前向扩容为 `DECIMAL(20,4) NOT NULL`，以无损支持 ETF 3 位报价（0.001 元最小变动单位）与最高 4 位小数等比前复权历史价格：
+1. `ALTER TABLE \`k\`` 同步修改 `open`、`high`、`low`、`close` 为 `decimal(20,4) NOT NULL` 并保留原有中文 `COMMENT`。
+2. **部署与维护窗口要求**：在生产大表上扩展 `DECIMAL` 存储宽度需要表重建（`ALGORITHM=COPY`），必须在非交易时段维护窗口内执行，并预留至少 1 倍 `k` 表大小的可用磁盘空间。
+3. **回滚策略**：普通应用回滚应保留扩容后的 `DECIMAL(20,4)` 列宽而不执行缩容 `ALTER TABLE`，避免截断已写入的 3–4 位 ETF 精度数据。
 

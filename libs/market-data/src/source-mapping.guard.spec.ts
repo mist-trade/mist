@@ -1,7 +1,11 @@
 import { DataSource } from '@app/shared-data';
 import type { K } from '@app/shared-data';
 import { prepareMarketData } from './market-data-pipeline';
-import { mapKToStrategyBar } from './k-strategy-bar-mapper';
+import {
+  createCanonicalStrategyBar,
+  mapKToStrategyBar,
+  resolveSuspendFlag,
+} from './k-strategy-bar-mapper';
 
 /**
  * Source-mapping guard.
@@ -75,5 +79,75 @@ describe('source mapping guard', () => {
     expect(() => mapKToStrategyBar(kRow('mystery'))).toThrow(
       /unsupported historical strategy source/,
     );
+  });
+
+  it('ignores array index when passed as [k].map(mapKToStrategyBar)', () => {
+    const bars = [kRow(DataSource.QMT)].map(mapKToStrategyBar);
+    expect(bars).toHaveLength(1);
+    expect(bars[0].source).toBe(DataSource.QMT);
+    expect(bars[0].securityCode).toBe('000001');
+  });
+
+  it('propagates explicit securityCode and retains 4 decimals for ETF 520500.SH', () => {
+    const etfRow = {
+      ...kRow(DataSource.QMT),
+      security: undefined,
+      open: '1.2345' as unknown as number,
+      high: '1.2345' as unknown as number,
+      low: '1.2345' as unknown as number,
+      close: '1.2345' as unknown as number,
+    } as unknown as K;
+
+    const bar = mapKToStrategyBar(etfRow, { securityCode: '520500.SH' });
+    expect(bar.securityCode).toBe('520500.SH');
+    expect(bar.open).toBe(1.2345);
+    expect(bar.high).toBe(1.2345);
+    expect(bar.low).toBe(1.2345);
+    expect(bar.close).toBe(1.2345);
+    expect('isSuspended' in bar).toBe(false);
+  });
+
+  it('resolves suspendFlag deterministically and omits isSuspended when absent', () => {
+    expect(resolveSuspendFlag(null)).toBeUndefined();
+    expect(resolveSuspendFlag(undefined)).toBeUndefined();
+    expect(resolveSuspendFlag(0)).toBe(false);
+    expect(resolveSuspendFlag('0')).toBe(false);
+    expect(resolveSuspendFlag(1)).toBe(true);
+    expect(resolveSuspendFlag('2')).toBe(true);
+    expect(() => resolveSuspendFlag('bad')).toThrow(TypeError);
+    expect(() => resolveSuspendFlag('')).toThrow(TypeError);
+    expect(() => resolveSuspendFlag(Number.NaN)).toThrow(TypeError);
+
+    const omitted = createCanonicalStrategyBar({
+      securityId: 1,
+      source: 'tdx',
+      period: 1440,
+      timestamp: new Date(Date.UTC(2026, 8, 29, 0, 0)),
+      open: 10,
+      high: 11,
+      low: 9,
+      close: 10.5,
+      volume: '100',
+      amount: '1000',
+    });
+    expect('isSuspended' in omitted).toBe(false);
+
+    const suspendedBar = mapKToStrategyBar({
+      ...kRow(DataSource.QMT),
+      kExtensionQmt: { suspendFlag: 1 } as never,
+    } as unknown as K);
+    expect(suspendedBar.isSuspended).toBe(true);
+
+    const activeBar = mapKToStrategyBar({
+      ...kRow(DataSource.QMT),
+      kExtensionQmt: { suspendFlag: 0 } as never,
+    } as unknown as K);
+    expect(activeBar.isSuspended).toBe(false);
+
+    const nullFlagBar = mapKToStrategyBar({
+      ...kRow(DataSource.QMT),
+      kExtensionQmt: { suspendFlag: null } as never,
+    } as unknown as K);
+    expect('isSuspended' in nullFlagBar).toBe(false);
   });
 });

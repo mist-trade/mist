@@ -16,3 +16,6 @@ export const CRON_MARKET_BREADTH_NIGHTLY_2130 = '30 21 * * 1-5';
 
 /** 09:20 Asia/Shanghai on exchange trading days (Monday - Friday). Pre-market strategy kernel pool warmup barrier. */
 export const CRON_PRE_MARKET_STRATEGY_WARMUP_0920 = '0 20 9 * * 1-5';
+
+/** 09:00 Asia/Shanghai on exchange trading days (Monday - Friday). Pre-market ex-dividend detection & front_ratio refresh. */
+export const CRON_PRE_MARKET_DIVIDEND_CHECK_0900 = '0 0 9 * * 1-5';

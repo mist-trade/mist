@@ -12,6 +12,7 @@ function makeBuilder(rows: unknown[]) {
   for (const method of [
     'select',
     'addSelect',
+    'leftJoin',
     'where',
     'andWhere',
     'orderBy',
@@ -158,6 +159,7 @@ describe('BacktestMarketDataAdapter', () => {
       expect(find).toHaveBeenCalledWith(
         expect.objectContaining({
           where: expect.objectContaining({ source: DataSource.TDX }),
+          relations: { kExtensionQmt: true },
           order: { timestamp: 'DESC' },
           take: 5,
         }),
@@ -309,6 +311,75 @@ describe('BacktestMarketDataAdapter', () => {
       expect(window.bars[0].timestamp.getTime()).toBeLessThan(
         window.bars[1].timestamp.getTime(),
       );
+    });
+
+    it('left-joins kExtensionQmt and propagates suspendFlag across replay readers', async () => {
+      const qmtSuspended = {
+        ...row('2025-07-04T01:30:00.000Z', DataSource.QMT),
+        kExtensionQmt: { id: 11, suspendFlag: 1 },
+      };
+      const qmtActive = {
+        ...row('2025-07-05T01:30:00.000Z', DataSource.QMT),
+        kExtensionQmt: { id: 12, suspendFlag: 0 },
+      };
+      const vendorRow = row('2025-07-03T01:30:00.000Z', DataSource.VENDOR_A);
+
+      const pageQuery = makeBuilder([qmtSuspended, qmtActive]);
+      const find = jest.fn().mockResolvedValue([qmtActive, qmtSuspended]);
+      const adapter = new BacktestMarketDataAdapter({
+        createQueryBuilder: jest.fn().mockReturnValue(pageQuery.builder),
+        find,
+      } as never);
+
+      const page = await adapter.readReplayPage({
+        securityId: 7,
+        selection: { kind: 'provider', source: 'qmt' },
+        period: Period.ONE_MIN,
+        startAt: new Date('2025-07-04T00:00:00.000Z'),
+        endAt: new Date('2025-07-06T00:00:00.000Z'),
+      });
+      expect(pageQuery.calls).toContainEqual({
+        method: 'leftJoin',
+        args: ['k.kExtensionQmt', 'kExtQmt'],
+      });
+      expect(pageQuery.calls).toContainEqual({
+        method: 'addSelect',
+        args: [['kExtQmt.id', 'kExtQmt.suspendFlag']],
+      });
+      expect(page.bars[0].isSuspended).toBe(true);
+      expect(page.bars[1].isSuspended).toBe(false);
+
+      const window = await adapter.loadReplayWindow({
+        securityId: 7,
+        selection: { kind: 'provider', source: 'qmt' },
+        period: Period.ONE_MIN,
+        endAt: new Date('2025-07-06T00:00:00.000Z'),
+        requiredBars: 2,
+      });
+      expect(window.bars.map((bar) => bar.isSuspended)).toEqual([true, false]);
+
+      const canonicalVendorQuery = makeBuilder([vendorRow]);
+      const canonicalQmtQuery = makeBuilder([qmtSuspended]);
+      const canonicalAdapter = new BacktestMarketDataAdapter({
+        createQueryBuilder: jest
+          .fn()
+          .mockReturnValueOnce(canonicalVendorQuery.builder)
+          .mockReturnValueOnce(canonicalQmtQuery.builder),
+      } as never);
+      const canonicalPage = await canonicalAdapter.readReplayPage({
+        securityId: 7,
+        securityCode: '000001',
+        selection: CANONICAL,
+        period: Period.ONE_MIN,
+        startAt: new Date('2025-07-01T00:00:00.000Z'),
+        endAt: new Date('2025-07-10T00:00:00.000Z'),
+      });
+      expect(canonicalVendorQuery.calls).toContainEqual({
+        method: 'leftJoin',
+        args: ['k.kExtensionQmt', 'kExtQmt'],
+      });
+      expect('isSuspended' in canonicalPage.bars[0]).toBe(false);
+      expect(canonicalPage.bars[1].isSuspended).toBe(true);
     });
   });
 });

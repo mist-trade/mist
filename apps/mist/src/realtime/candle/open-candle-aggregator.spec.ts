@@ -9,11 +9,12 @@ function snap(opts: {
   cumulativeAmount?: string | null;
   source?: 'tdx' | 'qmt';
   securityId?: number;
+  providerSymbol?: string;
 }): CanonicalRealtimeSnapshot {
   return {
     source: opts.source ?? 'tdx',
     securityId: opts.securityId ?? 1,
-    providerSymbol: opts.source === 'qmt' ? '600030.SH' : '600030.SH',
+    providerSymbol: opts.providerSymbol ?? '600030.SH',
     eventTime: opts.eventTime,
     capturedAt: opts.eventTime,
     prices: {
@@ -717,5 +718,47 @@ describe('toSealed VWAP bound correction', () => {
         1e-9,
       );
     }
+  });
+
+  it('seals ETF OHLC to 3-decimal fixed point with half-up rounding on the 4th digit', () => {
+    const sealed = toSealed(
+      makeState({
+        providerSymbol: '520500.SH',
+        open: 0.501,
+        high: 0.518,
+        low: 0.499,
+        close: 0.5015,
+        volumeDelta: null,
+        amountDelta: null,
+      }),
+    );
+
+    expect(sealed.open).toBe(0.501);
+    expect(sealed.high).toBe(0.518);
+    expect(sealed.low).toBe(0.499);
+    expect(sealed.close).toBe(0.502);
+
+    for (const value of [sealed.open, sealed.high, sealed.low, sealed.close]) {
+      expect(Math.abs(value * 1000 - Math.round(value * 1000))).toBeLessThan(
+        1e-9,
+      );
+    }
+  });
+
+  it('clamps ETF VWAP at 3-decimal fixed-point precision', () => {
+    const sealed = toSealed(
+      makeState({
+        providerSymbol: '510300.SH',
+        open: 0.51,
+        high: 0.515,
+        low: 0.505,
+        close: 0.512,
+        volumeDelta: '10000',
+        amountDelta: '5186',
+      }),
+    );
+
+    expect(sealed.high).toBe(0.519);
+    expect(sealed.low).toBe(0.505);
   });
 });

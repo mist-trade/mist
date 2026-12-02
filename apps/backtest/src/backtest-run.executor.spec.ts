@@ -29,6 +29,8 @@ import {
   alignEquityReturns,
   BacktestRunExecutor,
   collectSortedDates,
+  ReplayBudget,
+  resolveBacktestMaxBarsPerRun,
 } from './backtest-run.executor';
 
 function run() {
@@ -413,6 +415,125 @@ describe('BacktestRunExecutor', () => {
         status: BacktestRunStatus.FAILED,
         errorMessage: 'BACKTEST_BAR_LIMIT_EXCEEDED',
       }),
+    );
+  });
+
+  it('resolves mode-aware bar budgets and enforces timeout even in unlimited mode', async () => {
+    expect(resolveBacktestMaxBarsPerRun(undefined, undefined)).toBe(10_000_000);
+    expect(resolveBacktestMaxBarsPerRun('standard', undefined)).toBe(
+      10_000_000,
+    );
+    expect(resolveBacktestMaxBarsPerRun('standard', 25_000_000)).toBe(
+      25_000_000,
+    );
+    expect(resolveBacktestMaxBarsPerRun('portfolio', undefined)).toBe(
+      50_000_000,
+    );
+    expect(resolveBacktestMaxBarsPerRun('portfolio', 150_000_000)).toBe(
+      150_000_000,
+    );
+    expect(resolveBacktestMaxBarsPerRun('unlimited', undefined)).toBe(
+      Number.POSITIVE_INFINITY,
+    );
+    expect(resolveBacktestMaxBarsPerRun('unlimited', 0)).toBe(
+      Number.POSITIVE_INFINITY,
+    );
+    expect(resolveBacktestMaxBarsPerRun('unlimited', 120_000_000)).toBe(
+      120_000_000,
+    );
+
+    const portfolioBudget = new ReplayBudget(
+      resolveBacktestMaxBarsPerRun('portfolio', undefined),
+      Date.now() + 60_000,
+    );
+    portfolioBudget.consumed = 17_600_000;
+    expect(() => portfolioBudget.consume()).not.toThrow();
+    portfolioBudget.consumed = 35_999_999;
+    expect(() => portfolioBudget.consume()).not.toThrow();
+    expect(portfolioBudget.consumed).toBe(36_000_000);
+    portfolioBudget.consumed = 50_000_000;
+    expect(() => portfolioBudget.consume()).toThrow(
+      'BACKTEST_BAR_LIMIT_EXCEEDED',
+    );
+
+    const unlimitedBudget = new ReplayBudget(
+      resolveBacktestMaxBarsPerRun('unlimited', 0),
+      Date.now() + 60_000,
+    );
+    unlimitedBudget.consumed = 50_000_000;
+    expect(() => unlimitedBudget.consume()).not.toThrow();
+
+    const expiredUnlimitedBudget = new ReplayBudget(
+      resolveBacktestMaxBarsPerRun('unlimited', 0),
+      Date.now() - 1,
+    );
+    expect(() => expiredUnlimitedBudget.consume()).toThrow(
+      'BACKTEST_EXECUTION_TIMEOUT',
+    );
+
+    const fixture = executor();
+    fixture.current.period = Period.ONE_MIN;
+    fixture.current.startDate = new Date('2026-08-04T01:42:00.000Z');
+    fixture.current.targetUniverse = ['600000.SH'];
+    fixture.dependencies.securityRepository.find.mockResolvedValue([
+      { id: 9, code: '600000.SH' },
+    ]);
+    (fixture.dependencies.config.get as jest.Mock).mockImplementation(
+      (key: string) => {
+        if (key === 'BACKTEST_RUN_TIMEOUT_MS') return 60_000;
+        if (key === 'BACKTEST_EXECUTION_MODE') return 'unlimited';
+        if (key === 'BACKTEST_MAX_BARS_PER_RUN') return 0;
+        return undefined;
+      },
+    );
+    fixture.dependencies.marketData.loadReplayWindow.mockResolvedValue({
+      bars: [
+        strategyBar('2026-08-04T01:30:00.000Z'),
+        strategyBar('2026-08-04T01:31:00.000Z'),
+      ],
+    });
+    fixture.dependencies.marketData.readReplayPage.mockResolvedValue({
+      bars: [strategyBar('2026-08-04T01:42:00.000Z')],
+      nextAfterTimestamp: null,
+    });
+
+    await fixture.instance.execute(fixture.current.id);
+
+    expect(completedUpdateCall(fixture).status).toBe(
+      BacktestRunStatus.COMPLETED,
+    );
+
+    const portfolioFixture = executor();
+    portfolioFixture.current.period = Period.ONE_MIN;
+    portfolioFixture.current.startDate = new Date('2026-08-04T01:42:00.000Z');
+    portfolioFixture.current.targetUniverse = ['600000.SH'];
+    portfolioFixture.dependencies.securityRepository.find.mockResolvedValue([
+      { id: 9, code: '600000.SH' },
+    ]);
+    (portfolioFixture.dependencies.config.get as jest.Mock).mockImplementation(
+      (key: string) => {
+        if (key === 'BACKTEST_RUN_TIMEOUT_MS') return 60_000;
+        if (key === 'BACKTEST_EXECUTION_MODE') return 'portfolio';
+        return undefined;
+      },
+    );
+    portfolioFixture.dependencies.marketData.loadReplayWindow.mockResolvedValue(
+      {
+        bars: [
+          strategyBar('2026-08-04T01:30:00.000Z'),
+          strategyBar('2026-08-04T01:31:00.000Z'),
+        ],
+      },
+    );
+    portfolioFixture.dependencies.marketData.readReplayPage.mockResolvedValue({
+      bars: [strategyBar('2026-08-04T01:42:00.000Z')],
+      nextAfterTimestamp: null,
+    });
+
+    await portfolioFixture.instance.execute(portfolioFixture.current.id);
+
+    expect(completedUpdateCall(portfolioFixture).status).toBe(
+      BacktestRunStatus.COMPLETED,
     );
   });
 });

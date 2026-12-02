@@ -113,10 +113,12 @@ export class StrategySeriesImputer {
       const projected = this.bars[i];
       if (projected.tradingDay !== this.lastTradingDay) break;
       if (this.lastOhlc === null) this.lastOhlc = projected.ohlc.effective;
-      if (this.lastVolume === null)
-        this.lastVolume = projected.volume.effective;
-      if (this.lastAmount === null)
-        this.lastAmount = projected.amount.effective;
+      if (!projected.rawBar.isSuspended) {
+        if (this.lastVolume === null)
+          this.lastVolume = projected.volume.effective;
+        if (this.lastAmount === null)
+          this.lastAmount = projected.amount.effective;
+      }
       if (
         this.lastOhlc !== null &&
         this.lastVolume !== null &&
@@ -148,12 +150,23 @@ export class StrategySeriesImputer {
       this.lastVolume = null;
       this.lastAmount = null;
     }
+    const isSuspended = bar.isSuspended === true;
     const ohlc = projectOhlcAppend(bar, this.lastOhlc);
-    const volume = projectQuantityAppend(bar.volume, this.lastVolume);
-    const amount = projectQuantityAppend(bar.amount, this.lastAmount);
+    const volume = projectQuantityAppend(
+      bar.volume,
+      this.lastVolume,
+      isSuspended,
+    );
+    const amount = projectQuantityAppend(
+      bar.amount,
+      this.lastAmount,
+      isSuspended,
+    );
     if (ohlc.effective !== null) this.lastOhlc = ohlc.effective;
-    if (volume.effective !== null) this.lastVolume = volume.effective;
-    if (amount.effective !== null) this.lastAmount = amount.effective;
+    if (!isSuspended) {
+      if (volume.effective !== null) this.lastVolume = volume.effective;
+      if (amount.effective !== null) this.lastAmount = amount.effective;
+    }
     const projected = Object.freeze({
       rawBar: bar,
       tradingDay,
@@ -207,12 +220,14 @@ function imputeDay(
   const amountAnchors = new Array<boolean>(count);
   for (let offset = 0; offset < count; offset += 1) {
     const bar = bars[start + offset];
+    const isSuspended = bar.isSuspended === true;
     ohlcAnchors[offset] = isOhlcAnchor(bar);
-    volumeAnchors[offset] = isQuantityAnchor(bar.volume);
-    amountAnchors[offset] = isQuantityAnchor(bar.amount);
+    volumeAnchors[offset] = isSuspended ? false : isQuantityAnchor(bar.volume);
+    amountAnchors[offset] = isSuspended ? false : isQuantityAnchor(bar.amount);
   }
   for (let offset = 0; offset < count; offset += 1) {
     const bar = bars[start + offset];
+    const isSuspended = bar.isSuspended === true;
     out.push(
       Object.freeze({
         rawBar: bar,
@@ -225,6 +240,7 @@ function imputeDay(
           bar.volume,
           volumeAnchors,
           offset,
+          isSuspended,
         ),
         amount: imputeQuantity(
           bars,
@@ -233,6 +249,7 @@ function imputeDay(
           bar.amount,
           amountAnchors,
           offset,
+          isSuspended,
         ),
       }),
     );
@@ -287,6 +304,20 @@ function imputeOhlc(
   });
 }
 
+function projectSuspendedQuantity(
+  raw: string | null,
+): ProjectedStrategyQuantity {
+  if (raw === null) {
+    return Object.freeze({
+      raw: null,
+      effective: null,
+      resolution: 'unavailable',
+    });
+  }
+  Decimal8.parseCanonical(raw);
+  return Object.freeze({ raw, effective: raw, resolution: 'observed' });
+}
+
 function imputeQuantity(
   bars: readonly StrategyBar[],
   start: number,
@@ -294,7 +325,11 @@ function imputeQuantity(
   raw: string | null,
   anchors: readonly boolean[],
   offset: number,
+  isSuspended: boolean,
 ): ProjectedStrategyQuantity {
+  if (isSuspended) {
+    return projectSuspendedQuantity(raw);
+  }
   if (anchors[offset]) {
     return Object.freeze({ raw, effective: raw, resolution: 'observed' });
   }
@@ -344,7 +379,11 @@ function projectOhlcAppend(
 function projectQuantityAppend(
   raw: string | null,
   lastAnchor: string | null,
+  isSuspended: boolean,
 ): ProjectedStrategyQuantity {
+  if (isSuspended) {
+    return projectSuspendedQuantity(raw);
+  }
   if (isQuantityAnchor(raw)) {
     return Object.freeze({ raw, effective: raw, resolution: 'observed' });
   }

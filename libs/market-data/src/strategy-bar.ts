@@ -33,4 +33,5 @@ export interface StrategyBar {
   readonly volume: string | null;
   readonly amount: string | null;
   readonly type: StrategyBarType;
+  readonly isSuspended?: boolean;
 }

@@ -21,3 +21,31 @@ export const BEIJING_DATE_SUFFIX = Object.freeze({
   START_OF_DAY: 'T00:00:00+08:00',
   END_OF_DAY: 'T23:59:59+08:00',
 } as const);
+
+export const DIVIDEND_INSPECTION_CONFIG = Object.freeze({
+  DEVIATION_THRESHOLD: 0.005,
+  HEALTH_PROBE_PATH: '/health',
+  PERCENT_MULTIPLIER: 100,
+  PERCENT_DECIMALS: 2,
+  PRICE_DECIMALS: 4,
+} as const);
+
+export const DIVIDEND_INSPECTION_STATUS = Object.freeze({
+  PASSED: 'PASSED',
+  PARTIAL_FAILED: 'PARTIAL_FAILED',
+  DEGRADED_QMT_UNAVAILABLE: 'DEGRADED_QMT_UNAVAILABLE',
+  SKIPPED_NO_PREVIOUS_TRADING_DAY: 'SKIPPED_NO_PREVIOUS_TRADING_DAY',
+} as const);
+
+export const DIVIDEND_FEISHU_TITLES = Object.freeze({
+  DEGRADED: '⚠️ 09:00 盘前除权巡检降级 (QMT 不可用)',
+  PARTIAL_FAILED: '🔴 09:00 盘前除权巡检部分失败 (需人工核查)',
+  REFRESHED: '🔄 09:00 盘前除权巡检已自动重刷 front_ratio',
+} as const);
+
+export const DIVIDEND_SKIP_REASONS = Object.freeze({
+  INDEX_SECURITY: 'index_security',
+  INVALID_FORMAT_CODE: 'invalid_format_code',
+  MISSING_MYSQL_PREV_CLOSE: 'missing_mysql_prev_close',
+  MISSING_PROVIDER_PRE_CLOSE: 'missing_provider_pre_close',
+} as const);

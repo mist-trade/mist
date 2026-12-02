@@ -12,6 +12,13 @@ interface DecimalRow extends RowDataPacket {
   amount: string | null;
 }
 
+interface PriceDecimalRow extends RowDataPacket {
+  open: string;
+  high: string;
+  low: string;
+  close: string;
+}
+
 const mysqlUrl = process.env.MIST_TEST_MYSQL_URL;
 const describeWithTestMySQL = mysqlUrl ? describe : describe.skip;
 
@@ -80,6 +87,81 @@ describeWithTestMySQL('K exact decimal real MySQL gate', () => {
         },
         { volume: '0.00000000', amount: '0.00000000' },
         { volume: null, amount: null },
+      ]);
+    } finally {
+      await connection.end();
+    }
+  });
+
+  it('has non-null DECIMAL(20,4) open, high, low, and close columns', async () => {
+    if (!mysqlUrl) throw new Error('MIST_TEST_MYSQL_URL is required');
+    const connection = await createConnection(mysqlUrl);
+    try {
+      const [rows] = await connection.query<ColumnRow[]>(
+        `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE
+           FROM information_schema.COLUMNS
+          WHERE TABLE_SCHEMA = DATABASE()
+            AND TABLE_NAME = 'k'
+            AND COLUMN_NAME IN ('open', 'high', 'low', 'close')
+          ORDER BY COLUMN_NAME`,
+      );
+      expect(rows).toEqual([
+        {
+          COLUMN_NAME: 'close',
+          COLUMN_TYPE: 'decimal(20,4)',
+          IS_NULLABLE: 'NO',
+        },
+        {
+          COLUMN_NAME: 'high',
+          COLUMN_TYPE: 'decimal(20,4)',
+          IS_NULLABLE: 'NO',
+        },
+        {
+          COLUMN_NAME: 'low',
+          COLUMN_TYPE: 'decimal(20,4)',
+          IS_NULLABLE: 'NO',
+        },
+        {
+          COLUMN_NAME: 'open',
+          COLUMN_TYPE: 'decimal(20,4)',
+          IS_NULLABLE: 'NO',
+        },
+      ]);
+    } finally {
+      await connection.end();
+    }
+  });
+
+  it('round-trips 4-decimal OHLC prices without truncation', async () => {
+    if (!mysqlUrl) throw new Error('MIST_TEST_MYSQL_URL is required');
+    const connection = await createConnection(mysqlUrl);
+    try {
+      await connection.query(
+        `CREATE TEMPORARY TABLE mist_k_price_decimal4_roundtrip (
+           id int NOT NULL AUTO_INCREMENT PRIMARY KEY,
+           open decimal(20,4) NOT NULL,
+           high decimal(20,4) NOT NULL,
+           low decimal(20,4) NOT NULL,
+           close decimal(20,4) NOT NULL
+         )`,
+      );
+      await connection.execute(
+        `INSERT INTO mist_k_price_decimal4_roundtrip (open, high, low, close)
+         VALUES (?, ?, ?, ?)`,
+        ['0.5010', '1.2345', '3900.0000', '0.0000'],
+      );
+      const [rows] = await connection.query<PriceDecimalRow[]>(
+        `SELECT open, high, low, close
+           FROM mist_k_price_decimal4_roundtrip
+          ORDER BY id`,
+      );
+      expect(rows).toEqual([
+        {
+          open: '0.5010',
+          high: '1.2345',
+          low: '3900.0000',
+          close: '0.0000',
+        },
       ]);
     } finally {
       await connection.end();

@@ -40,8 +40,12 @@ const REPLAY_PREDICATE = {
   AFTER: 'k.timestamp > :after',
 } as const;
 const REPLAY_COLUMN = { TIMESTAMP: 'k.timestamp' } as const;
+const REPLAY_QMT_EXT_RELATION = 'k.kExtensionQmt';
+const REPLAY_QMT_EXT_ALIAS = 'kExtQmt';
+const REPLAY_QMT_EXT_COLUMNS = ['kExtQmt.id', 'kExtQmt.suspendFlag'] as const;
 
 const REPLAY_BAR_COLUMNS = [
+  'k.id',
   'k.source',
   'k.period',
   'k.timestamp',
@@ -93,11 +97,16 @@ export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
         period: criteria.period,
         timestamp: LessThan(criteria.endAt),
       },
+      relations: { kExtensionQmt: true },
       order: { timestamp: 'DESC' },
       take: criteria.requiredBars,
     });
     return {
-      bars: rows.reverse().map(mapKToStrategyBar),
+      bars: rows
+        .reverse()
+        .map((row) =>
+          mapKToStrategyBar(row, { securityCode: criteria.securityCode }),
+        ),
     };
   }
 
@@ -124,6 +133,8 @@ export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
       .createQueryBuilder(REPLAY_ALIAS)
       .select([...REPLAY_BAR_COLUMNS])
       .addSelect('k.securityId')
+      .leftJoin(REPLAY_QMT_EXT_RELATION, REPLAY_QMT_EXT_ALIAS)
+      .addSelect([...REPLAY_QMT_EXT_COLUMNS])
       .where(REPLAY_PREDICATE.SECURITY_ID, {
         securityId: criteria.securityId,
       })
@@ -145,7 +156,9 @@ export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
       .limit(BACKTEST_REPLAY_PAGE_SIZE);
 
     const rows = await query.getMany();
-    const bars = rows.map(mapKToStrategyBar);
+    const bars = rows.map((row) =>
+      mapKToStrategyBar(row, { securityCode: criteria.securityCode }),
+    );
     return {
       bars,
       nextAfterTimestamp:
@@ -162,6 +175,8 @@ export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
       .createQueryBuilder(REPLAY_ALIAS)
       .select([...REPLAY_BAR_COLUMNS])
       .addSelect('k.securityId')
+      .leftJoin(REPLAY_QMT_EXT_RELATION, REPLAY_QMT_EXT_ALIAS)
+      .addSelect([...REPLAY_QMT_EXT_COLUMNS])
       .where(REPLAY_PREDICATE.SECURITY_ID, {
         securityId: params.securityId,
       })

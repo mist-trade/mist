@@ -53,4 +53,19 @@ describe('realtime candle Redis wire contract', () => {
       }),
     ).toThrow('Invalid closed-candle metadata');
   });
+
+  it('round-trips 3-4 decimal ETF OHLC prices through JSON serialization losslessly', () => {
+    const etfRecord = {
+      ...record,
+      o: 0.501,
+      h: 0.525,
+      l: 0.498,
+      c: 1.2345,
+    };
+
+    const decoded = decodeRealtimeClosedCandleRecordV1(
+      JSON.parse(JSON.stringify(etfRecord)),
+    );
+    expect(decoded).toEqual(etfRecord);
+  });
 });

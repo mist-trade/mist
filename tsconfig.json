@@ -93,6 +93,9 @@
       "@app/market-data": [
         "libs/market-data/src/index.ts"
       ],
+      "@app/market-data/panel": [
+        "libs/market-data/src/panel/index.ts"
+      ],
       "@app/market-data/*": [
         "libs/market-data/src/*"
       ]

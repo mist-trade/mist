@@ -23,6 +23,7 @@ describe('IndicatorService', () => {
   const canonicalBuilder = {
     select: jest.fn().mockReturnThis(),
     addSelect: jest.fn().mockReturnThis(),
+    leftJoin: jest.fn().mockReturnThis(),
     where: jest.fn().mockReturnThis(),
     andWhere: jest.fn().mockReturnThis(),
     orderBy: jest.fn().mockReturnThis(),
@@ -153,6 +154,14 @@ describe('IndicatorService', () => {
     });
 
     expect(mockKRepository.createQueryBuilder).toHaveBeenCalledWith('k');
+    expect(canonicalBuilder.leftJoin).toHaveBeenCalledWith(
+      'k.kExtensionQmt',
+      'kExtQmt',
+    );
+    expect(canonicalBuilder.addSelect).toHaveBeenCalledWith([
+      'kExtQmt.id',
+      'kExtQmt.suspendFlag',
+    ]);
     expect(canonicalBuilder.andWhere).toHaveBeenCalledWith(
       'k.period = :period',
       { period: Period.ONE_MIN },
@@ -161,5 +170,57 @@ describe('IndicatorService', () => {
       'k.source = :source',
       { source: DataSource.QMT },
     );
+  });
+
+  it('propagates kExtensionQmt.suspendFlag and omits it when extension is absent', async () => {
+    jest.spyOn(CanonicalPolicyLoader, 'load').mockReturnValue({
+      version: 'test-policy',
+      defaults: { '1': [{ source: DataSource.QMT }] },
+    } as never);
+    mockSecurityRepository.findOneBy.mockResolvedValue({
+      id: 1,
+      code: '000001',
+    });
+    canonicalBuilder.getMany.mockResolvedValueOnce([
+      {
+        id: 10,
+        securityId: 1,
+        source: DataSource.QMT,
+        period: Period.ONE_MIN,
+        timestamp: new Date('2026-07-02T09:30:00+08:00'),
+        open: '10.00',
+        high: '10.50',
+        low: '9.80',
+        close: '10.20',
+        volume: '0',
+        amount: '0',
+        kExtensionQmt: { id: 99, suspendFlag: 1 },
+      },
+      {
+        id: 11,
+        securityId: 1,
+        source: DataSource.QMT,
+        period: Period.ONE_MIN,
+        timestamp: new Date('2026-07-02T09:31:00+08:00'),
+        open: '10.20',
+        high: '10.60',
+        low: '10.00',
+        close: '10.40',
+        volume: '100',
+        amount: '1040',
+        kExtensionQmt: null,
+      },
+    ]);
+
+    const bars = await service.findKData({
+      code: '000001',
+      period: Period.ONE_MIN,
+      startDate: new Date('2026-07-02T09:30:00+08:00'),
+      endDate: new Date('2026-07-02T10:30:00+08:00'),
+    });
+
+    expect(bars).toHaveLength(2);
+    expect(bars[0].isSuspended).toBe(true);
+    expect('isSuspended' in bars[1]).toBe(false);
   });
 });

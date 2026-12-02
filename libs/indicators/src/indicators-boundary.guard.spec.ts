@@ -4,6 +4,14 @@ import ts from 'typescript';
 
 const repositoryRoot = process.cwd();
 const libraryRoot = join(repositoryRoot, 'libs', 'indicators', 'src');
+const panelDataRoot = join(
+  repositoryRoot,
+  'libs',
+  'market-data',
+  'src',
+  'panel',
+);
+const polarsAllowedRoots = [libraryRoot, panelDataRoot] as const;
 const runtimeFiles = typescriptFiles(libraryRoot).filter(
   (file) => !file.endsWith('.spec.ts'),
 );
@@ -78,18 +86,52 @@ describe('Indicators pure boundary', () => {
     expect(violations).toEqual([]);
   });
 
-  it('confines the nodejs-polars dependency to this library', () => {
+  it('confines the nodejs-polars dependency to indicators and the panel data layer', () => {
     const violations = allSourceFiles()
-      .filter((file) => !file.startsWith(`${libraryRoot}${sep}`))
+      .filter((file) => !isAllowedPolarsFile(file))
       .flatMap((file) =>
         importsOf(file)
-          .filter((source) => source === 'nodejs-polars')
+          .filter(isPolarsImport)
           .map((source) => `${relative(repositoryRoot, file)} -> ${source}`),
       );
 
     expect(violations).toEqual([]);
+    expect(
+      polarsAllowedRoots.map((root) => relative(repositoryRoot, root)),
+    ).toEqual([
+      join('libs', 'indicators', 'src'),
+      join('libs', 'market-data', 'src', 'panel'),
+    ]);
+    expect(
+      isAllowedPolarsFile(
+        join(repositoryRoot, 'apps', 'mist', 'src', 'app.module.ts'),
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedPolarsFile(
+        join(repositoryRoot, 'libs', 'strategy', 'src', 'index.ts'),
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedPolarsFile(
+        join(repositoryRoot, 'libs', 'market-data', 'src', 'index.ts'),
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedPolarsFile(join(panelDataRoot, 'panel-feature.engine.ts')),
+    ).toBe(true);
+    expect(isPolarsImport('nodejs-polars')).toBe(true);
+    expect(isPolarsImport('nodejs-polars/lazy')).toBe(true);
   });
 });
+
+function isAllowedPolarsFile(file: string): boolean {
+  return polarsAllowedRoots.some((root) => file.startsWith(`${root}${sep}`));
+}
+
+function isPolarsImport(source: string): boolean {
+  return source === 'nodejs-polars' || source.startsWith('nodejs-polars/');
+}
 
 function isForbiddenPackage(source: string): boolean {
   return forbiddenPackagePrefixes.some(

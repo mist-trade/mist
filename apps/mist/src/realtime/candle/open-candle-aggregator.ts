@@ -1,6 +1,21 @@
-import { Decimal8 } from '@app/decimal';
+import { Decimal8, normalizeExternalDecimalText } from '@app/decimal';
 import { CANDLE_FIELDS, CANDLE_STATUS, CANDLE_VALIDITY } from '@app/constants';
+import { isEtfSecurity } from '@app/market-data/price-limit.util';
 import { Injectable } from '@nestjs/common';
+
+const DEFAULT_SEALED_PRICE_SCALE = 2;
+const ETF_SEALED_PRICE_SCALE = 3;
+const SEALED_PRICE_MICRO_DIGITS = 6;
+
+function roundToPriceScale(value: number, isEtf: boolean): number {
+  const scale = isEtf ? ETF_SEALED_PRICE_SCALE : DEFAULT_SEALED_PRICE_SCALE;
+  const canonical = normalizeExternalDecimalText(
+    value.toFixed(SEALED_PRICE_MICRO_DIGITS),
+  );
+  return Number(
+    Decimal8.parseCanonical(canonical).roundToScale(scale).formatCanonical(),
+  );
+}
 import type {
   CanonicalRealtimeSnapshot,
   RealtimeSource,
@@ -605,6 +620,10 @@ function toClosingSnapshot(
 }
 
 export function toSealed(state: OpenCandleState): SealedCandle {
+  const isEtf = isEtfSecurity(state.providerSymbol);
+  const priceScale = isEtf
+    ? ETF_SEALED_PRICE_SCALE
+    : DEFAULT_SEALED_PRICE_SCALE;
   let high = state.high;
   let low = state.low;
 
@@ -614,8 +633,8 @@ export function toSealed(state: OpenCandleState): SealedCandle {
   // band when intrabucket price spikes land between samples. Clamp the band
   // to include VWAP so the sealed candle is always self-consistent.
   // Fixed-point contract (F1-q): amount/volume divide in Decimal8 (BigInt,
-  // scale-8) with half-up rounding to 2 decimals — no binary-float
-  // intermediate arithmetic.
+  // scale-8) with half-up rounding — 2 decimals for stocks/indices and
+  // 3 decimals for ETFs, no binary-float intermediate arithmetic.
   if (state.volumeDelta && state.amountDelta) {
     const volume = Decimal8.parseCanonical(state.volumeDelta);
     const amount = Decimal8.parseCanonical(state.amountDelta);
@@ -623,18 +642,18 @@ export function toSealed(state: OpenCandleState): SealedCandle {
       volume.compare(Decimal8.ZERO) > 0 &&
       amount.compare(Decimal8.ZERO) > 0
     ) {
-      const vwapCents = amount.divideRoundHalfUp(volume).roundToScale(2);
-      const vwap = Number(vwapCents.formatCanonical());
+      const vwapScaled = amount
+        .divideRoundHalfUp(volume)
+        .roundToScale(priceScale);
+      const vwap = Number(vwapScaled.formatCanonical());
       high = Math.max(high, vwap);
       low = Math.min(low, vwap);
     }
   }
 
-  // Fixed-point output contract: every sealed numeric field is 2-decimal
-  // (cents-exact, `v * 100` is an integer), matching MySQL DECIMAL(20,2).
-  // 北交所 3 位价格接入时重评（spec: fixed-point-candle-arithmetic）。
-  const toCents = (value: number): number => Math.round(value * 100) / 100;
-
+  // Fixed-point output contract: stocks/indices seal to 2 decimals (cents,
+  // `v * 100` is an integer), and ETFs seal to 3 decimals (li, `v * 1000`
+  // is an integer), both using deterministic half-up rounding.
   return {
     tradingDay: state.tradingDay,
     source: state.source,
@@ -643,10 +662,10 @@ export function toSealed(state: OpenCandleState): SealedCandle {
     session: state.session,
     bucketStartMs: state.bucketStartMs,
     bucketEndMs: state.bucketEndMs,
-    open: toCents(state.open),
-    high: toCents(high),
-    low: toCents(low),
-    close: toCents(state.close),
+    open: roundToPriceScale(state.open, isEtf),
+    high: roundToPriceScale(high, isEtf),
+    low: roundToPriceScale(low, isEtf),
+    close: roundToPriceScale(state.close, isEtf),
     volume: state.volumeDelta,
     amount: state.amountDelta,
     closingCumulativeVolume: state.lastCumulativeVolume,

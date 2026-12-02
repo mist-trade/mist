@@ -1,5 +1,9 @@
 export { KPriceProjector } from './k-price-projector';
-export type { StrategyPriceInput } from './k-price-projector';
+export type {
+  KPriceProjectorOptions,
+  StrategyPriceInput,
+  StrategyPriceScale,
+} from './k-price-projector';
 export {
   VENDOR_CSV_COLUMNS,
   VendorImportError,
@@ -22,11 +26,56 @@ export type {
 } from './vendor-import/vendor-import';
 export { VENDOR_A_QUALITY_PROFILES } from './vendor-import/vendor-a-quality-profiles';
 export {
+  ETF_AMOUNT_THOUSAND_YUAN_TO_YUAN_MULTIPLIER,
+  ETF_DAILY_KNOWN_MISSING_DATES,
+  ETF_DAILY_PERIOD,
+  ETF_DAILY_REQUIRED_COLUMNS,
+  ETF_DAILY_SOURCE,
+  ETF_DAILY_TS_CODE_PATTERN,
+  ETF_PRICE_DECIMALS,
+  ETF_QUANTITY_DECIMALS,
+  ETF_RECONCILE_DEFAULT_PRICE_TOLERANCE,
+  ETF_RECONCILE_DEFAULT_VOLUME_TOLERANCE,
+  ETF_RECONCILE_RATIO_DRIFT_FLOOR,
+  ETF_RECONCILE_RATIO_SPREAD_CAP,
+  ETF_TS_CODE_KINDS,
+  ETF_VOLUME_LOT_TO_SHARE_MULTIPLIER,
+  EtfDailyImportError,
+  classifyEtfTsCode,
+  formatEtfDailyCsvLine,
+  normalizeEtfTradeDate,
+  normalizeEtfTsCode,
+  reconcileVendorAgainstQmt,
+  transformEtfDailyRows,
+} from './vendor-import/etf-daily-import';
+export type {
+  EtfDailyNormalizedKRow,
+  EtfDailyRawRow,
+  EtfDailySecuritySummary,
+  EtfDailyTransformResult,
+  EtfDailyTransformSummary,
+  EtfRatioShiftHint,
+  EtfReconcileBarInput,
+  EtfReconcileMismatch,
+  EtfReconcileMismatchKind,
+  EtfReconcileOptions,
+  EtfReconcileReport,
+  EtfTsCodeClassification,
+  MissingEtfSecurity,
+  NormalizedEtfTsCode,
+  SkippedEmptyEtfSecurity,
+  UnrepairableAdjFactorDetail,
+} from './vendor-import/etf-daily-import';
+export {
   mapKToStrategyBar,
   assertOhlcTopology,
   createCanonicalStrategyBar,
+  resolveSuspendFlag,
 } from './k-strategy-bar-mapper';
-export type { CanonicalStrategyBarInput } from './k-strategy-bar-mapper';
+export type {
+  CanonicalStrategyBarInput,
+  MapKToStrategyBarOptions,
+} from './k-strategy-bar-mapper';
 export type {
   StrategyBar,
   StrategyBarType,

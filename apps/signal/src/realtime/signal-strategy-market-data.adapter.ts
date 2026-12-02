@@ -34,6 +34,25 @@ import { Repository } from 'typeorm';
 import { SignalRealtimeRedisService } from './signal-realtime-redis.service';
 
 const REALTIME_PERIODS = new Set<number>(REALTIME_STRATEGY_PERIODS);
+const CANONICAL_K_ALIAS = 'k';
+const CANONICAL_K_COLUMNS = [
+  'k.id',
+  'k.source',
+  'k.period',
+  'k.timestamp',
+  'k.open',
+  'k.high',
+  'k.low',
+  'k.close',
+  'k.volume',
+  'k.amount',
+] as const;
+const CANONICAL_QMT_EXT_RELATION = 'k.kExtensionQmt';
+const CANONICAL_QMT_EXT_ALIAS = 'kExtQmt';
+const CANONICAL_QMT_EXT_COLUMNS = [
+  'kExtQmt.id',
+  'kExtQmt.suspendFlag',
+] as const;
 
 @Injectable()
 export class SignalStrategyMarketDataAdapter
@@ -123,19 +142,11 @@ export class SignalStrategyMarketDataAdapter
     params: CanonicalSegmentRead,
   ): Promise<readonly StrategyBar[]> {
     const query = this.kRepository
-      .createQueryBuilder('k')
-      .select([
-        'k.source',
-        'k.period',
-        'k.timestamp',
-        'k.open',
-        'k.high',
-        'k.low',
-        'k.close',
-        'k.volume',
-        'k.amount',
-      ])
+      .createQueryBuilder(CANONICAL_K_ALIAS)
+      .select([...CANONICAL_K_COLUMNS])
       .addSelect('k.securityId')
+      .leftJoin(CANONICAL_QMT_EXT_RELATION, CANONICAL_QMT_EXT_ALIAS)
+      .addSelect([...CANONICAL_QMT_EXT_COLUMNS])
       .where('k.securityId = :securityId', { securityId: params.securityId })
       .andWhere('k.source = :source', { source: params.source })
       .andWhere('k.period = :period', { period: params.period });

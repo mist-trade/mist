@@ -1,6 +1,7 @@
 import { DataSource, K, Period, Security } from '@app/shared-data';
 import {
   K_CONFLICT_COLUMNS,
+  K_SAVE_BATCH_SIZE,
   K_UPSERT_COLUMNS,
   saveBaseK,
 } from './k-save.helper';
@@ -185,4 +186,107 @@ describe('saveBaseK', () => {
       expect(manager.create).not.toHaveBeenCalled();
     },
   );
+
+  it('returns an empty Map without executing any database query for empty input', async () => {
+    const manager = {
+      create: jest.fn(),
+      createQueryBuilder: jest.fn(() => insertBuilder),
+      find: jest.fn(),
+    } as any;
+
+    const saved = await saveBaseK(
+      manager,
+      [],
+      { id: 42 } as Security,
+      DataSource.QMT,
+      Period.DAY,
+    );
+
+    expect(saved.size).toBe(0);
+    expect(manager.create).not.toHaveBeenCalled();
+    expect(manager.createQueryBuilder).not.toHaveBeenCalled();
+    expect(manager.find).not.toHaveBeenCalled();
+    expect(insertBuilder.execute).not.toHaveBeenCalled();
+  });
+
+  it('validates all rows upfront and chunks upsert and readback queries into 500-row batches', async () => {
+    const totalRows = K_SAVE_BATCH_SIZE + 1;
+    const baseMs = Date.parse('2026-07-04T09:30:00.000Z');
+    const rows = Array.from({ length: totalRows }, (_, idx) => ({
+      timestamp: new Date(baseMs + idx * 60_000),
+      open: 10,
+      high: 11,
+      low: 9,
+      close: 10.5,
+      volume: '100',
+      amount: '1050',
+    }));
+    const savedRows = rows.map((row, idx) =>
+      Object.assign(new K(), { id: idx + 1, timestamp: row.timestamp }),
+    );
+    const manager = {
+      create: jest.fn((entity, payload) =>
+        Object.assign(new entity(), payload),
+      ),
+      createQueryBuilder: jest.fn(() => insertBuilder),
+      find: jest
+        .fn()
+        .mockResolvedValueOnce(savedRows.slice(0, K_SAVE_BATCH_SIZE))
+        .mockResolvedValueOnce(savedRows.slice(K_SAVE_BATCH_SIZE)),
+    } as any;
+
+    const saved = await saveBaseK(
+      manager,
+      rows,
+      { id: 42 } as Security,
+      DataSource.QMT,
+      Period.ONE_MIN,
+    );
+
+    expect(insertBuilder.values).toHaveBeenCalledTimes(2);
+    expect(insertBuilder.values.mock.calls[0][0]).toHaveLength(
+      K_SAVE_BATCH_SIZE,
+    );
+    expect(insertBuilder.values.mock.calls[1][0]).toHaveLength(1);
+    expect(insertBuilder.execute).toHaveBeenCalledTimes(2);
+    expect(manager.find).toHaveBeenCalledTimes(2);
+    expect(saved.size).toBe(totalRows);
+    expect(saved.get(rows[0].timestamp.getTime())).toBe(savedRows[0]);
+    expect(saved.get(rows[totalRows - 1].timestamp.getTime())).toBe(
+      savedRows[totalRows - 1],
+    );
+  });
+
+  it('fails closed on invalid final row in multi-batch input with zero DB writes', async () => {
+    const totalRows = K_SAVE_BATCH_SIZE + 1;
+    const baseMs = Date.parse('2026-07-04T09:30:00.000Z');
+    const rows = Array.from({ length: totalRows }, (_, idx) => ({
+      timestamp: new Date(baseMs + idx * 60_000),
+      open: 10,
+      high: 11,
+      low: 9,
+      close: idx === totalRows - 1 ? Number.NaN : 10.5,
+      volume: '100',
+      amount: '1050',
+    }));
+    const manager = {
+      create: jest.fn(),
+      createQueryBuilder: jest.fn(() => insertBuilder),
+      find: jest.fn(),
+    } as any;
+
+    await expect(
+      saveBaseK(
+        manager,
+        rows,
+        { id: 42 } as Security,
+        DataSource.QMT,
+        Period.ONE_MIN,
+      ),
+    ).rejects.toThrow(/Invalid required K prices at row 500/);
+
+    expect(manager.create).not.toHaveBeenCalled();
+    expect(manager.createQueryBuilder).not.toHaveBeenCalled();
+    expect(insertBuilder.execute).not.toHaveBeenCalled();
+  });
 });

@@ -13,7 +13,7 @@ import {
 import { UtilsService } from '@app/utils';
 import { PeriodMappingService } from '../services';
 import { DATASOURCE_HTTP_TIMEOUT_MS } from '../constants';
-import { QmtSource } from './qmt-source.service';
+import { QMT_CANONICAL_DIVIDEND_TYPE, QmtSource } from './qmt-source.service';
 import { QmtResponse } from './types';
 import { createInsertBuilderMock } from '../testing/typeorm-mock-helpers';
 
@@ -547,5 +547,325 @@ describe('QmtSource', () => {
       ['pre_close', 'suspend_flag', 'open_interest', 'settle'],
       ['k_id'],
     );
+  });
+
+  it('exports canonical front_ratio dividend type and chunks KExtensionQmt upserts at 500 rows', async () => {
+    expect(QMT_CANONICAL_DIVIDEND_TYPE).toBe('front_ratio');
+
+    const totalRows = 501;
+    const baseMs = Date.parse('2026-07-03T09:30:00+08:00');
+    const data: QmtResponse[] = Array.from({ length: totalRows }, (_, idx) => ({
+      timestamp: new Date(baseMs + idx * 60_000),
+      open: 10,
+      high: 11,
+      low: 9,
+      close: 10.5,
+      volume: '100',
+      amount: '1050',
+      period: Period.ONE_MIN,
+      extensions: {
+        preClose: 10.2,
+      },
+    }));
+    const security = { id: 1, code: '510300' } as Security;
+    const kInsertBuilder = createInsertBuilderMock();
+    const extensionInsertBuilder = createInsertBuilderMock();
+
+    const manager = {
+      create: jest.fn((entity, payload) => ({ entity, ...payload })),
+      find: jest.fn((entity, options) => {
+        if (entity === K) {
+          const timestamps: Date[] = options?.where?.timestamp?.value ?? [];
+          return Promise.resolve(
+            timestamps.map((ts, idx) => ({ id: idx + 1, timestamp: ts })),
+          );
+        }
+        return Promise.resolve([]);
+      }),
+      createQueryBuilder: jest.fn(() => {
+        // saveBaseK runs 2 batches (2 createQueryBuilder calls), then KExtensionQmt runs 2 batches
+        if (manager.createQueryBuilder.mock.calls.length <= 2) {
+          return kInsertBuilder;
+        }
+        return extensionInsertBuilder;
+      }),
+    };
+    mockTypeOrmDataSource.transaction.mockImplementation(
+      async (callback: any) => callback(manager as any),
+    );
+
+    await service.saveK(data, security, Period.ONE_MIN);
+
+    expect(kInsertBuilder.execute).toHaveBeenCalledTimes(2);
+    expect(extensionInsertBuilder.execute).toHaveBeenCalledTimes(2);
+    expect(extensionInsertBuilder.values.mock.calls[0][0]).toHaveLength(500);
+    expect(extensionInsertBuilder.values.mock.calls[1][0]).toHaveLength(1);
+  });
+
+  describe('fetchPreClose', () => {
+    const previousTradingDay = new Date('2026-08-24T00:00:00+08:00');
+    const targetDate = new Date('2026-08-25T09:00:00+08:00');
+
+    it('prefers todayBar.extensions.preClose when targetDate bar has finite positive preClose', async () => {
+      mockAxiosPost.mockResolvedValueOnce({
+        data: {
+          ok: true,
+          provider: 'qmt',
+          data: {
+            marketData: {
+              '510300.SH': {
+                open: { '20260824': 4.0, '20260825': 3.8 },
+                high: { '20260824': 4.1, '20260825': 3.9 },
+                low: { '20260824': 3.9, '20260825': 3.7 },
+                close: { '20260824': 3.95, '20260825': 3.85 },
+                volume: { '20260824': '1000', '20260825': '100' },
+                amount: { '20260824': '4000', '20260825': '385' },
+                stime: { '20260824': '20260824', '20260825': '20260825' },
+                preClose: { '20260824': 4.0, '20260825': 3.82 },
+              },
+            },
+          },
+          meta: null,
+          error: null,
+        },
+      });
+
+      const result = await service.fetchPreClose({
+        code: '510300',
+        formatCode: '510300.SH',
+        previousTradingDay,
+        targetDate,
+      });
+
+      expect(result).toBe(3.82);
+      expect(mockAxiosPost).toHaveBeenCalledWith(
+        '/v1/bars/query',
+        expect.objectContaining({
+          period: '1d',
+          start_time: '20260824',
+          end_time: '20260825',
+          dividend_type: 'front_ratio',
+        }),
+      );
+    });
+
+    it('falls back to previousTradingDay front_ratio close when todayBar is absent', async () => {
+      mockAxiosPost.mockResolvedValueOnce({
+        data: {
+          ok: true,
+          provider: 'qmt',
+          data: {
+            marketData: {
+              '510300.SH': {
+                open: { '20260824': 4.0 },
+                high: { '20260824': 4.1 },
+                low: { '20260824': 3.9 },
+                close: { '20260824': 3.82 },
+                volume: { '20260824': '1000' },
+                amount: { '20260824': '4000' },
+                stime: { '20260824': '20260824' },
+              },
+            },
+          },
+          meta: null,
+          error: null,
+        },
+      });
+
+      const result = await service.fetchPreClose({
+        code: '510300',
+        formatCode: '510300.SH',
+        previousTradingDay,
+        targetDate,
+      });
+
+      expect(result).toBe(3.82);
+    });
+
+    it('returns null when neither targetDate preClose nor previousTradingDay close is valid positive', async () => {
+      mockAxiosPost.mockResolvedValueOnce({
+        data: {
+          ok: true,
+          provider: 'qmt',
+          data: {
+            marketData: {
+              '510300.SH': {},
+            },
+          },
+          meta: null,
+          error: null,
+        },
+      });
+
+      const result = await service.fetchPreClose({
+        code: '510300',
+        formatCode: '510300.SH',
+        previousTradingDay,
+        targetDate,
+      });
+
+      expect(result).toBeNull();
+    });
+  });
+
+  describe('refreshHistoricalFrontRatio', () => {
+    const security = { id: 10, code: '510300' } as Security;
+
+    it('rejects unsupported periods with 400 HttpException', async () => {
+      await expect(
+        service.refreshHistoricalFrontRatio({
+          security,
+          formatCode: '510300.SH',
+          period: 999 as Period,
+          startDate: new Date('2025-01-01T00:00:00+08:00'),
+          endDate: new Date('2025-01-10T23:59:59+08:00'),
+        }),
+      ).rejects.toMatchObject({ status: HttpStatus.BAD_REQUEST });
+    });
+
+    it('returns 0 for empty date window (startDate > endDate)', async () => {
+      const fetchSpy = jest.spyOn(service, 'fetchK');
+      const count = await service.refreshHistoricalFrontRatio({
+        security,
+        formatCode: '510300.SH',
+        period: Period.DAY,
+        startDate: new Date('2026-08-25T00:00:00+08:00'),
+        endDate: new Date('2026-08-24T23:59:59+08:00'),
+      });
+
+      expect(count).toBe(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('chunks Period.ONE_MIN into 90-day sequential windows and overwrites via saveK with front_ratio', async () => {
+      const fetchSpy = jest
+        .spyOn(service, 'fetchK')
+        .mockResolvedValueOnce([
+          {
+            timestamp: new Date('2025-01-02T09:31:00+08:00'),
+            open: 3.5,
+            high: 3.6,
+            low: 3.4,
+            close: 3.55,
+            volume: '100',
+            amount: '355',
+            period: Period.ONE_MIN,
+          },
+        ])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([
+          {
+            timestamp: new Date('2025-07-10T10:00:00+08:00'),
+            open: 3.7,
+            high: 3.8,
+            low: 3.6,
+            close: 3.75,
+            volume: '200',
+            amount: '750',
+            period: Period.ONE_MIN,
+          },
+        ]);
+      const saveSpy = jest.spyOn(service, 'saveK').mockResolvedValue();
+
+      // 200 days span -> 90 + 90 + 20 = 3 windows
+      const total = await service.refreshHistoricalFrontRatio({
+        security,
+        formatCode: '510300.SH',
+        period: Period.ONE_MIN,
+        startDate: new Date('2025-01-01T00:00:00+08:00'),
+        endDate: new Date('2025-07-20T00:00:00+08:00'),
+      });
+
+      expect(total).toBe(2);
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      expect(saveSpy).toHaveBeenCalledTimes(2);
+      expect(saveSpy).toHaveBeenNthCalledWith(
+        1,
+        expect.any(Array),
+        security,
+        Period.ONE_MIN,
+      );
+      expect(saveSpy).toHaveBeenNthCalledWith(
+        2,
+        expect.any(Array),
+        security,
+        Period.ONE_MIN,
+      );
+    });
+
+    it('chunks other intraday periods (e.g. FIVE_MIN) into 365-day windows', async () => {
+      const fetchSpy = jest.spyOn(service, 'fetchK').mockResolvedValue([
+        {
+          timestamp: new Date('2025-01-02T09:35:00+08:00'),
+          open: 3.5,
+          high: 3.6,
+          low: 3.4,
+          close: 3.55,
+          volume: '100',
+          amount: '355',
+          period: Period.FIVE_MIN,
+        },
+      ]);
+      const saveSpy = jest.spyOn(service, 'saveK').mockResolvedValue();
+
+      // ~400 days -> 2 windows (365 + 35)
+      const total = await service.refreshHistoricalFrontRatio({
+        security,
+        formatCode: '510300.SH',
+        period: Period.FIVE_MIN,
+        startDate: new Date('2025-01-01T00:00:00+08:00'),
+        endDate: new Date('2026-02-05T00:00:00+08:00'),
+      });
+
+      expect(total).toBe(2);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(saveSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('fetches Period.DAY and longer periods in a single window with dividend_type=front_ratio', async () => {
+      mockAxiosPost.mockResolvedValueOnce({
+        data: {
+          ok: true,
+          provider: 'qmt',
+          data: {
+            marketData: {
+              '510300.SH': {
+                open: { '20200102': 3.2, '20260824': 3.8 },
+                high: { '20200102': 3.3, '20260824': 3.9 },
+                low: { '20200102': 3.1, '20260824': 3.7 },
+                close: { '20200102': 3.25, '20260824': 3.85 },
+                volume: { '20200102': '500', '20260824': '600' },
+                amount: { '20200102': '1600', '20260824': '2300' },
+                stime: { '20200102': '20200102', '20260824': '20260824' },
+              },
+            },
+          },
+          meta: null,
+          error: null,
+        },
+      });
+      const saveSpy = jest.spyOn(service, 'saveK').mockResolvedValue();
+
+      const total = await service.refreshHistoricalFrontRatio({
+        security,
+        formatCode: '510300.SH',
+        period: Period.DAY,
+        startDate: new Date('2020-01-01T00:00:00+08:00'),
+        endDate: new Date('2026-08-24T23:59:59+08:00'),
+      });
+
+      expect(total).toBe(2);
+      expect(mockAxiosPost).toHaveBeenCalledTimes(1);
+      expect(mockAxiosPost).toHaveBeenCalledWith(
+        '/v1/bars/query',
+        expect.objectContaining({
+          period: '1d',
+          start_time: '20200101',
+          end_time: '20260824',
+          dividend_type: 'front_ratio',
+        }),
+      );
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+    });
   });
 });

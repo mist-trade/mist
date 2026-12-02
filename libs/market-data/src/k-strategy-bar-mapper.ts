@@ -39,6 +39,32 @@ export function assertOhlcTopology(
   }
 }
 
+export function resolveSuspendFlag(
+  flag: number | string | null | undefined,
+): boolean | undefined {
+  if (flag === null || flag === undefined) {
+    return undefined;
+  }
+  let numeric: number;
+  if (typeof flag === 'number') {
+    numeric = flag;
+  } else {
+    const trimmed = String(flag).trim();
+    if (trimmed.length === 0) {
+      throw new TypeError(
+        'historical strategy K suspendFlag must be a finite number',
+      );
+    }
+    numeric = Number(trimmed);
+  }
+  if (!Number.isFinite(numeric)) {
+    throw new TypeError(
+      'historical strategy K suspendFlag must be a finite number',
+    );
+  }
+  return numeric !== 0;
+}
+
 export interface CanonicalStrategyBarInput {
   readonly securityId: number;
   readonly securityCode?: string;
@@ -52,15 +78,17 @@ export interface CanonicalStrategyBarInput {
   readonly volume: string | null;
   readonly amount: string | null;
   readonly type?: StrategyBarType;
+  readonly isSuspended?: boolean;
 }
 
 export function createCanonicalStrategyBar(
   input: CanonicalStrategyBarInput,
 ): StrategyBar {
-  const open = KPriceProjector(input.open);
-  const high = KPriceProjector(input.high);
-  const low = KPriceProjector(input.low);
-  const close = KPriceProjector(input.close);
+  const priceOptions = { securityCode: input.securityCode };
+  const open = KPriceProjector(input.open, priceOptions);
+  const high = KPriceProjector(input.high, priceOptions);
+  const low = KPriceProjector(input.low, priceOptions);
+  const close = KPriceProjector(input.close, priceOptions);
   assertOhlcTopology(open, high, low, close);
 
   return Object.freeze({
@@ -76,14 +104,44 @@ export function createCanonicalStrategyBar(
     volume: mapHistoricalQuantity(input.volume),
     amount: mapHistoricalQuantity(input.amount),
     type: input.type ?? 'complete',
+    ...(input.isSuspended !== undefined
+      ? { isSuspended: input.isSuspended }
+      : {}),
   });
 }
 
-export function mapKToStrategyBar(k: K): StrategyBar {
+export interface MapKToStrategyBarOptions {
+  readonly securityCode?: string;
+  readonly isSuspended?: boolean;
+}
+
+export function mapKToStrategyBar(
+  k: K,
+  options?: MapKToStrategyBarOptions,
+): StrategyBar;
+export function mapKToStrategyBar(
+  k: K,
+  index: number,
+  array?: readonly K[],
+): StrategyBar;
+export function mapKToStrategyBar(
+  k: K,
+  options?: MapKToStrategyBarOptions | number,
+): StrategyBar {
   const securityId = selectedSecurityId(k);
+  const explicitSecurityCode =
+    typeof options === 'object' && options !== null
+      ? options.securityCode
+      : undefined;
+  const explicitIsSuspended =
+    typeof options === 'object' && options !== null
+      ? options.isSuspended
+      : undefined;
+  const isSuspended =
+    explicitIsSuspended ?? resolveSuspendFlag(k.kExtensionQmt?.suspendFlag);
   return createCanonicalStrategyBar({
     securityId,
-    securityCode: k.security?.code,
+    securityCode: k.security?.code ?? explicitSecurityCode,
     source: mapSource(k.source),
     period: k.period,
     timestamp: k.timestamp,
@@ -94,6 +152,7 @@ export function mapKToStrategyBar(k: K): StrategyBar {
     volume: k.volume,
     amount: k.amount,
     type: 'complete',
+    ...(isSuspended !== undefined ? { isSuspended } : {}),
   });
 }
 
