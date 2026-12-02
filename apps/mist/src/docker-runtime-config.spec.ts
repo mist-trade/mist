@@ -101,4 +101,50 @@ describe('backend Docker runtime config', () => {
       'node dist/apps/realtime-subscription-hil/main.js',
     );
   });
+
+  it('enforces Stage 2 Dockerfile thread and V8 heap defaults before USER app', () => {
+    const dockerfile = readRepoFile('Dockerfile');
+    const runtime = runtimeStage(dockerfile);
+
+    expect(runtime).toContain('POLARS_MAX_THREADS=1');
+    expect(runtime).toContain('RAYON_NUM_THREADS=1');
+    expect(runtime).toContain('UV_THREADPOOL_SIZE=8');
+    expect(runtime).toContain('NODE_OPTIONS=--max-old-space-size=1536');
+    expect(runtime.indexOf('POLARS_MAX_THREADS=1')).toBeLessThan(
+      runtime.indexOf('USER app'),
+    );
+  });
+
+  it('governs online/offline Compose service thread, heap, and CPU/memory quotas', () => {
+    const compose = readRepoFile('docker-compose.yml');
+
+    expect(compose).toContain('container_name: mist-backend');
+    expect(compose).toContain('container_name: mist-signal');
+    expect(compose).toContain('container_name: mist-notification');
+    expect(compose).toContain('container_name: mist-backtest');
+    expect(compose).toContain('profiles: ["offline"]');
+    expect(compose).toContain('POLARS_MAX_THREADS=1');
+    expect(compose).toContain('RAYON_NUM_THREADS=1');
+    expect(compose).toContain('UV_THREADPOOL_SIZE=8');
+    expect(compose).toContain('POLARS_MAX_THREADS=4');
+    expect(compose).toContain('RAYON_NUM_THREADS=4');
+    expect(compose).toContain('NODE_OPTIONS=--max-old-space-size=1536');
+    expect(compose).toContain('NODE_OPTIONS=--max-old-space-size=1024');
+    expect(compose).toContain('NODE_OPTIONS=--max-old-space-size=3072');
+    expect(compose).toContain("cpus: '2.0'");
+    expect(compose).toContain('memory: 2G');
+    expect(compose).toContain("cpus: '1.0'");
+    expect(compose).toContain('memory: 1G');
+    expect(compose).toContain("cpus: '4.0'");
+    expect(compose).toContain('memory: 4G');
+  });
+
+  it('documents thread governance and QMT WS heartbeat interval in .env.example', () => {
+    const envExample = readRepoFile('.env.example');
+
+    expect(envExample).toContain('POLARS_MAX_THREADS=1');
+    expect(envExample).toContain('RAYON_NUM_THREADS=1');
+    expect(envExample).toContain('UV_THREADPOOL_SIZE=8');
+    expect(envExample).toContain('QMT_WS_HEARTBEAT_INTERVAL_MS=30000');
+  });
 });

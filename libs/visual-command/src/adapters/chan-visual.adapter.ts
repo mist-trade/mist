@@ -15,6 +15,8 @@ import {
 import {
   computeChanUnitForces,
   checkZhongshuZeroRetracement,
+  computeMacdSeries,
+  type ChanForcePrecomputedContext,
 } from '@app/indicators';
 import type {
   BandVisualCommand,
@@ -296,6 +298,10 @@ export class ChanVisualAdapter {
 
     // 5. Compute Buy/Sell Points (BSP)
     if (includeBsp && bis.length >= 3) {
+      const kTimes = klines.map((k) => k.time);
+      const macd = computeMacdSeries(klines.map((k) => k.close));
+      const precomputed: ChanForcePrecomputedContext = { macd, kTimes };
+
       const validBis = bis.filter(
         (b) => b.type === BiType.Complete && b.status === BiStatus.Valid,
       );
@@ -304,7 +310,7 @@ export class ChanVisualAdapter {
       const zhongshus: readonly ChanDivergenceZhongshu[] =
         biChannels.phaseB.map(ChanCore.toZhongshu);
 
-      const forces = computeChanUnitForces(klines, bspUnits);
+      const forces = computeChanUnitForces(klines, bspUnits, precomputed);
       const points = ChanCore.detectBuySellPoints({
         units: bspUnits,
         zhongshus,
@@ -341,10 +347,18 @@ export class ChanVisualAdapter {
         const duanBspUnits = validDuans.map(ChanCore.toBspUnit);
         const duanZhongshus = duanChannels.phaseB.map((ch) => {
           const zs = ChanCore.toZhongshu(ch);
-          const difRetracedToZero = checkZhongshuZeroRetracement(klines, zs);
+          const difRetracedToZero = checkZhongshuZeroRetracement(
+            klines,
+            zs,
+            precomputed,
+          );
           return ChanCore.toZhongshu(ch, difRetracedToZero);
         });
-        const duanForces = computeChanUnitForces(klines, duanBspUnits);
+        const duanForces = computeChanUnitForces(
+          klines,
+          duanBspUnits,
+          precomputed,
+        );
         const duanPoints = ChanCore.detectBuySellPoints({
           units: duanBspUnits,
           zhongshus: duanZhongshus,

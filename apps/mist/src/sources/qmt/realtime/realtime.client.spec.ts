@@ -3,21 +3,30 @@ import { Logger } from '@nestjs/common';
 import { QmtRealtimeClient } from './realtime.client';
 import { QmtRealtimeStore } from './realtime.store';
 import { QmtRealtimeAllowlistResolver } from './realtime-allowlist.resolver';
+import { RealtimeSnapshotIngressService } from '../../../realtime/realtime-snapshot-ingress.service';
 
 /**
- * In-process WebSocket mock. The client instantiates `new WebSocket(url)`, so
+ * In-process WebSocket mock. The client instantiates `new WebSocket(url, options)`, so
  * the mock captures every instance for the test to emit lifecycle events.
  */
-const mockInstances: unknown[] = [];
+const mockInstances: Array<{
+  url: unknown;
+  options: unknown;
+  emit: (event: string, ...args: unknown[]) => void;
+}> = [];
 jest.mock('ws', () => {
   class MockWebSocket {
     static readonly OPEN = 1;
     readyState = 1;
+    readonly url: unknown;
+    readonly options: unknown;
     private readonly handlers: Record<
       string,
       Array<(...args: unknown[]) => void>
     > = {};
-    constructor() {
+    constructor(url: unknown, options?: unknown) {
+      this.url = url;
+      this.options = options;
       mockInstances.push(this);
     }
     on(event: string, cb: (...args: unknown[]) => void): void {
@@ -62,8 +71,13 @@ function buildFrame(native: Record<string, unknown>) {
   };
 }
 
-function createClient() {
-  const config = { get: () => undefined } as unknown as ConfigService;
+function createClient(
+  values: Record<string, unknown> = {},
+  allowlistOverride?: Partial<QmtRealtimeAllowlistResolver>,
+) {
+  const config = {
+    get: (key: string, fallback?: unknown) => values[key] ?? fallback,
+  } as unknown as ConfigService;
   const store = {
     markConnected: jest.fn(),
     markDisconnected: jest.fn(),
@@ -79,9 +93,19 @@ function createClient() {
       formatCode: '300502.SZ',
     })),
     entriesList: [],
+    ...allowlistOverride,
   } as unknown as QmtRealtimeAllowlistResolver;
-  const client = new QmtRealtimeClient(config, store, allowlist);
-  return { client, store };
+  const ingress = {
+    handleSnapshot: jest.fn(),
+  } as unknown as RealtimeSnapshotIngressService;
+  const client = new QmtRealtimeClient(
+    config,
+    store,
+    allowlist,
+    Date.now,
+    ingress,
+  );
+  return { client, store, ingress, allowlist };
 }
 
 function message(buf: unknown): Buffer {
@@ -233,12 +257,13 @@ describe('QmtRealtimeClient WS lifecycle logging', () => {
     ).toBe(true);
   });
 
-  it('carries native summary fields on the snapshot ingest log', () => {
+  it('carries native summary fields on the snapshot ingest log when debug is enabled', () => {
+    jest
+      .spyOn(Logger, 'isLevelEnabled')
+      .mockImplementation((level) => level === 'debug');
     const { client } = createClient();
     client.onModuleInit();
-    const ws = mockInstances[0] as {
-      emit: (event: string, ...args: unknown[]) => void;
-    };
+    const ws = mockInstances[0];
     ws.emit('open');
     ws.emit('message', message(buildReady())); // transportReady = true
     ws.emit(
@@ -266,5 +291,97 @@ describe('QmtRealtimeClient WS lifecycle logging', () => {
     expect(ingest).toContain('asOf=-'); // QMT native has no AsOf
     expect(ingest).toContain('volume=10');
     expect(ingest).toContain('amount=100');
+  });
+
+  it('skips debug native key sorting when debug level is disabled', () => {
+    jest.spyOn(Logger, 'isLevelEnabled').mockReturnValue(false);
+    const { client, ingress } = createClient();
+    client.onModuleInit();
+    const ws = mockInstances[0];
+    ws.emit('open');
+    ws.emit('message', message(buildReady()));
+    ws.emit(
+      'message',
+      message(
+        buildFrame({
+          '300502.SZ': {
+            lastPrice: 541.2,
+            open: 540,
+            high: 542,
+            low: 539,
+            volume: 10,
+            amount: 100,
+          },
+        }),
+      ),
+    );
+
+    expect(debugSpy).not.toHaveBeenCalled();
+    expect(ingress.handleSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds WebSocket payload size, disables perMessageDeflate, and wires QMT_WS_HEARTBEAT_INTERVAL_MS', () => {
+    const setIntervalSpy = jest.spyOn(global, 'setInterval');
+    const { client } = createClient({ QMT_WS_HEARTBEAT_INTERVAL_MS: 12_345 });
+    client.onModuleInit();
+    const ws = mockInstances[0];
+    expect(ws.options).toEqual({
+      maxPayload: 1_048_576,
+      perMessageDeflate: false,
+    });
+    ws.emit('open');
+    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 12_345);
+  });
+
+  it('defaults QMT heartbeat interval to 30_000 when unconfigured', () => {
+    const setIntervalSpy = jest.spyOn(global, 'setInterval');
+    const { client } = createClient();
+    client.onModuleInit();
+    mockInstances[0].emit('open');
+
+    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 30_000);
+  });
+
+  it('isolates per-symbol errors in multi-symbol frames without dropping subsequent valid symbols', () => {
+    const { client, store, ingress } = createClient(
+      {},
+      {
+        resolveEffective: jest.fn((symbol: string) => {
+          if (symbol === '300502.SZ') {
+            return { securityId: 1, formatCode: '300502.SZ' };
+          }
+          if (symbol === '000001.SZ') {
+            return { securityId: 2, formatCode: '000001.SZ' };
+          }
+          return null;
+        }),
+      },
+    );
+    client.onModuleInit();
+    const ws = mockInstances[0];
+    ws.emit('open');
+    ws.emit('message', message(buildReady()));
+
+    ws.emit(
+      'message',
+      message(
+        buildFrame({
+          BAD_SYMBOL: 'not-an-object',
+          '999999.SZ': { lastPrice: 12.3 }, // unauthorized
+          '000001.SZ': { lastPrice: -1 }, // converter error (non-positive lastPrice)
+          '300502.SZ': { lastPrice: 541.2, volume: 10, amount: 100 }, // valid!
+        }),
+      ),
+    );
+
+    expect(store.recordReject).toHaveBeenCalledTimes(3);
+    expect(store.recordAccepted).toHaveBeenCalledTimes(1);
+    expect(ingress.handleSnapshot).toHaveBeenCalledTimes(1);
+    expect(ingress.handleSnapshot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        providerSymbol: '300502.SZ',
+        securityId: 1,
+      }),
+    );
   });
 });

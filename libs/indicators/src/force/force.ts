@@ -1,4 +1,4 @@
-import { computeMacdSeries } from '../classic/macd';
+import { computeMacdSeries, type MacdSeriesResult } from '../classic/macd';
 
 export interface UnitForceTrendInput {
   readonly startTime: Date;
@@ -11,6 +11,11 @@ export interface UnitForceItem {
   readonly peak: number;
 }
 
+export interface ChanForcePrecomputedContext {
+  readonly macd: MacdSeriesResult;
+  readonly kTimes?: readonly Date[];
+}
+
 /**
  * High-level momentum force pipeline for Chan trading units (Bis or Duans):
  * Computes directional MACD area and DIF peak magnitude per unit interval.
@@ -18,13 +23,14 @@ export interface UnitForceItem {
 export function computeChanUnitForces(
   klines: readonly { close: number; time: Date }[],
   units: readonly UnitForceTrendInput[],
+  precomputed?: ChanForcePrecomputedContext,
 ): readonly UnitForceItem[] {
   if (units.length === 0 || klines.length === 0) {
     return Object.freeze([]);
   }
-  const closes = klines.map((k) => k.close);
-  const kTimes = klines.map((k) => k.time);
-  const macd = computeMacdSeries(closes);
+  const kTimes = precomputed?.kTimes ?? klines.map((k) => k.time);
+  const macd =
+    precomputed?.macd ?? computeMacdSeries(klines.map((k) => k.close));
   const directions = units.map((unit) =>
     unit.trend.toLowerCase() === 'up' ? ('up' as const) : ('down' as const),
   );
@@ -184,11 +190,12 @@ function binaryUpperBound(times: readonly Date[], target: Date): number {
 export function checkZhongshuZeroRetracement(
   klines: readonly { close: number; time: Date }[],
   zhongshu: { firstUnitTime: Date; lastUnitTime: Date },
+  precomputed?: ChanForcePrecomputedContext,
 ): boolean {
   if (klines.length === 0) return false;
-  const closes = klines.map((k) => k.close);
-  const kTimes = klines.map((k) => k.time);
-  const macd = computeMacdSeries(closes);
+  const kTimes = precomputed?.kTimes ?? klines.map((k) => k.time);
+  const macd =
+    precomputed?.macd ?? computeMacdSeries(klines.map((k) => k.close));
   const start = binaryLowerBound(kTimes, zhongshu.firstUnitTime);
   const end = binaryUpperBound(kTimes, zhongshu.lastUnitTime);
 

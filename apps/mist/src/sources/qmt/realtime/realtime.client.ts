@@ -37,6 +37,9 @@ import {
   DEFAULT_SUBSCRIPTION_CONTROL_TIMEOUT_MS,
   CONTROL_REQUEST_TYPES,
   CONTROL_RESPONSE_TYPES,
+  WS_MAX_PAYLOAD_BYTES,
+  WS_PER_MESSAGE_DEFLATE,
+  REALTIME_DEBUG_NATIVE_KEYS_LIMIT,
 } from '../../constants';
 
 type ControlRequest =
@@ -65,6 +68,7 @@ export class QmtRealtimeClient
   private readonly wsUrl: string;
   private readonly reconnectDelayMs: number;
   private readonly controlTimeoutMs: number;
+  private readonly heartbeatIntervalMs: number;
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -96,6 +100,10 @@ export class QmtRealtimeClient
     this.controlTimeoutMs = config.get<number>(
       'QMT_SUBSCRIPTION_CONTROL_TIMEOUT_MS',
       DEFAULT_SUBSCRIPTION_CONTROL_TIMEOUT_MS,
+    );
+    this.heartbeatIntervalMs = config.get<number>(
+      'QMT_WS_HEARTBEAT_INTERVAL_MS',
+      DEFAULT_WS_HEARTBEAT_INTERVAL_MS,
     );
     void clock;
   }
@@ -211,7 +219,10 @@ export class QmtRealtimeClient
     this.logger.log(
       `qmt realtime ws event=connecting connectionId=${connectionId} wsUrl=${this.wsUrl}`,
     );
-    this.ws = new WebSocket(this.wsUrl);
+    this.ws = new WebSocket(this.wsUrl, {
+      maxPayload: WS_MAX_PAYLOAD_BYTES,
+      perMessageDeflate: WS_PER_MESSAGE_DEFLATE,
+    });
     this.ws.on('open', () => {
       this.transportReady = false;
       this.logger.log(
@@ -221,7 +232,7 @@ export class QmtRealtimeClient
         if (this.ws?.readyState === WebSocket.OPEN) {
           this.ws.send(JSON.stringify({ type: 'ping' }));
         }
-      }, DEFAULT_WS_HEARTBEAT_INTERVAL_MS);
+      }, this.heartbeatIntervalMs);
     });
     this.ws.on('message', (data: WebSocket.RawData) => {
       this.lastMessageAt = new Date().toISOString();
@@ -366,29 +377,32 @@ export class QmtRealtimeClient
         );
         return;
       }
+      let rejectedCount = 0;
       for (const [providerSymbol, value] of Object.entries(
         decoded.data.native,
       )) {
         span.setAttribute('symbol', providerSymbol);
         span.setAttribute('capturedAt', decoded.data.capturedAt);
         if (!isProviderSymbol(providerSymbol) || !isRecord(value)) {
+          rejectedCount += 1;
           reject('symbol_invalid', providerSymbol);
           this.store.recordReject(
             'validationError',
             providerSymbol,
             'QMT_REALTIME_NATIVE_INVALID',
           );
-          return;
+          continue;
         }
         const allowlistEntry = this.allowlist.resolveEffective(providerSymbol);
         if (!allowlistEntry) {
+          rejectedCount += 1;
           reject('not_authorized', providerSymbol);
           this.store.recordReject(
             'symbolNotAuthorized',
             providerSymbol,
             'QMT_REALTIME_SYMBOL_NOT_AUTHORIZED',
           );
-          return;
+          continue;
         }
         try {
           const snapshot = convertQmtNativeSnapshot({
@@ -397,17 +411,20 @@ export class QmtRealtimeClient
             capturedAt: decoded.data.capturedAt,
             native: value,
           });
-          const nativeRecord = isRecord(value) ? value : {};
-          const nativeKeys = Object.keys(nativeRecord)
-            .sort()
-            .slice(0, 20)
-            .join(',');
-          this.logger.debug(
-            `candle ingest start source=qmt symbol=${providerSymbol} capturedAt=${decoded.data.capturedAt} nativeKeys=${nativeKeys} asOf=${nativeField(nativeRecord['asOf'])} volume=${nativeField(nativeRecord['volume'])} amount=${nativeField(nativeRecord['amount'])}`,
-          );
+          if (Logger.isLevelEnabled('debug')) {
+            const nativeRecord = isRecord(value) ? value : {};
+            const nativeKeys = Object.keys(nativeRecord)
+              .sort()
+              .slice(0, REALTIME_DEBUG_NATIVE_KEYS_LIMIT)
+              .join(',');
+            this.logger.debug(
+              `candle ingest start source=qmt symbol=${providerSymbol} capturedAt=${decoded.data.capturedAt} nativeKeys=${nativeKeys} asOf=${nativeField(nativeRecord['asOf'])} volume=${nativeField(nativeRecord['volume'])} amount=${nativeField(nativeRecord['amount'])}`,
+            );
+          }
           this.ingress?.handleSnapshot(snapshot);
           this.store.recordAccepted(decoded.data.capturedAt);
         } catch (error) {
+          rejectedCount += 1;
           this.logger.warn(
             `converter error source=qmt symbol=${providerSymbol} error=${toErrorMessage(error)}`,
           );
@@ -417,10 +434,12 @@ export class QmtRealtimeClient
             providerSymbol,
             'QMT_REALTIME_CONVERTER_FAILED',
           );
-          return;
+          continue;
         }
       }
-      span.setStatus({ code: SpanStatusCode.OK });
+      if (rejectedCount === 0) {
+        span.setStatus({ code: SpanStatusCode.OK });
+      }
     });
   }
 

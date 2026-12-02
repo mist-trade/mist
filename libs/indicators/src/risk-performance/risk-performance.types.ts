@@ -63,6 +63,8 @@ export interface ComprehensiveRiskPerformanceResult
   readonly maxUnderwaterDuration: number;
   /** 一字跌停顺延导致的额外滑点亏损总额 */
   readonly totalLiquidityDelayPenalty: number;
+  /** 复用的日度收益率序列（与 NAV[1..] 对齐，免去下游重复 Polars 抽取） */
+  readonly dailyReturns?: readonly number[];
 }
 
 export interface BatchDualPortfolioRiskInput {

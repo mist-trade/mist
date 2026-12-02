@@ -31,6 +31,7 @@ describe('TDX native snapshot converter', () => {
     expect(snapshot.cumulativeVolume).toBe('1000');
     expect(snapshot.cumulativeAmount).toBe('1000000');
     expect(snapshot.native).toEqual(native);
+    expect(snapshot.native).toBe(native);
   });
 
   it.each(['PreClose', 'lastClose'])(

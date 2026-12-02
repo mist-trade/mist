@@ -1,4 +1,6 @@
+import * as macdModule from '../classic/macd';
 import {
+  checkZhongshuZeroRetracement,
   computeChanUnitForces,
   computeUnitForces,
   computeUnitDirectionalAreas,
@@ -221,5 +223,53 @@ describe('computeChanUnitForces', () => {
     expect(typeof forces[0].peak).toBe('number');
     expect(forces[0].peak).toBeGreaterThanOrEqual(0);
     expect(forces[1].peak).toBeGreaterThanOrEqual(0);
+  });
+
+  it('reuses precomputed MACD and kTimes without calling computeMacdSeries again and matches default bit-exact', () => {
+    const klines = Array.from({ length: 60 }, (_, i) => ({
+      close: 10 + Math.sin(i / 4) * 2 + i * 0.05,
+      time: new Date(Date.UTC(2026, 0, 1, 9, 30) + i * 60_000),
+    }));
+    const units = [
+      {
+        startTime: klines[10].time,
+        endTime: klines[28].time,
+        trend: 'up',
+      },
+      {
+        startTime: klines[29].time,
+        endTime: klines[50].time,
+        trend: 'down',
+      },
+    ];
+    const zhongshu = {
+      firstUnitTime: klines[10].time,
+      lastUnitTime: klines[55].time,
+    };
+
+    const baselineForces = computeChanUnitForces(klines, units);
+    const baselineRetraced = checkZhongshuZeroRetracement(klines, zhongshu);
+
+    const kTimes = klines.map((k) => k.time);
+    const macd = macdModule.computeMacdSeries(klines.map((k) => k.close));
+    const spy = jest.spyOn(macdModule, 'computeMacdSeries');
+
+    try {
+      const precomputedForces = computeChanUnitForces(klines, units, {
+        macd,
+        kTimes,
+      });
+      const precomputedRetraced = checkZhongshuZeroRetracement(
+        klines,
+        zhongshu,
+        { macd, kTimes },
+      );
+
+      expect(spy).not.toHaveBeenCalled();
+      expect(precomputedForces).toEqual(baselineForces);
+      expect(precomputedRetraced).toBe(baselineRetraced);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

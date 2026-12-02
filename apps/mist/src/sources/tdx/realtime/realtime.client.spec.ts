@@ -8,16 +8,24 @@ import { TdxRealtimeAllowlistResolver } from './realtime-allowlist.resolver';
  * In-process WebSocket mock. The client instantiates `new WebSocket(url)`, so
  * the mock captures every instance for the test to emit lifecycle events.
  */
-const mockInstances: unknown[] = [];
+const mockInstances: Array<{
+  url: unknown;
+  options: unknown;
+  emit: (event: string, ...args: unknown[]) => void;
+}> = [];
 jest.mock('ws', () => {
   class MockWebSocket {
     static readonly OPEN = 1;
     readyState = 1;
+    readonly url: unknown;
+    readonly options: unknown;
     private readonly handlers: Record<
       string,
       Array<(...args: unknown[]) => void>
     > = {};
-    constructor() {
+    constructor(url: unknown, options?: unknown) {
+      this.url = url;
+      this.options = options;
       mockInstances.push(this);
     }
     on(event: string, cb: (...args: unknown[]) => void): void {
@@ -233,12 +241,13 @@ describe('TdxRealtimeClient WS lifecycle logging', () => {
     ).toBe(true);
   });
 
-  it('carries native summary fields on the snapshot ingest log', () => {
+  it('carries native summary fields on the snapshot ingest log when debug is enabled', () => {
+    jest
+      .spyOn(Logger, 'isLevelEnabled')
+      .mockImplementation((level) => level === 'debug');
     const { client } = createClient();
     client.onModuleInit();
-    const ws = mockInstances[0] as {
-      emit: (event: string, ...args: unknown[]) => void;
-    };
+    const ws = mockInstances[0];
     ws.emit('open');
     ws.emit('message', message(buildReady())); // transportReady = true
     ws.emit(
@@ -268,6 +277,16 @@ describe('TdxRealtimeClient WS lifecycle logging', () => {
     expect(ingest).toContain('asOf=2026-07-22T10:00:00');
     expect(ingest).toContain('volume=10');
     expect(ingest).toContain('amount=100');
+  });
+
+  it('bounds WebSocket payload size and disables perMessageDeflate', () => {
+    const { client } = createClient();
+    client.onModuleInit();
+
+    expect(mockInstances[0].options).toEqual({
+      maxPayload: 1_048_576,
+      perMessageDeflate: false,
+    });
   });
 
   it('schedules heartbeat with the configured TDX_WS_HEARTBEAT_INTERVAL_MS', () => {

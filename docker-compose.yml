@@ -9,6 +9,15 @@ services:
       - "8008:8008"  # Chan test entry
     environment:
       - mysql_server_host=host.docker.internal
+      - POLARS_MAX_THREADS=1
+      - RAYON_NUM_THREADS=1
+      - UV_THREADPOOL_SIZE=8
+      - NODE_OPTIONS=--max-old-space-size=1536
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 2G
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
@@ -16,6 +25,82 @@ services:
     volumes:
       - ./logs:/app/logs
     restart: unless-stopped
+
+  signal:
+    container_name: mist-signal
+    image: ghcr.io/${REPO_OWNER:-mist-trade}/mist:${VERSION:-latest}
+    command: ["node", "-r", "@opentelemetry/auto-instrumentations-node/register", "dist/apps/signal/main.js"]
+    env_file:
+      - .env
+    environment:
+      - mysql_server_host=host.docker.internal
+      - POLARS_MAX_THREADS=1
+      - RAYON_NUM_THREADS=1
+      - UV_THREADPOOL_SIZE=8
+      - NODE_OPTIONS=--max-old-space-size=1536
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 2G
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - mist-network
+    volumes:
+      - ./logs:/app/logs
+    restart: unless-stopped
+
+  notification:
+    container_name: mist-notification
+    image: ghcr.io/${REPO_OWNER:-mist-trade}/mist:${VERSION:-latest}
+    command: ["node", "-r", "@opentelemetry/auto-instrumentations-node/register", "dist/apps/notification/main.js"]
+    env_file:
+      - .env
+    environment:
+      - mysql_server_host=host.docker.internal
+      - POLARS_MAX_THREADS=1
+      - RAYON_NUM_THREADS=1
+      - UV_THREADPOOL_SIZE=8
+      - NODE_OPTIONS=--max-old-space-size=1024
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - mist-network
+    volumes:
+      - ./logs:/app/logs
+    restart: unless-stopped
+
+  backtest:
+    container_name: mist-backtest
+    image: ghcr.io/${REPO_OWNER:-mist-trade}/mist:${VERSION:-latest}
+    profiles: ["offline"]
+    command: ["node", "-r", "@opentelemetry/auto-instrumentations-node/register", "dist/apps/backtest/main.js"]
+    env_file:
+      - .env
+    environment:
+      - mysql_server_host=host.docker.internal
+      - POLARS_MAX_THREADS=4
+      - RAYON_NUM_THREADS=4
+      - UV_THREADPOOL_SIZE=8
+      - NODE_OPTIONS=--max-old-space-size=3072
+    deploy:
+      resources:
+        limits:
+          cpus: '4.0'
+          memory: 4G
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - mist-network
+    volumes:
+      - ./logs:/app/logs
+    restart: "no"
 
 networks:
   mist-network:

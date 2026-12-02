@@ -1,5 +1,18 @@
 import * as pl from 'nodejs-polars';
 
+const COL_TIMESTAMP = 'timestamp';
+const COL_OPEN = 'open';
+const COL_HIGH = 'high';
+const COL_LOW = 'low';
+const COL_CLOSE = 'close';
+const OHLC_COLUMNS = [COL_OPEN, COL_HIGH, COL_LOW, COL_CLOSE] as const;
+
+const ALIAS_NULL_OR_NAN = 'nullOrNanCount';
+const ALIAS_REVERSED = 'reversedCount';
+const ALIAS_NEGATIVE = 'negativeCount';
+const ALIAS_BOUNDARY = 'boundaryCount';
+const DIFF_NULL_BEHAVIOR_IGNORE = 'ignore' as const;
+
 /**
  * 结构化最小入参（与 StrategyBar 结构兼容；本库零 @app 依赖）。
  */
@@ -25,6 +38,7 @@ export type BarSeriesValidationOutcome =
 
 /**
  * Polars 向量化行情序列质检（盘前预热用，纯函数、无 I/O）：
+ * 单遍 TypedArray 打包 5 列并通过单次 Polars select 融合校验：
  * 时间戳严格递增、四价非负有限、high >= low、OHLC 无空值。
  * volume/amount 允许 null，不参与检查。
  */
@@ -32,77 +46,91 @@ export function validateBarSeriesWithPolars(
   bars: readonly BarSeriesIntegrityInput[],
   minRequiredBars: number,
 ): BarSeriesValidationOutcome {
-  if (bars.length < Math.max(1, minRequiredBars)) {
+  const len = bars.length;
+  if (len < Math.max(1, minRequiredBars)) {
     return { ok: false, reason: 'insufficient_bars' };
   }
 
-  const df = pl.DataFrame([
-    pl
-      .Series(
-        'timestamp',
-        bars.map((bar) => bar.timestamp.getTime()),
-      )
-      .cast(pl.Int64),
-    pl.Series(
-      'open',
-      bars.map((bar) => bar.open),
-    ),
-    pl.Series(
-      'high',
-      bars.map((bar) => bar.high),
-    ),
-    pl.Series(
-      'low',
-      bars.map((bar) => bar.low),
-    ),
-    pl.Series(
-      'close',
-      bars.map((bar) => bar.close),
-    ),
-  ]);
+  const timestamps = new BigInt64Array(len);
+  const opens = new Float64Array(len);
+  const highs = new Float64Array(len);
+  const lows = new Float64Array(len);
+  const closes = new Float64Array(len);
 
-  // OHLC 空值 / 非有限值（NaN）
-  const nullOrNanCount = scalar(
-    df,
-    ['open', 'high', 'low', 'close']
-      .map((field) =>
-        pl.col(field).isNull().sum().add(pl.col(field).isNan().sum()),
-      )
-      .reduce((left, right) => left.add(right)),
-  );
+  let invalidTimestampCount = 0;
+  for (let i = 0; i < len; i += 1) {
+    const bar = bars[i];
+    const ts =
+      bar.timestamp instanceof Date ? bar.timestamp.getTime() : Number.NaN;
+    if (Number.isFinite(ts)) {
+      timestamps[i] = BigInt(Math.trunc(ts));
+    } else {
+      invalidTimestampCount += 1;
+      timestamps[i] = 0n;
+    }
+    opens[i] = bar.open == null ? Number.NaN : bar.open;
+    highs[i] = bar.high == null ? Number.NaN : bar.high;
+    lows[i] = bar.low == null ? Number.NaN : bar.low;
+    closes[i] = bar.close == null ? Number.NaN : bar.close;
+  }
+
+  const df = pl.DataFrame({
+    [COL_TIMESTAMP]: pl.Series(
+      COL_TIMESTAMP,
+      timestamps as unknown as number[],
+    ),
+    [COL_OPEN]: pl.Series(COL_OPEN, opens as unknown as number[]),
+    [COL_HIGH]: pl.Series(COL_HIGH, highs as unknown as number[]),
+    [COL_LOW]: pl.Series(COL_LOW, lows as unknown as number[]),
+    [COL_CLOSE]: pl.Series(COL_CLOSE, closes as unknown as number[]),
+  });
+
+  const nullOrNanExpr = pl
+    .anyHorizontal(OHLC_COLUMNS.map((field) => pl.col(field).isNan()))
+    .sum()
+    .alias(ALIAS_NULL_OR_NAN);
+
+  const reversedExpr = pl
+    .col(COL_TIMESTAMP)
+    .diff({ n: 1, nullBehavior: DIFF_NULL_BEHAVIOR_IGNORE })
+    .lt(0)
+    .sum()
+    .alias(ALIAS_REVERSED);
+
+  const negativeExpr = pl
+    .anyHorizontal(OHLC_COLUMNS.map((field) => pl.col(field).lt(0)))
+    .sum()
+    .alias(ALIAS_NEGATIVE);
+
+  const boundaryExpr = pl
+    .col(COL_HIGH)
+    .lt(pl.col(COL_LOW))
+    .sum()
+    .alias(ALIAS_BOUNDARY);
+
+  const row = df
+    .select(nullOrNanExpr, reversedExpr, negativeExpr, boundaryExpr)
+    .rows()[0];
+
+  const nullOrNanCount = Number(row[0]) + invalidTimestampCount;
   if (nullOrNanCount > 0) {
     return { ok: false, reason: 'contains_null_or_nan' };
   }
 
-  // 时间戳严格递增（diff 首行为 null，不构成违规）
-  if (
-    scalar(
-      df,
-      pl.col('timestamp').diff({ n: 1, nullBehavior: 'ignore' }).lt(0).sum(),
-    ) > 0
-  ) {
+  const reversedCount = Number(row[1]);
+  if (reversedCount > 0) {
     return { ok: false, reason: 'timestamp_reversed' };
   }
 
-  // 四价非负
-  const negativeCount = scalar(
-    df,
-    ['open', 'high', 'low', 'close']
-      .map((field) => pl.col(field).lt(0).sum())
-      .reduce((left, right) => left.add(right)),
-  );
+  const negativeCount = Number(row[2]);
   if (negativeCount > 0) {
     return { ok: false, reason: 'invalid_price' };
   }
 
-  // high >= low
-  if (scalar(df, pl.col('high').lt(pl.col('low')).sum()) > 0) {
+  const boundaryCount = Number(row[3]);
+  if (boundaryCount > 0) {
     return { ok: false, reason: 'price_boundary_violation' };
   }
 
   return { ok: true };
-}
-
-function scalar(df: pl.DataFrame, expression: pl.Expr): number {
-  return Number(df.select(expression).rows()[0][0]);
 }

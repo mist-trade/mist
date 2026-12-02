@@ -1,3 +1,4 @@
+import * as macdCore from '../../../../indicators/src/classic/macd';
 import { ChanCore } from '@app/chancore';
 import { contextSeriesKey } from '../../kernel/availability';
 import { ChanBspFactorPlugin } from './chan-bsp.plugin';
@@ -635,6 +636,46 @@ describe('ChanBspFactorPlugin 增量与分型扳机测试', () => {
         createDuanChannelsSpy.mockRestore();
         createBiChannelsSpy.mockRestore();
       }
+    }
+  });
+
+  it('duan 模式下每根 Bar 仅调用 1 次 computeMacdSeries 并透传至零回抽与力学计算', async () => {
+    const startTime = new Date('2025-09-15T09:30:00.000Z').getTime();
+    const bars = Array.from({ length: 180 }, (_, i) => {
+      const wave = Math.sin(i / 4) * 3 + (i % 2 === 0 ? 0.6 : -0.6);
+      const base = 100 + wave + i * 0.05;
+      const bar = makeMockProjectedBar(new Date(startTime + i * 60_000), 30);
+      const ohlc = {
+        open: base - 0.1,
+        high: base + 0.4,
+        low: base - 0.4,
+        close: base + 0.1,
+      };
+      bar.ohlc.effective = ohlc;
+      bar.ohlc.raw = ohlc;
+      return bar;
+    });
+
+    const macdSpy = jest.spyOn(macdCore, 'computeMacdSeries');
+    const attributes = new Map<string, unknown>([
+      [contextSeriesKey('000001', 30), bars],
+    ]);
+
+    try {
+      await plugin.evaluate(
+        {
+          securityId: 1,
+          securityCode: '000001',
+          timestamp: new Date(startTime + 179 * 60_000),
+          period: 30,
+          attributes,
+        } as any,
+        { units: 'duan', requiredBarCount: 50, deduplicate: false },
+      );
+
+      expect(macdSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      macdSpy.mockRestore();
     }
   });
 });

@@ -1,5 +1,6 @@
 import { Controller, Get, Logger, Query } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { ApiEnvelopeResponse } from '@app/transport/http';
 import { TimezoneService } from '@app/timezone';
 import { VisualCommandService } from '@app/visual-command';
@@ -8,6 +9,9 @@ import { type ChanK } from '@app/chancore';
 import { IndicatorService } from '../indicator/indicator.service';
 import { QueryVisualCommandsDto } from './dto/query-visual-commands.dto';
 import { VisualCommandPayloadVo } from './vo/visual-command.vo';
+
+const VISUAL_COMMANDS_THROTTLE_LIMIT = 20;
+const VISUAL_COMMANDS_THROTTLE_TTL_MS = 60_000;
 
 @ApiTags('visual')
 @Controller('v1/visual')
@@ -71,6 +75,12 @@ export class VisualController {
   }
 
   @Get('commands')
+  @Throttle({
+    default: {
+      limit: VISUAL_COMMANDS_THROTTLE_LIMIT,
+      ttl: VISUAL_COMMANDS_THROTTLE_TTL_MS,
+    },
+  })
   @ApiOperation({
     summary: '获取统一绘图指令流',
     description:

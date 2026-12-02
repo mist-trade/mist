@@ -36,7 +36,7 @@ export function convertQmtNativeSnapshot(
         (value) => value === null,
       ),
     },
-    native: structuredClone(input.native),
+    native: input.native,
   };
 }
 
