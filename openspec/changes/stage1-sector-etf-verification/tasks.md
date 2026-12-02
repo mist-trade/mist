@@ -38,11 +38,11 @@
 
 ## 4. SI-05：纯函数 S1/S2/S3 出场状态机、单标的 100W 双口径回测、7 轴消融、Go/No-Go 门禁与离线端到端测试
 
-- [ ] 4.1 新增 `libs/strategy/src/research/sector-ignition/exit-state-machine.ts` 与 `exit-state-machine.spec.ts`：实现不可变纯函数 `createInitialExitState`、`evaluateDailyStopTrigger`（同日止损严格先于新高/跃迁/EOD 逻辑）、`evaluateDailyEodExit`（S3 优先于 S2 单向跃迁、S1 时间止损、单调不降 `unifiedStopPriceLi`、S2-A 吊灯 / S2-B EMA10/12、完整 S3 轨道 A 巨量 + 滞涨长上影精确公式及单次减半门控）与离线 5m 观察窗纯函数 `evaluateIntraday5mBar`。
-- [ ] 4.2 新增 `libs/strategy/src/research/sector-ignition/single-asset-backtester.ts` 与 `single-asset-backtester.spec.ts`：实现 100 万元整数 `Li` 单标的回测器（复用 `fees.ts`/`money.ts`/`sizing.ts`，默认单边滑点 `0.00025`、ETF 免印花税、A 股 T+1 锁定、前复权 `0.005` 容差一字涨停拒买与一字跌停顺延、`EXIT_HALF` 100 股向下取整且任一侧不足 100 股自动升级 `EXIT_FULL`、持仓期 `tradableMask` 退位绝不强平、冷却锁、以及复利 + 固定 100W 单利双口径绩效与闭环台账）。
-- [ ] 4.3 新增 `libs/strategy/src/research/sector-ignition/ablation-and-validation.ts`、`ablation-and-validation.spec.ts` 与内部出口桶 `libs/strategy/src/research/sector-ignition/index.ts`（不修改 `libs/strategy/src/index.ts`）：实现严格限定在 **80% IS 赛道（`2019-01-01 ~ 2024-12-31`）** 的 7 轴 15 组（1 基线 + 14 单轴变体）控制变量消融、一次性盲测 Temporal OOS（`2025-01-01 ~ 2026-11-06`）与 20% Holdout OOS（`2019-01-01 ~ 2026-11-06`），以及 G1–G4 确定性 `GO / NO_GO` 门禁与 G5 S3 净 Alpha 归因。
-- [ ] 4.4 新增离线端到端集成测试 `libs/strategy/src/research/sector-ignition/sector-ignition.e2e.spec.ts`：经 `LocalFixturePanelDataAdapter`（`@app/market-data/panel`）加载合成多赛道 `SECTOR_ETF` 日线与 5m 夹具，跑通 `SECTOR_IGNITION_FEATURE_SPECS` -> `frame.toColumns()` -> `SI-03 -> SI-04 -> SI-05` 及 `loadIntradayBars` 5m 观察窗完整闭环。
-- [ ] 4.5 运行 SI-05 纯逻辑 + 离线端到端定向 Jest 套件并确认全绿：
+- [x] 4.1 新增 `libs/strategy/src/research/sector-ignition/exit-state-machine.ts` 与 `exit-state-machine.spec.ts`：实现不可变纯函数 `createInitialExitState`、`evaluateDailyStopTrigger`（同日止损严格先于新高/跃迁/EOD 逻辑）、`evaluateDailyEodExit`（S3 优先于 S2 单向跃迁、S1 时间止损、单调不降 `unifiedStopPriceLi`、S2-A 吊灯 / S2-B EMA10/12、完整 S3 轨道 A 巨量 + 滞涨长上影精确公式及单次减半门控）与离线 5m 观察窗纯函数 `evaluateIntraday5mBar`。
+- [x] 4.2 新增 `libs/strategy/src/research/sector-ignition/single-asset-backtester.ts` 与 `single-asset-backtester.spec.ts`：实现 100 万元整数 `Li` 单标的回测器（复用 `fees.ts`/`money.ts`/`sizing.ts`，默认单边滑点 `0.00025`、ETF 免印花税、A 股 T+1 锁定、前复权 `0.005` 容差一字涨停拒买与一字跌停顺延、`EXIT_HALF` 100 股向下取整且任一侧不足 100 股自动升级 `EXIT_FULL`、持仓期 `tradableMask` 退位绝不强平、冷却锁、以及复利 + 固定 100W 单利双口径绩效与闭环台账）。
+- [x] 4.3 新增 `libs/strategy/src/research/sector-ignition/ablation-and-validation.ts`、`ablation-and-validation.spec.ts` 与内部出口桶 `libs/strategy/src/research/sector-ignition/index.ts`（不修改 `libs/strategy/src/index.ts`）：实现严格限定在 **80% IS 赛道（`2019-01-01 ~ 2024-12-31`）** 的 7 轴 15 组（1 基线 + 14 单轴变体）控制变量消融、一次性盲测 Temporal OOS（`2025-01-01 ~ 2026-11-06`）与 20% Holdout OOS（`2019-01-01 ~ 2026-11-06`），以及 G1–G4 确定性 `GO / NO_GO` 门禁与 G5 S3 净 Alpha 归因。
+- [x] 4.4 新增离线端到端集成测试 `libs/strategy/src/research/sector-ignition/sector-ignition.e2e.spec.ts`：经 `LocalFixturePanelDataAdapter`（`@app/market-data/panel`）加载合成多赛道 `SECTOR_ETF` 日线与 5m 夹具，跑通 `SECTOR_IGNITION_FEATURE_SPECS` -> `frame.toColumns()` -> `SI-03 -> SI-04 -> SI-05` 及 `loadIntradayBars` 5m 观察窗完整闭环。
+- [x] 4.5 运行 SI-05 纯逻辑 + 离线端到端定向 Jest 套件并确认全绿：
   ```bash
   pnpm exec jest --runInBand --watchman=false \
     libs/strategy/src/research/sector-ignition/exit-state-machine.spec.ts \
@@ -53,7 +53,7 @@
 
 ## 5. CLI 验真入口、本地测试库（`13306`）真实 10 年 `SECTOR_ETF` 验真与全量收口门禁
 
-- [ ] 5.1 新增 `tools/research/sector-ignition/report-renderer.ts` 与 `tools/research/sector-ignition/run-sector-ignition.ts`，在 `package.json` 注册 `research:sector-ignition` 脚本：支持环境变量连接 MySQL（零硬编码密码）、单连接池查 `etf_metadata` + 构造 `MySqlPanelDataAdapter`（自动前推 150 自然日预热，默认加载 `2018-07-01 ~ 2026-11-06`）、支持 `--phase` / `--start` / `--oos-start` / `--end` / `--min-avg-amount` / `--max-per-track` / `--slippage` / `--cache` / `--out-dir` / `--fixture-dir`，输出 `phase2-entry-mfe.json`、`phase3-exit-ablation.json` 与 `sector-ignition-report.md`（显式披露 v1 日线 5m 降级边界与 `GO / NO_GO` 裁决）。
+- [x] 5.1 新增 `tools/research/sector-ignition/report-renderer.ts` 与 `tools/research/sector-ignition/run-sector-ignition.ts`，在 `package.json` 注册 `research:sector-ignition` 脚本：支持环境变量连接 MySQL（零硬编码密码）、单连接池查 `etf_metadata` + 构造 `MySqlPanelDataAdapter`（自动前推 150 自然日预热，默认加载 `2018-07-01 ~ 2026-11-06`）、支持 `--phase` / `--start` / `--oos-start` / `--end` / `--min-avg-amount` / `--max-per-track` / `--slippage` / `--cache` / `--out-dir` / `--fixture-dir`，输出 `phase2-entry-mfe.json`、`phase3-exit-ablation.json` 与 `sector-ignition-report.md`（显式披露 v1 日线 5m 降级边界与 `GO / NO_GO` 裁决）。
 - [ ] 5.2 连接本地测试库 `127.0.0.1:13306` 执行真实 10 年 `SECTOR_ETF` 全链路验真并核查输出文件（含默认万 2.5 滑点基线与千 1 滑点压力复测）：
   ```bash
   mysql_server_host=127.0.0.1 \
@@ -72,7 +72,7 @@
     --cache \
     --out-dir /tmp/mist-sector-ignition-report
   ```
-- [ ] 5.3 顺序执行全部全量收口门禁命令，确认零错误、零新增魔法值、全部边界守卫无放宽直通、全局覆盖率达标且 `mist-alpha-private/` 零改动：
+- [x] 5.3 顺序执行全部全量收口门禁命令，确认零错误、零新增魔法值、全部边界守卫无放宽直通、全局覆盖率达标且 `mist-alpha-private/` 零改动：
   ```bash
   pnpm run typecheck
   pnpm run lint:check
