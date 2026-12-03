@@ -21,6 +21,7 @@ import {
   seedCapitalProvider,
   tradingEngineProvider,
 } from '../trading/trading-engine.provider';
+import { BarkChannelAdapter } from '../channels/bark.channel-adapter';
 import { CHANNEL_ADAPTERS } from '../channels/channel-adapter.port';
 import { FeishuChannelAdapter } from '../channels/feishu.channel-adapter';
 import { QqChannelAdapter } from '../channels/qq.channel-adapter';
@@ -76,18 +77,21 @@ import { StrategyAlertDeliveryWorker } from './strategy-alert-delivery.worker';
     QqChannelAdapter,
     WeComChannelAdapter,
     FeishuChannelAdapter,
+    BarkChannelAdapter,
     {
       provide: CHANNEL_ADAPTERS,
       inject: [
         QqChannelAdapter,
         WeComChannelAdapter,
         FeishuChannelAdapter,
+        BarkChannelAdapter,
         ConfigService,
       ],
       useFactory: (
         qq: QqChannelAdapter,
         wecom: WeComChannelAdapter,
         feishu: FeishuChannelAdapter,
+        bark: BarkChannelAdapter,
         config: ConfigService,
       ) => {
         const enabled = new Set(
@@ -99,7 +103,7 @@ import { StrategyAlertDeliveryWorker } from './strategy-alert-delivery.worker';
         // Only adapters whose channel is listed in NOTIFICATION_CHANNELS are
         // active. Keeps an unconfigured channel from dead-lettering every event
         // (V1 ships WeCom-only via NOTIFICATION_CHANNELS=wechat).
-        return [qq, wecom, feishu].filter((a) => enabled.has(a.channel));
+        return [qq, wecom, feishu, bark].filter((a) => enabled.has(a.channel));
       },
     },
   ],

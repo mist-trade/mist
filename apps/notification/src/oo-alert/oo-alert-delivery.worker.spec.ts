@@ -117,6 +117,25 @@ describe('OoAlertDeliveryWorker', () => {
     expect(counters.recordSent).toHaveBeenCalledWith('FEISHU');
     expect(counters.recordSent).toHaveBeenCalledWith('QQ');
   });
+
+  it('activates Feishu when FEISHU_OPS_WEBHOOK_URL is set and routes OO alerts with P2_OPS severity', async () => {
+    const { worker, wecom, feishu, counters } = createWorker('wechat', {
+      FEISHU_OPS_WEBHOOK_URL: 'https://open.feishu.cn/hook/ops',
+      OO_ALERT_FEISHU_WEBHOOK: '',
+    });
+    wecom.send.mockResolvedValue({ status: 'sent' });
+    feishu.send.mockResolvedValue({ status: 'sent' });
+
+    await worker.process({ data: JOB } as never);
+
+    expect(feishu.send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        severity: 'P2_OPS',
+        text: expect.stringContaining('[Mist 告警][P0] A1'),
+      }),
+    );
+    expect(counters.recordSent).toHaveBeenCalledWith('FEISHU');
+  });
 });
 
 describe('SEVERITY_BY_PREFIX', () => {

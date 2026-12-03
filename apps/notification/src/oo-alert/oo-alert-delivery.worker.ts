@@ -55,13 +55,11 @@ export class OoAlertDeliveryWorker extends WorkerHost {
     this.qqEnabled = channels.has('qq');
     // Feishu OO is a dedicated bot (like WeCom); WeCom is always attempted,
     // but an unconfigured Feishu should not incur a network-less adapter round-trip per job.
-    this.feishuConfigured = Boolean(
-      (
-        configService.get<string>('OO_ALERT_FEISHU_WEBHOOK') ??
-        configService.get<string>('NOTIFICATION_FEISHU_WEBHOOK') ??
-        ''
-      ).trim(),
-    );
+    const feishuOpsWebhook =
+      (configService.get<string>('FEISHU_OPS_WEBHOOK_URL') ?? '').trim() ||
+      (configService.get<string>('OO_ALERT_FEISHU_WEBHOOK') ?? '').trim() ||
+      (configService.get<string>('NOTIFICATION_FEISHU_WEBHOOK') ?? '').trim();
+    this.feishuConfigured = Boolean(feishuOpsWebhook);
   }
 
   async process(job: Job<OoAlertJobV1, void, string>): Promise<void> {
@@ -110,8 +108,11 @@ export class OoAlertDeliveryWorker extends WorkerHost {
     envelope: ChannelMessage,
   ): Promise<void> {
     const channel = channelLabel(adapter.channel);
+    const outbound: ChannelMessage = envelope.severity
+      ? envelope
+      : { ...envelope, severity: 'P2_OPS' };
     try {
-      const result = await adapter.send(envelope);
+      const result = await adapter.send(outbound);
       if (result.status === 'sent') {
         this.counters.recordSent(channel);
         return;

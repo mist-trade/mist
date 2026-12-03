@@ -166,4 +166,146 @@ describe('FeishuChannelAdapter', () => {
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(json).not.toHaveBeenCalled();
   });
+
+  describe('dual-group severity routing & legacy env fallback', () => {
+    it('prefers FEISHU_TRADE_WEBHOOK_URL / FEISHU_TRADE_SECRET for P0_URGENT, P1_PREVIEW, and unspecified severity', async () => {
+      const fetchMock = jest
+        .fn()
+        .mockResolvedValue(jsonResponse({ StatusCode: 0 })) as FetchMock;
+      global.fetch = fetchMock as unknown as typeof fetch;
+      const clock = { nowSeconds: () => 1700000000 };
+      const adapter = new FeishuChannelAdapter(
+        configStub({
+          FEISHU_TRADE_WEBHOOK_URL: 'https://open.feishu.cn/hook/trade',
+          FEISHU_TRADE_SECRET: 'trade-secret',
+          FEISHU_OPS_WEBHOOK_URL: 'https://open.feishu.cn/hook/ops',
+          FEISHU_OPS_SECRET: 'ops-secret',
+          NOTIFICATION_FEISHU_WEBHOOK: 'https://open.feishu.cn/hook/legacy',
+          NOTIFICATION_FEISHU_SECRET: 'legacy-secret',
+        }),
+        'NOTIFICATION_FEISHU_WEBHOOK',
+        'NOTIFICATION_FEISHU_SECRET',
+        clock as never,
+      );
+
+      for (const severity of ['P0_URGENT', 'P1_PREVIEW', undefined] as const) {
+        await adapter.send({ text: 'trade msg', severity });
+      }
+
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      for (const call of fetchMock.mock.calls) {
+        expect(call[0]).toBe('https://open.feishu.cn/hook/trade');
+        const body = JSON.parse((call[1] as RequestInit).body as string);
+        expect(body.sign).toBe(
+          createHmac('sha256', '1700000000\ntrade-secret').digest('base64'),
+        );
+      }
+    });
+
+    it('falls back to NOTIFICATION_FEISHU_WEBHOOK / NOTIFICATION_FEISHU_SECRET when FEISHU_TRADE_WEBHOOK_URL is empty', async () => {
+      const fetchMock = jest
+        .fn()
+        .mockResolvedValue(jsonResponse({ StatusCode: 0 })) as FetchMock;
+      global.fetch = fetchMock as unknown as typeof fetch;
+      const clock = { nowSeconds: () => 1700000000 };
+      const adapter = new FeishuChannelAdapter(
+        configStub({
+          FEISHU_TRADE_WEBHOOK_URL: '',
+          FEISHU_TRADE_SECRET: '',
+          NOTIFICATION_FEISHU_WEBHOOK: 'https://open.feishu.cn/hook/legacy',
+          NOTIFICATION_FEISHU_SECRET: 'legacy-secret',
+        }),
+        'NOTIFICATION_FEISHU_WEBHOOK',
+        'NOTIFICATION_FEISHU_SECRET',
+        clock as never,
+      );
+
+      const res = await adapter.send({ text: 'trade', severity: 'P0_URGENT' });
+      expect(res.status).toBe('sent');
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://open.feishu.cn/hook/legacy',
+        expect.anything(),
+      );
+      const body = JSON.parse(
+        (fetchMock.mock.calls[0][1] as RequestInit).body as string,
+      );
+      expect(body.sign).toBe(
+        createHmac('sha256', '1700000000\nlegacy-secret').digest('base64'),
+      );
+    });
+
+    it('prefers FEISHU_OPS_WEBHOOK_URL / FEISHU_OPS_SECRET for P2_OPS, falling back to OO_ALERT_FEISHU_WEBHOOK then constructor default', async () => {
+      const fetchMock = jest
+        .fn()
+        .mockResolvedValue(jsonResponse({ StatusCode: 0 })) as FetchMock;
+      global.fetch = fetchMock as unknown as typeof fetch;
+      const clock = { nowSeconds: () => 1700000000 };
+
+      // 1. Primary FEISHU_OPS_*
+      const opsAdapter = new FeishuChannelAdapter(
+        configStub({
+          FEISHU_OPS_WEBHOOK_URL: 'https://open.feishu.cn/hook/ops',
+          FEISHU_OPS_SECRET: 'ops-secret',
+          OO_ALERT_FEISHU_WEBHOOK: 'https://open.feishu.cn/hook/oo-legacy',
+          OO_ALERT_FEISHU_SECRET: 'oo-secret',
+          FEISHU_TRADE_WEBHOOK_URL: 'https://open.feishu.cn/hook/trade',
+        }),
+        'NOTIFICATION_FEISHU_WEBHOOK',
+        'NOTIFICATION_FEISHU_SECRET',
+        clock as never,
+      );
+      await opsAdapter.send({ text: 'ops 1', severity: 'P2_OPS' });
+      expect(fetchMock.mock.calls[0][0]).toBe(
+        'https://open.feishu.cn/hook/ops',
+      );
+      expect(
+        JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string)
+          .sign,
+      ).toBe(createHmac('sha256', '1700000000\nops-secret').digest('base64'));
+
+      // 2. Fallback to OO_ALERT_FEISHU_*
+      const ooFallbackAdapter = new FeishuChannelAdapter(
+        configStub({
+          FEISHU_OPS_WEBHOOK_URL: '',
+          OO_ALERT_FEISHU_WEBHOOK: 'https://open.feishu.cn/hook/oo-legacy',
+          OO_ALERT_FEISHU_SECRET: 'oo-secret',
+          NOTIFICATION_FEISHU_WEBHOOK: 'https://open.feishu.cn/hook/default',
+        }),
+        'NOTIFICATION_FEISHU_WEBHOOK',
+        'NOTIFICATION_FEISHU_SECRET',
+        clock as never,
+      );
+      await ooFallbackAdapter.send({ text: 'ops 2', severity: 'P2_OPS' });
+      expect(fetchMock.mock.calls[1][0]).toBe(
+        'https://open.feishu.cn/hook/oo-legacy',
+      );
+      expect(
+        JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string)
+          .sign,
+      ).toBe(createHmac('sha256', '1700000000\noo-secret').digest('base64'));
+
+      // 3. Fallback to constructor default webhookEnvName / secretEnvName
+      const ctorFallbackAdapter = new FeishuChannelAdapter(
+        configStub({
+          FEISHU_OPS_WEBHOOK_URL: '',
+          OO_ALERT_FEISHU_WEBHOOK: '',
+          NOTIFICATION_FEISHU_WEBHOOK: 'https://open.feishu.cn/hook/default',
+          NOTIFICATION_FEISHU_SECRET: 'default-secret',
+        }),
+        'NOTIFICATION_FEISHU_WEBHOOK',
+        'NOTIFICATION_FEISHU_SECRET',
+        clock as never,
+      );
+      await ctorFallbackAdapter.send({ text: 'ops 3', severity: 'P2_OPS' });
+      expect(fetchMock.mock.calls[2][0]).toBe(
+        'https://open.feishu.cn/hook/default',
+      );
+      expect(
+        JSON.parse((fetchMock.mock.calls[2][1] as RequestInit).body as string)
+          .sign,
+      ).toBe(
+        createHmac('sha256', '1700000000\ndefault-secret').digest('base64'),
+      );
+    });
+  });
 });

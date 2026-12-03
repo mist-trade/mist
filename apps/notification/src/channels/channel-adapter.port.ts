@@ -1,12 +1,16 @@
 import { NotificationChannel } from '@app/shared-data';
 
+export type NotificationSeverity = 'P0_URGENT' | 'P1_PREVIEW' | 'P2_OPS';
+
 /**
- * Channel-neutral message body sent by adapters. Adapters only consume the
- * text; strategy delivery builds it from AlertEvent evidence, infra alerts
- * (OO health alerts) build it from the alert payload.
+ * Channel-neutral message body sent by adapters. Adapters consume `text` and
+ * optional metadata (`title`, `severity`, `group`) when supported by the channel.
  */
 export interface ChannelMessage {
   readonly text: string;
+  readonly title?: string;
+  readonly severity?: NotificationSeverity;
+  readonly group?: string;
 }
 
 /**
@@ -19,6 +23,7 @@ export const CHANNEL_ADAPTERS = Symbol('CHANNEL_ADAPTERS');
 
 export interface ChannelAdapter {
   readonly channel: NotificationChannel;
+  readonly supportsSeverity?: (severity: NotificationSeverity) => boolean;
   send(message: ChannelMessage): Promise<ChannelSendResult>;
 }
 
@@ -30,7 +35,9 @@ export interface ChannelAdapter {
 export type ChannelErrorCode =
   | 'FEISHU_WEBHOOK_MISSING'
   | 'WECOM_WEBHOOK_MISSING'
-  | 'QQ_NOT_CONFIGURED';
+  | 'QQ_NOT_CONFIGURED'
+  | 'BARK_NOT_CONFIGURED'
+  | 'BARK_ENCRYPTION_ERROR';
 
 export interface ChannelSendResult {
   /** sent = delivered; transient_failure = retry (BullMQ); permanent_failure = dead-letter now. */

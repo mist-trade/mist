@@ -8,6 +8,7 @@ import type {
   ChannelAdapter,
   ChannelMessage,
   ChannelSendResult,
+  NotificationSeverity,
 } from './channel-adapter.port';
 
 const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
@@ -51,8 +52,9 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   ) {}
 
   async send(message: ChannelMessage): Promise<ChannelSendResult> {
-    const webhook = (this.config.get<string>(this.webhookEnvName) ?? '').trim();
-    const secret = (this.config.get<string>(this.secretEnvName) ?? '').trim();
+    const { webhook, secret, missingHint } = this.resolveWebhookAndSecret(
+      message.severity,
+    );
     const timeoutMs =
       this.config.get<number>('NOTIFICATION_HTTP_TIMEOUT_MS') ??
       DEFAULT_HTTP_TIMEOUT_MS;
@@ -60,7 +62,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     if (!webhook) {
       return {
         status: 'permanent_failure',
-        error: `Feishu webhook not configured (${this.webhookEnvName} missing)`,
+        error: `Feishu webhook not configured (${missingHint} missing)`,
         errorCode: 'FEISHU_WEBHOOK_MISSING',
       };
     }
@@ -116,5 +118,37 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         error: toErrorMessage(error),
       };
     }
+  }
+
+  private resolveWebhookAndSecret(severity?: NotificationSeverity): {
+    webhook: string;
+    secret: string;
+    missingHint: string;
+  } {
+    const tiers: readonly [string, string][] =
+      severity === 'P2_OPS'
+        ? [
+            ['FEISHU_OPS_WEBHOOK_URL', 'FEISHU_OPS_SECRET'],
+            ['OO_ALERT_FEISHU_WEBHOOK', 'OO_ALERT_FEISHU_SECRET'],
+            [this.webhookEnvName, this.secretEnvName],
+          ]
+        : [
+            ['FEISHU_TRADE_WEBHOOK_URL', 'FEISHU_TRADE_SECRET'],
+            [this.webhookEnvName, this.secretEnvName],
+          ];
+
+    for (const [webhookKey, secretKey] of tiers) {
+      const webhook = (this.config.get<string>(webhookKey) ?? '').trim();
+      if (webhook) {
+        const secret = (this.config.get<string>(secretKey) ?? '').trim();
+        return { webhook, secret, missingHint: webhookKey };
+      }
+    }
+
+    return {
+      webhook: '',
+      secret: '',
+      missingHint: tiers.map(([w]) => w).join('/'),
+    };
   }
 }

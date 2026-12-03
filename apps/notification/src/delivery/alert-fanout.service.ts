@@ -11,7 +11,10 @@ import {
 import { toErrorMessage } from '@app/utils';
 import type { AlertDeliveryFanoutJobV2 } from '@app/contracts';
 
-import type { ChannelAdapter } from '../channels/channel-adapter.port';
+import type {
+  ChannelAdapter,
+  NotificationSeverity,
+} from '../channels/channel-adapter.port';
 import { CHANNEL_ADAPTERS } from '../channels/channel-adapter.port';
 import { AlertDeliveryQueueService } from './alert-delivery-queue.service';
 
@@ -56,9 +59,16 @@ export class AlertFanoutService {
       );
     }
 
-    if (this.adapters.length === 0) {
+    const severity: NotificationSeverity =
+      (job as { severity?: NotificationSeverity }).severity ?? 'P0_URGENT';
+    const targetAdapters = this.adapters.filter(
+      (adapter) =>
+        !adapter.supportsSeverity || adapter.supportsSeverity(severity),
+    );
+
+    if (targetAdapters.length === 0) {
       this.logger.warn(
-        `no notification channels configured (NOTIFICATION_CHANNELS empty) — failing events [${events
+        `no notification channels eligible (NOTIFICATION_CHANNELS or severity=${severity}) — failing events [${events
           .map((event) => event.id)
           .join(',')}]`,
       );
@@ -81,58 +91,76 @@ export class AlertFanoutService {
       ]),
     );
 
-    for (const adapter of this.adapters) {
-      const channel = adapter.channel;
-      const missingPayloads = [];
-      for (const event of events) {
-        const existing = existingByKey.get(`${event.id}\u0000${channel}`);
-        if (existing) {
-          continue;
-        }
-        missingPayloads.push({
-          strategyAlertEventId: event.id,
-          channel,
-          status: StrategyAlertDeliveryStatus.PENDING,
-          attemptCount: 0,
-        });
+    const outcomes = await Promise.allSettled(
+      targetAdapters.map((adapter) =>
+        this.fanoutChannel(adapter, job, events, existingByKey),
+      ),
+    );
+    const rejected: PromiseRejectedResult[] = [];
+    for (let i = 0; i < outcomes.length; i++) {
+      const outcome = outcomes[i];
+      if (outcome.status === 'rejected') {
+        rejected.push(outcome);
+        this.logger.error(
+          `fanout failed channel=${targetAdapters[i].channel} securityId=${job.group.securityId} effectiveTime=${job.group.effectiveTime}: ${toErrorMessage(outcome.reason)}`,
+        );
       }
+    }
+    if (rejected.length === targetAdapters.length) {
+      throw rejected[0].reason;
+    }
+  }
 
-      if (missingPayloads.length > 0) {
-        try {
-          await this.deliveries.save(missingPayloads);
-        } catch (error) {
-          if (
-            missingPayloads.length === 1 &&
-            !isUniqueConstraintViolation(error, DELIVERY_ROW_UNIQUE_CONSTRAINT)
-          ) {
-            this.logger.error(
-              `fanout delivery row creation failed event=${missingPayloads[0].strategyAlertEventId} channel=${channel}: ${toErrorMessage(error)}`,
-            );
-            throw error;
-          }
-          if (missingPayloads.length > 1) {
-            // 仅当批量保存碰撞 unique 键时退回逐条兜底，隔离真正异常与并发重复
-            for (const payload of missingPayloads) {
-              try {
-                await this.deliveries.save(payload);
-              } catch (singleError) {
-                if (
-                  !isUniqueConstraintViolation(
-                    singleError,
-                    DELIVERY_ROW_UNIQUE_CONSTRAINT,
-                  )
-                ) {
-                  this.logger.error(
-                    `fanout delivery row creation failed event=${payload.strategyAlertEventId} channel=${channel}: ${toErrorMessage(singleError)}`,
-                  );
-                  throw singleError;
-                }
+  private async fanoutChannel(
+    adapter: ChannelAdapter,
+    job: AlertDeliveryFanoutJobV2,
+    events: readonly StrategyAlertEvent[],
+    existingByKey: ReadonlyMap<string, StrategyAlertDelivery>,
+  ): Promise<void> {
+    const channel = adapter.channel;
+    const missingPayloads = [];
+    for (const event of events) {
+      const existing = existingByKey.get(`${event.id}\u0000${channel}`);
+      if (existing) {
+        continue;
+      }
+      missingPayloads.push({
+        strategyAlertEventId: event.id,
+        channel,
+        status: StrategyAlertDeliveryStatus.PENDING,
+        attemptCount: 0,
+      });
+    }
+
+    if (missingPayloads.length > 0) {
+      try {
+        await this.deliveries.save(missingPayloads);
+      } catch (error) {
+        if (
+          missingPayloads.length === 1 &&
+          !isUniqueConstraintViolation(error, DELIVERY_ROW_UNIQUE_CONSTRAINT)
+        ) {
+          throw error;
+        }
+        if (missingPayloads.length > 1) {
+          // 仅当批量保存碰撞 unique 键时退回逐条兜底，隔离真正异常与并发重复
+          for (const payload of missingPayloads) {
+            try {
+              await this.deliveries.save(payload);
+            } catch (singleError) {
+              if (
+                !isUniqueConstraintViolation(
+                  singleError,
+                  DELIVERY_ROW_UNIQUE_CONSTRAINT,
+                )
+              ) {
+                throw singleError;
               }
             }
           }
         }
       }
-      await this.queue.enqueueChannel(job.group, job.alertEventIds, channel);
     }
+    await this.queue.enqueueChannel(job.group, job.alertEventIds, channel);
   }
 }

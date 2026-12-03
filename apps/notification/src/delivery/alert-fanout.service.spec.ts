@@ -202,15 +202,76 @@ describe('AlertFanoutService', () => {
     expect(queue.enqueueChannel).toHaveBeenCalledTimes(2);
   });
 
-  it('fails the job loudly when delivery-row save fails for a non-unique reason', async () => {
+  it('fails the job loudly when delivery-row save fails for all channels for a non-unique reason', async () => {
     alertEvents.find.mockResolvedValueOnce([{ id: 5 }]);
     deliveries.find.mockResolvedValueOnce([]);
     const failure = new Error('connection lost');
-    deliveries.save.mockRejectedValueOnce(failure);
+    deliveries.save.mockRejectedValue(failure);
 
     await expect(service.run(groupJob([5]))).rejects.toBe(failure);
     // No channel job for a row that does not exist
     expect(queue.enqueueChannel).not.toHaveBeenCalled();
+  });
+
+  it('continues fanout for healthy channels when one channel fails enqueueChannel in parallel', async () => {
+    alertEvents.find.mockResolvedValueOnce([{ id: 5 }, { id: 6 }]);
+    deliveries.find.mockResolvedValueOnce([]);
+    queue.enqueueChannel.mockImplementation(
+      async (_group: unknown, _ids: unknown, channel: NotificationChannel) => {
+        if (channel === NotificationChannel.WECHAT) {
+          throw new Error('redis stream timeout');
+        }
+      },
+    );
+
+    await expect(service.run(groupJob([5, 6]))).resolves.toBeUndefined();
+
+    // Both channels created DB delivery rows independently
+    expect(deliveries.save).toHaveBeenCalledTimes(2);
+    // Healthy channel still enqueued despite sibling failure
+    expect(queue.enqueueChannel).toHaveBeenCalledTimes(2);
+    expect(queue.enqueueChannel).toHaveBeenCalledWith(
+      GROUP,
+      [5, 6],
+      NotificationChannel.QQ,
+    );
+  });
+
+  it('rethrows when every channel fails enqueueChannel', async () => {
+    alertEvents.find.mockResolvedValueOnce([{ id: 5 }]);
+    deliveries.find.mockResolvedValueOnce([]);
+    const failure = new Error('redis down');
+    queue.enqueueChannel.mockRejectedValue(failure);
+
+    await expect(service.run(groupJob([5]))).rejects.toBe(failure);
+  });
+
+  it('filters out adapters whose supportsSeverity returns false before creating delivery rows', async () => {
+    const feishu: ChannelAdapter = {
+      channel: NotificationChannel.FEISHU,
+      send: jest.fn(),
+    };
+    const bark: ChannelAdapter = {
+      channel: NotificationChannel.BARK,
+      supportsSeverity: (severity) => severity !== 'P2_OPS',
+      send: jest.fn(),
+    };
+    service = makeService([feishu, bark]);
+    alertEvents.find.mockResolvedValueOnce([{ id: 5 }]);
+    deliveries.find.mockResolvedValueOnce([]);
+
+    await service.run({ ...groupJob([5]), severity: 'P2_OPS' } as any);
+
+    expect(deliveries.save).toHaveBeenCalledTimes(1);
+    expect(deliveries.save).toHaveBeenCalledWith([
+      expect.objectContaining({ channel: NotificationChannel.FEISHU }),
+    ]);
+    expect(queue.enqueueChannel).toHaveBeenCalledTimes(1);
+    expect(queue.enqueueChannel).toHaveBeenCalledWith(
+      GROUP,
+      [5],
+      NotificationChannel.FEISHU,
+    );
   });
 });
 
