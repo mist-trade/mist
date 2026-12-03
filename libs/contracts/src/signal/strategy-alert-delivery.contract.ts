@@ -24,7 +24,7 @@ import { isRecord } from '@app/utils';
 const SWEEP_FANOUT_DIGEST_ALGORITHM = 'sha256';
 const SWEEP_FANOUT_DIGEST_HEX_LENGTH = 16;
 
-export type AlertDeliveryChannel = 'qq' | 'wechat' | 'feishu';
+export type AlertDeliveryChannel = 'qq' | 'wechat' | 'feishu' | 'bark';
 
 export const STRATEGY_ALERT_DELIVERY_BULLMQ_PREFIX = 'mist-bullmq';
 export const STRATEGY_ALERT_DELIVERY_QUEUE_NAME = 'strategy-alert-delivery';
@@ -204,10 +204,11 @@ export function decodeAlertDeliveryChannelJobV2(
   if (
     input.channel !== 'qq' &&
     input.channel !== 'wechat' &&
-    input.channel !== 'feishu'
+    input.channel !== 'feishu' &&
+    input.channel !== 'bark'
   ) {
     throw new TypeError(
-      'deliver.channel channel must be qq or wechat or feishu',
+      'deliver.channel channel must be qq, wechat, feishu or bark',
     );
   }
   return Object.freeze({

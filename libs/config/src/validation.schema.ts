@@ -319,6 +319,25 @@ export const notificationEnvSchema = commonEnvSchema.append({
   NOTIFICATION_WECHAT_WEBHOOK: Joi.string().uri().allow('').default(''),
   NOTIFICATION_FEISHU_WEBHOOK: Joi.string().uri().allow('').default(''),
   NOTIFICATION_FEISHU_SECRET: Joi.string().allow('').default(''),
+  FEISHU_TRADE_WEBHOOK_URL: Joi.string()
+    .uri({ scheme: ['http', 'https'] })
+    .allow('')
+    .default(''),
+  FEISHU_TRADE_SECRET: Joi.string().allow('').default(''),
+  FEISHU_OPS_WEBHOOK_URL: Joi.string()
+    .uri({ scheme: ['http', 'https'] })
+    .allow('')
+    .default(''),
+  FEISHU_OPS_SECRET: Joi.string().allow('').default(''),
+  BARK_ENABLED: Joi.boolean().default(false),
+  BARK_SERVER_URL: Joi.string()
+    .uri({ scheme: ['http', 'https'] })
+    .allow('')
+    .default(''),
+  BARK_DEVICE_KEY: Joi.string().allow('').default(''),
+  BARK_AES_KEY: Joi.string().length(32).allow('').default(''),
+  BARK_AES_IV: Joi.string().length(12).allow('').default(''),
+  BARK_TIMEOUT_MS: Joi.number().integer().positive().default(3000),
   NOTIFICATION_HTTP_TIMEOUT_MS: Joi.number()
     .integer()
     .positive()

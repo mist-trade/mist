@@ -1,3 +1,4 @@
+import type { AlertDeliveryChannel } from '@app/contracts';
 import {
   NotificationChannel,
   StrategyAlertDeliveryStatus,
@@ -29,7 +30,7 @@ const GROUP = Object.freeze({
   effectiveTime: '2026-08-12T01:35:00.000Z',
 });
 
-function groupJob(channel: 'qq' | 'wechat' | 'feishu', ids: number[]) {
+function groupJob(channel: AlertDeliveryChannel, ids: number[]) {
   return {
     contractVersion: 2 as const,
     group: { ...GROUP },
@@ -364,6 +365,42 @@ describe('AlertChannelDeliveryService (V2 grouped)', () => {
     );
     // evidence never loaded (adapter check short-circuits before the batch load)
     expect(signals.find).not.toHaveBeenCalled();
+  });
+
+  it('maps bark channel jobs to NotificationChannel.BARK and dead-letters when no adapter is registered', async () => {
+    service = new AlertChannelDeliveryService(
+      alertEvents as any,
+      signals as any,
+      securities as any,
+      deliveries as any,
+      strategyDefinitions as any,
+      [],
+      counters,
+      new TradingEngine({ riskRules: [] }),
+      1_000_000_000n,
+      fillLog as any,
+    );
+    const row = delivery({ channel: NotificationChannel.BARK });
+    deliveries.find.mockImplementation((opts: any) => {
+      if (opts?.where?.channel !== undefined) return [row];
+      return [{ status: StrategyAlertDeliveryStatus.DEAD_LETTERED }];
+    });
+    alertEvents.find.mockResolvedValue([{ id: 1, strategySignalId: 5 }]);
+
+    await service.run(groupJob('bark', [1]), 0, 5);
+
+    expect(deliveries.find).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ channel: NotificationChannel.BARK }),
+      }),
+    );
+    expect(deliveries.update).toHaveBeenLastCalledWith(
+      7,
+      expect.objectContaining({
+        status: StrategyAlertDeliveryStatus.DEAD_LETTERED,
+        lastError: 'no adapter configured for channel bark',
+      }),
+    );
   });
 
   it('is idempotent: skips when every delivery row is already terminal', async () => {

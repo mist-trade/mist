@@ -2,6 +2,7 @@ import {
   backtestEnvSchema,
   isMockMode,
   mistEnvSchema,
+  notificationEnvSchema,
   scheduleEnvSchema,
 } from './validation.schema';
 
@@ -401,5 +402,120 @@ describe('env wiring defaults (cleanup-dead-code-env-and-restore-ci)', () => {
     expect(error).toBeUndefined();
     expect(value.SIGNAL_HEALTH_URL).toBe('http://signal:8010/health');
     expect(value.BACKEND_HEALTH_URL).toBe('http://mist-backend:8001/health');
+  });
+});
+
+describe('notificationEnvSchema Bark and dual-Feishu configuration', () => {
+  const baseNotificationEnv = {
+    ...baseEnv,
+    MIST_REALTIME_REDIS_URL: 'redis://127.0.0.1:6379',
+  };
+
+  it('provides safe defaults when Bark and dual-Feishu env vars are omitted', () => {
+    const { error, value } =
+      notificationEnvSchema.validate(baseNotificationEnv);
+
+    expect(error).toBeUndefined();
+    expect(value.BARK_ENABLED).toBe(false);
+    expect(value.BARK_SERVER_URL).toBe('');
+    expect(value.BARK_DEVICE_KEY).toBe('');
+    expect(value.BARK_AES_KEY).toBe('');
+    expect(value.BARK_AES_IV).toBe('');
+    expect(value.BARK_TIMEOUT_MS).toBe(3000);
+    expect(value.FEISHU_TRADE_WEBHOOK_URL).toBe('');
+    expect(value.FEISHU_TRADE_SECRET).toBe('');
+    expect(value.FEISHU_OPS_WEBHOOK_URL).toBe('');
+    expect(value.FEISHU_OPS_SECRET).toBe('');
+    // Legacy Feishu keys remain intact with empty defaults for N-04 fallback
+    expect(value.NOTIFICATION_FEISHU_WEBHOOK).toBe('');
+    expect(value.NOTIFICATION_FEISHU_SECRET).toBe('');
+    expect(value.OO_ALERT_FEISHU_WEBHOOK).toBe('');
+    expect(value.OO_ALERT_FEISHU_SECRET).toBe('');
+  });
+
+  it('accepts valid Bark and dual-Feishu configuration', () => {
+    const validAesKey = '0123456789abcdef0123456789abcdef';
+    const validAesIv = '123456789012';
+    const { error, value } = notificationEnvSchema.validate({
+      ...baseNotificationEnv,
+      BARK_ENABLED: true,
+      BARK_SERVER_URL: 'http://100.69.134.7:8080',
+      BARK_DEVICE_KEY: 'device-key-01',
+      BARK_AES_KEY: validAesKey,
+      BARK_AES_IV: validAesIv,
+      BARK_TIMEOUT_MS: 5000,
+      FEISHU_TRADE_WEBHOOK_URL:
+        'https://open.feishu.cn/open-apis/bot/v2/hook/trade',
+      FEISHU_TRADE_SECRET: 'trade-secret',
+      FEISHU_OPS_WEBHOOK_URL:
+        'https://open.feishu.cn/open-apis/bot/v2/hook/ops',
+      FEISHU_OPS_SECRET: 'ops-secret',
+    });
+
+    expect(error).toBeUndefined();
+    expect(value.BARK_ENABLED).toBe(true);
+    expect(value.BARK_SERVER_URL).toBe('http://100.69.134.7:8080');
+    expect(value.BARK_DEVICE_KEY).toBe('device-key-01');
+    expect(value.BARK_AES_KEY).toBe(validAesKey);
+    expect(value.BARK_AES_IV).toBe(validAesIv);
+    expect(value.BARK_TIMEOUT_MS).toBe(5000);
+    expect(value.FEISHU_TRADE_WEBHOOK_URL).toBe(
+      'https://open.feishu.cn/open-apis/bot/v2/hook/trade',
+    );
+    expect(value.FEISHU_TRADE_SECRET).toBe('trade-secret');
+    expect(value.FEISHU_OPS_WEBHOOK_URL).toBe(
+      'https://open.feishu.cn/open-apis/bot/v2/hook/ops',
+    );
+    expect(value.FEISHU_OPS_SECRET).toBe('ops-secret');
+  });
+
+  it.each(['short-key', '0'.repeat(31), '0'.repeat(33)])(
+    'rejects BARK_AES_KEY with length !== 32 (%s)',
+    (invalidKey) => {
+      const { error } = notificationEnvSchema.validate({
+        ...baseNotificationEnv,
+        BARK_AES_KEY: invalidKey,
+      });
+
+      expect(error?.message).toContain('BARK_AES_KEY');
+    },
+  );
+
+  it.each(['short-iv', '0'.repeat(11), '0'.repeat(13)])(
+    'rejects BARK_AES_IV with length !== 12 (%s)',
+    (invalidIv) => {
+      const { error } = notificationEnvSchema.validate({
+        ...baseNotificationEnv,
+        BARK_AES_IV: invalidIv,
+      });
+
+      expect(error?.message).toContain('BARK_AES_IV');
+    },
+  );
+
+  it.each([0, -100, 1.5, 'not-a-number'])(
+    'rejects non-positive-integer BARK_TIMEOUT_MS=%s',
+    (invalidTimeout) => {
+      const { error } = notificationEnvSchema.validate({
+        ...baseNotificationEnv,
+        BARK_TIMEOUT_MS: invalidTimeout,
+      });
+
+      expect(error?.message).toContain('BARK_TIMEOUT_MS');
+    },
+  );
+
+  it.each([
+    ['BARK_SERVER_URL', 'ftp://100.69.134.7:8080'],
+    ['BARK_SERVER_URL', 'ws://100.69.134.7:8080'],
+    ['FEISHU_TRADE_WEBHOOK_URL', 'ftp://open.feishu.cn/hook'],
+    ['FEISHU_OPS_WEBHOOK_URL', 'redis://open.feishu.cn/hook'],
+  ])('rejects invalid URL scheme for %s (%s)', (key, invalidUrl) => {
+    const { error } = notificationEnvSchema.validate({
+      ...baseNotificationEnv,
+      [key]: invalidUrl,
+    });
+
+    expect(error?.message).toContain(key);
   });
 });

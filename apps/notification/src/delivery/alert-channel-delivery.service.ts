@@ -13,7 +13,10 @@ import {
 } from '@app/shared-data';
 import { PERIOD_MINUTES } from '@app/constants';
 import { toErrorMessage } from '@app/utils';
-import type { AlertDeliveryChannelJobV2 } from '@app/contracts';
+import type {
+  AlertDeliveryChannel,
+  AlertDeliveryChannelJobV2,
+} from '@app/contracts';
 import {
   calculateExecutionFeesLi,
   foldVirtualFills,
@@ -545,11 +548,18 @@ function truncate(error?: string): string | null {
 }
 
 function toNotificationChannel(
-  channel: 'qq' | 'wechat' | 'feishu',
+  channel: AlertDeliveryChannel,
 ): NotificationChannel {
-  if (channel === 'qq') return NotificationChannel.QQ;
-  if (channel === 'feishu') return NotificationChannel.FEISHU;
-  return NotificationChannel.WECHAT;
+  switch (channel) {
+    case 'qq':
+      return NotificationChannel.QQ;
+    case 'wechat':
+      return NotificationChannel.WECHAT;
+    case 'feishu':
+      return NotificationChannel.FEISHU;
+    case 'bark':
+      return NotificationChannel.BARK;
+  }
 }
 
 function formatContributorsSummary(

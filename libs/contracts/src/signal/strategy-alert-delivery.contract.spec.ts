@@ -121,6 +121,16 @@ describe('strategy-alert-delivery contract', () => {
       expect(decoded.channel).toBe('feishu');
     });
 
+    it('accepts bark as a valid channel', () => {
+      const decoded = decodeAlertDeliveryChannelJobV2({
+        contractVersion: 2,
+        group: { ...GROUP },
+        channel: 'bark',
+        alertEventIds: [5],
+      });
+      expect(decoded.channel).toBe('bark');
+    });
+
     it('rejects an unknown channel', () => {
       expect(() =>
         decodeAlertDeliveryChannelJobV2({
@@ -129,7 +139,7 @@ describe('strategy-alert-delivery contract', () => {
           channel: 'sms',
           alertEventIds: [5],
         }),
-      ).toThrow(/channel must be qq or wechat or feishu/);
+      ).toThrow(/channel must be qq, wechat, feishu or bark/);
     });
 
     it('rejects missing channel key', () => {
