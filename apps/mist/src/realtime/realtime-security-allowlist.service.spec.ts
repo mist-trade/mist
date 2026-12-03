@@ -121,6 +121,42 @@ describe('RealtimeSecurityAllowlistService', () => {
     }
   });
 
+  it('assigns non-colliding deterministic securityIds for multi-symbol TDX and QMT mock allowlists', async () => {
+    process.env.MIST_MOCK_MODE = 'true';
+    try {
+      const { repository } = repositoryReturning([]);
+      const service = new RealtimeSecurityAllowlistService(
+        new ConfigService({
+          TDX_REALTIME_ALLOWLIST: '600519.SH,510300.SH',
+          QMT_REALTIME_ALLOWLIST: '300502.SZ,159915.SZ',
+        }),
+        repository,
+      );
+
+      await service.initialize(DataSource.TDX, 'TDX_REALTIME_ALLOWLIST');
+      await service.initialize(DataSource.QMT, 'QMT_REALTIME_ALLOWLIST');
+
+      expect(service.resolve(DataSource.TDX, '600519.SH')).toEqual({
+        formatCode: '600519.SH',
+        securityId: 1,
+      });
+      expect(service.resolve(DataSource.TDX, '510300.SH')).toEqual({
+        formatCode: '510300.SH',
+        securityId: 2,
+      });
+      expect(service.resolve(DataSource.QMT, '300502.SZ')).toEqual({
+        formatCode: '300502.SZ',
+        securityId: 101,
+      });
+      expect(service.resolve(DataSource.QMT, '159915.SZ')).toEqual({
+        formatCode: '159915.SZ',
+        securityId: 102,
+      });
+    } finally {
+      delete process.env.MIST_MOCK_MODE;
+    }
+  });
+
   it('keeps the allowlist empty in mock mode when env is unset', async () => {
     process.env.MIST_MOCK_MODE = 'true';
     try {

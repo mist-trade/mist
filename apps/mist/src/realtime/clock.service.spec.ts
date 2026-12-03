@@ -70,4 +70,31 @@ describe('Clock', () => {
       delete process.env.MIST_MOCK_CLOCK_OFFSET_MS;
     }
   });
+
+  it('throws in production when MIST_MOCK_MODE=true or non-zero offset is set', () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      process.env.MIST_MOCK_MODE = 'true';
+      expect(() => new Clock()).toThrow('NODE_ENV=production');
+      delete process.env.MIST_MOCK_MODE;
+
+      process.env.MIST_MOCK_CLOCK_OFFSET_MS = '1000';
+      expect(() => new Clock()).toThrow('NODE_ENV=production');
+
+      process.env.MIST_MOCK_CLOCK_OFFSET_MS = '0';
+      expect(() => new Clock()).not.toThrow();
+
+      process.env.MIST_MOCK_CLOCK_OFFSET_MS = '';
+      expect(() => new Clock()).not.toThrow();
+    } finally {
+      delete process.env.MIST_MOCK_MODE;
+      delete process.env.MIST_MOCK_CLOCK_OFFSET_MS;
+      if (prevNodeEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = prevNodeEnv;
+      }
+    }
+  });
 });

@@ -40,6 +40,17 @@ export const mistEnvSchema = commonEnvSchema
       .description(
         'true=start backend without MySQL (mock mode); unset/false=production behavior',
       ),
+    MIST_MOCK_CLOCK_OFFSET_MS: Joi.alternatives()
+      .try(
+        Joi.string()
+          .allow('')
+          .pattern(/^-?\d+$/),
+        Joi.number().integer(),
+      )
+      .optional()
+      .description(
+        'Optional integer millisecond offset for mock clock in non-production environments',
+      ),
     mysql_server_host: Joi.string().hostname().when('MIST_MOCK_MODE', {
       is: 'true',
       then: Joi.optional(),
@@ -222,8 +233,25 @@ export const mistEnvSchema = commonEnvSchema
           'REALTIME_CANDLE_QUEUE_MAX_PENDING_GLOBAL must be greater than or equal to REALTIME_CANDLE_QUEUE_MAX_PENDING_PER_SERIES',
       });
     }
+    if (value['NODE_ENV'] === 'production') {
+      if (value['MIST_MOCK_MODE'] === 'true') {
+        return helpers.message({
+          custom: 'MIST_MOCK_MODE=true is forbidden when NODE_ENV=production',
+        });
+      }
+      const rawOffset = value['MIST_MOCK_CLOCK_OFFSET_MS'];
+      if (rawOffset !== undefined && rawOffset !== '') {
+        const parsedOffset = Number(rawOffset);
+        if (!Number.isFinite(parsedOffset) || parsedOffset !== 0) {
+          return helpers.message({
+            custom:
+              'Non-zero MIST_MOCK_CLOCK_OFFSET_MS is forbidden when NODE_ENV=production',
+          });
+        }
+      }
+    }
     return value;
-  }, 'realtime candle queue limit relationship');
+  }, 'realtime candle queue limit relationship and production mock guard');
 
 /**
  * Chan app-specific environment variable validation

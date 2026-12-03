@@ -44,8 +44,12 @@ export class RealtimeSecurityAllowlistService {
       // authority anymore — declarative-realtime-configuration). Resolves
       // from memory with a stable placeholder securityId (never a DB lookup).
       const resolved = new Map<string, RealtimeAllowlistEntry>();
-      for (const formatCode of this.parse(environmentName)) {
-        resolved.set(formatCode, { formatCode, securityId: 1 });
+      const baseOffset = source === DataSource.TDX ? 1 : 101;
+      for (const [index, formatCode] of this.parse(environmentName).entries()) {
+        resolved.set(formatCode, {
+          formatCode,
+          securityId: baseOffset + index,
+        });
       }
       this.assignedEntries.set(source, resolved);
       this.effectiveEntries.set(source, new Map(resolved));

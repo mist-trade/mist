@@ -294,6 +294,70 @@ describe('mistEnvSchema mock mode', () => {
       'REALTIME_CANDLE_QUEUE_MAX_PENDING_GLOBAL must be greater than or equal to REALTIME_CANDLE_QUEUE_MAX_PENDING_PER_SERIES',
     );
   });
+
+  it('accepts empty, zero, and integer MIST_MOCK_CLOCK_OFFSET_MS in non-production', () => {
+    for (const offset of ['', '0', '3600000', '-15000']) {
+      const { error } = mistEnvSchema.validate({
+        MIST_MOCK_MODE: 'true',
+        NODE_ENV: 'development',
+        MIST_MOCK_CLOCK_OFFSET_MS: offset,
+      });
+      expect(error).toBeUndefined();
+    }
+
+    const testEnv = mistEnvSchema.validate({
+      ...baseEnv,
+      NODE_ENV: 'test',
+      MIST_MOCK_MODE: 'true',
+      MIST_MOCK_CLOCK_OFFSET_MS: '60000',
+    });
+    expect(testEnv.error).toBeUndefined();
+  });
+
+  it('rejects non-integer MIST_MOCK_CLOCK_OFFSET_MS', () => {
+    for (const invalid of ['abc', '12.5', 'auto']) {
+      const { error } = mistEnvSchema.validate({
+        ...baseEnv,
+        MIST_MOCK_CLOCK_OFFSET_MS: invalid,
+      });
+      expect(error?.message).toContain('MIST_MOCK_CLOCK_OFFSET_MS');
+    }
+  });
+
+  it('forbids MIST_MOCK_MODE=true when NODE_ENV=production', () => {
+    const { error } = mistEnvSchema.validate({
+      ...baseEnv,
+      NODE_ENV: 'production',
+      MIST_MOCK_MODE: 'true',
+    });
+    expect(error?.message).toContain(
+      'MIST_MOCK_MODE=true is forbidden when NODE_ENV=production',
+    );
+  });
+
+  it('forbids non-zero MIST_MOCK_CLOCK_OFFSET_MS when NODE_ENV=production', () => {
+    const { error } = mistEnvSchema.validate({
+      ...baseEnv,
+      NODE_ENV: 'production',
+      MIST_MOCK_MODE: 'false',
+      MIST_MOCK_CLOCK_OFFSET_MS: '3600000',
+    });
+    expect(error?.message).toContain(
+      'Non-zero MIST_MOCK_CLOCK_OFFSET_MS is forbidden when NODE_ENV=production',
+    );
+  });
+
+  it('allows unset, empty, or zero MIST_MOCK_CLOCK_OFFSET_MS when NODE_ENV=production', () => {
+    for (const offset of [undefined, '', '0']) {
+      const { error } = mistEnvSchema.validate({
+        ...baseEnv,
+        NODE_ENV: 'production',
+        MIST_MOCK_MODE: 'false',
+        ...(offset === undefined ? {} : { MIST_MOCK_CLOCK_OFFSET_MS: offset }),
+      });
+      expect(error).toBeUndefined();
+    }
+  });
 });
 
 describe('isMockMode', () => {
