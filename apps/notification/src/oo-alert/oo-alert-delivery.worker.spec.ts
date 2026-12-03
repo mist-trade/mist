@@ -43,9 +43,17 @@ const JOB = {
 };
 
 describe('buildInfraEnvelope', () => {
-  it('builds a channel-neutral text with source', () => {
+  it('builds a channel-neutral text with source and Shanghai timestamp', () => {
     expect(buildInfraEnvelope(JOB)).toEqual({
-      text: '[Mist 告警][P0] A1 source=tdx\nsnapshot stalled\n2026-08-13T02:00:00Z',
+      text: '[Mist 告警][P0] A1 source=tdx\nsnapshot stalled\n2026-08-13 10:00:00 (Asia/Shanghai)',
+    });
+  });
+
+  it('falls back to raw ts when ts is not parseable as a timestamp', () => {
+    expect(
+      buildInfraEnvelope({ ...JOB, source: undefined, ts: 'not-a-date' }),
+    ).toEqual({
+      text: '[Mist 告警][P0] A1\nsnapshot stalled\nnot-a-date',
     });
   });
 });

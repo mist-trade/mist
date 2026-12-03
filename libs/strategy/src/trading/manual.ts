@@ -3,7 +3,11 @@
  * 归属 libs/strategy（REQ-FACADE-05：门面的报告与线上投递消息同源渲染，
  * 严禁两份消息模板）；app 层（apps/notification）仅做信号实体的适配桥。
  */
-import { formatShanghaiDateTimeString, MINUTES_PER_HOUR } from '@app/timezone';
+import {
+  formatShanghaiDateString,
+  formatShanghaiDateTimeString,
+  MINUTES_PER_HOUR,
+} from '@app/timezone';
 import { PERIOD_MINUTES } from '@app/constants';
 import { ORDER_SIDES } from '../strategy.constants';
 import { liToYuan } from './money';
@@ -52,6 +56,7 @@ export interface TradingManualInput {
   readonly effectiveTime: Date;
   readonly decision: TradingDecision;
   readonly securityId?: number;
+  readonly isDailyClose?: boolean;
 }
 
 export function buildTradingManual(input: TradingManualInput): string {
@@ -78,7 +83,11 @@ function buildHeader(input: TradingManualInput): string {
   const holdingSeg = holding
     ? ` / 持仓 ${holding.holdingQuantity.toLocaleString('en-US')}股 @ ${liToYuan(holding.costPriceLi).toFixed(2)}`
     : ' / 空仓';
-  return `[Mist 交易手册] ${input.securityCode}${name} | ${formatShanghaiDateTimeString(input.effectiveTime)} ｜ 账户 可用 ${cash}${holdingSeg}`;
+  const timeSegment =
+    input.isDailyClose === true
+      ? `${formatShanghaiDateString(input.effectiveTime)}（日线收盘）`
+      : formatShanghaiDateTimeString(input.effectiveTime);
+  return `[Mist 交易手册] ${input.securityCode}${name} | ${timeSegment} ｜ 账户 可用 ${cash}${holdingSeg}`;
 }
 
 function formatContributorSummary(contributor: SignalContributor): string {

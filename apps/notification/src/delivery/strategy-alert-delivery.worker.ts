@@ -67,6 +67,10 @@ export class StrategyAlertDeliveryWorker extends WorkerHost {
           decoded,
           job.attemptsMade,
           maxAttempts,
+          {
+            enqueuedAtMs: job.timestamp,
+            dequeuedAtMs: job.processedOn ?? Date.now(),
+          },
         );
       }
       default:

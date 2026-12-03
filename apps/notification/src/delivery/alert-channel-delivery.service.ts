@@ -11,6 +11,7 @@ import {
   StrategyDefinition,
   StrategySignal,
 } from '@app/shared-data';
+import { PERIOD_MINUTES } from '@app/constants';
 import { toErrorMessage } from '@app/utils';
 import type { AlertDeliveryChannelJobV2 } from '@app/contracts';
 import {
@@ -42,6 +43,13 @@ import {
   TRADING_ENGINE,
 } from '../trading/trading-engine.provider';
 import { VirtualFillLogService } from '../trading/virtual-fill-log.service';
+import {
+  buildPreSendDiagnostics,
+  formatDiagnosticsFooter,
+  formatDiagnosticsLogFields,
+  type DeliveryLatencyDiagnostics,
+  type DeliveryTimingContext,
+} from './delivery-diagnostics';
 import { NotificationDeliveryCounters } from './notification-delivery-counters';
 
 const MAX_LAST_ERROR = 1024;
@@ -86,6 +94,7 @@ export class AlertChannelDeliveryService {
     job: AlertDeliveryChannelJobV2,
     attemptsMade: number,
     maxAttempts: number,
+    timing?: DeliveryTimingContext,
   ): Promise<void> {
     // Bridge the contract's pure literal union to the NotificationChannel enum
     // (used by the entity column + adapters). Values are guaranteed equal by decode.
@@ -169,7 +178,8 @@ export class AlertChannelDeliveryService {
         });
       }
 
-      const prepared = await this.decideAndRender(job.group, items);
+      const prepared = await this.decideAndRender(job.group, items, timing);
+      const sendStartedAtMs = Date.now();
       let result: ChannelSendResult;
       try {
         result = await adapter.send({ text: prepared.message });
@@ -179,6 +189,11 @@ export class AlertChannelDeliveryService {
           error: toErrorMessage(error),
         };
       }
+      const httpMs = Math.max(0, Date.now() - sendStartedAtMs);
+      const diagLogFields = formatDiagnosticsLogFields({
+        ...prepared.diagnostics,
+        httpMs,
+      });
       this.counters.recordAttempt(channel);
 
       if (result.status === 'sent') {
@@ -203,7 +218,7 @@ export class AlertChannelDeliveryService {
           await this.reconcile(row.strategyAlertEventId);
         }
         this.logger.log(
-          `delivered group channel=${channel} events=[${alertEventIds.join(',')}] attempt=${attemptsMade + 1}`,
+          `delivered group channel=${channel} status=${result.status} events=[${alertEventIds.join(',')}] attempt=${attemptsMade + 1} ${diagLogFields}`,
         );
         return;
       }
@@ -225,13 +240,16 @@ export class AlertChannelDeliveryService {
       }
 
       if (result.status === 'transient_failure' && !terminal) {
+        this.logger.warn(
+          `transient delivery failure channel=${channel} status=${result.status} events=[${alertEventIds.join(',')}] attempt=${attemptsMade + 1} ${diagLogFields}: ${result.error ?? 'unknown'}`,
+        );
         throw new Error(
-          `transient delivery failure channel=${channel} events=[${alertEventIds.join(',')}]: ${result.error ?? 'unknown'}`,
+          `transient delivery failure channel=${channel} status=${result.status} events=[${alertEventIds.join(',')}] ${diagLogFields}: ${result.error ?? 'unknown'}`,
         );
       }
       this.counters.recordDeadLetter(channel);
       this.logger.warn(
-        `delivery dead-lettered channel=${channel} events=[${alertEventIds.join(',')}]: ${result.error ?? 'exhausted retries'}`,
+        `delivery dead-lettered channel=${channel} status=${result.status} events=[${alertEventIds.join(',')}] ${diagLogFields}: ${result.error ?? 'exhausted retries'}`,
       );
     });
   }
@@ -283,12 +301,14 @@ export class AlertChannelDeliveryService {
       readonly security: Security | null;
       readonly strategyDefinition: StrategyDefinition | null;
     }[],
+    timing?: DeliveryTimingContext,
   ): Promise<{
     readonly message: string;
     readonly decision: ReturnType<TradingEngine['decide']>;
     readonly securityId: number;
     readonly securityCode: string;
     readonly tradingDay: string;
+    readonly diagnostics: Omit<DeliveryLatencyDiagnostics, 'httpMs'>;
   }> {
     const effectiveTime = new Date(group.effectiveTime);
     const tradingDay =
@@ -326,19 +346,34 @@ export class AlertChannelDeliveryService {
     );
     const decision = this.engine.decide(signalGroup, snapshot);
 
-    const message = buildTradingManual({
+    const nonNullSignals = items.filter((i) => i.signal !== null);
+    const isDailyClose =
+      nonNullSignals.length > 0 &&
+      nonNullSignals.every((i) => i.signal!.period === PERIOD_MINUTES['1d']);
+    const signalAt = resolveLatestSignalAt(items, effectiveTime);
+    const diagnostics = buildPreSendDiagnostics({
+      effectiveTime,
+      isDailyClose,
+      signalAt,
+      timing,
+    });
+
+    const manualText = buildTradingManual({
       securityId,
       securityCode,
       securityName,
       effectiveTime,
+      isDailyClose,
       decision,
     });
+    const message = `${manualText}\n${formatDiagnosticsFooter(diagnostics)}`;
     return {
       message,
       decision,
       securityId,
       securityCode,
       tradingDay,
+      diagnostics,
     };
   }
 
@@ -471,6 +506,37 @@ export class AlertChannelDeliveryService {
     else if (allSent) next = StrategyAlertStatus.DELIVERED;
     if (next) await this.alertEvents.update(alertEventId, { status: next });
   }
+}
+
+function resolveLatestSignalAt(
+  items: readonly {
+    readonly alertEvent: StrategyAlertEvent;
+    readonly signal: StrategySignal | null;
+  }[],
+  fallback: Date,
+): Date {
+  const toValidDate = (value: unknown): Date | null =>
+    value instanceof Date && Number.isFinite(value.getTime()) ? value : null;
+
+  let latestEventAt: Date | null = null;
+  let latestSignalAt: Date | null = null;
+  for (const item of items) {
+    const eventAt = toValidDate(item.alertEvent?.createdAt);
+    if (
+      eventAt &&
+      (!latestEventAt || eventAt.getTime() > latestEventAt.getTime())
+    ) {
+      latestEventAt = eventAt;
+    }
+    const signalAt = toValidDate(item.signal?.createdAt);
+    if (
+      signalAt &&
+      (!latestSignalAt || signalAt.getTime() > latestSignalAt.getTime())
+    ) {
+      latestSignalAt = signalAt;
+    }
+  }
+  return latestEventAt ?? latestSignalAt ?? fallback;
 }
 
 function truncate(error?: string): string | null {

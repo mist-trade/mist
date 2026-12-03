@@ -661,4 +661,112 @@ describe('AlertChannelDeliveryService (V2 grouped)', () => {
     // securityId=9 holds the new buy from this run, NOT 200 shares from securityId=99
     expect(text).not.toContain('200股');
   });
+
+  it('renders daily close header and diagnostics footer with alertEvent.createdAt and timing', async () => {
+    const dailySignalA = makeSignal({
+      id: 5,
+      period: 1440,
+      createdAt: new Date('2026-11-30T07:01:01.000Z'),
+    });
+    const dailySignalB = makeSignal({
+      id: 6,
+      strategyDefinitionId: 4,
+      period: 1440,
+      createdAt: new Date('2026-11-30T07:01:02.000Z'),
+    });
+    deliveries.find.mockImplementation((opts: any) => {
+      if (opts?.where?.channel !== undefined) {
+        return [
+          delivery({ id: 7, strategyAlertEventId: 1 }),
+          delivery({ id: 8, strategyAlertEventId: 2 }),
+        ];
+      }
+      return [{ status: StrategyAlertDeliveryStatus.SENT }];
+    });
+    alertEvents.find.mockResolvedValue([
+      {
+        id: 1,
+        strategySignalId: 5,
+        createdAt: new Date('2026-11-30T07:01:03.000Z'),
+      },
+      {
+        id: 2,
+        strategySignalId: 6,
+        createdAt: new Date('2026-11-30T07:01:08.000Z'),
+      },
+    ]);
+    signals.find.mockResolvedValue([dailySignalA, dailySignalB]);
+    securities.find.mockResolvedValue([
+      { id: 9, code: '000001', name: '平安银行' },
+    ]);
+    strategyDefinitions.find.mockResolvedValue([
+      { id: 3, name: '全共振战术' },
+      { id: 4, name: '全共振战术2' },
+    ]);
+    adapter.send.mockResolvedValue({
+      status: 'sent',
+      providerMessageId: 'mid-daily',
+    });
+
+    const logSpy = jest.spyOn((service as any).logger, 'log');
+    await service.run(
+      {
+        contractVersion: 2 as const,
+        group: {
+          securityId: 9,
+          effectiveTime: '2026-11-29T16:00:00.000Z',
+        },
+        channel: 'wechat',
+        alertEventIds: [1, 2],
+      },
+      0,
+      5,
+      {
+        enqueuedAtMs: 1_700_000_000_000,
+        dequeuedAtMs: 1_700_000_000_045,
+      },
+    );
+
+    const text = adapter.send.mock.calls[0][0].text as string;
+    expect(text).toContain('2026-11-30（日线收盘）');
+    expect(text).not.toContain('2026-11-29');
+    expect(text).toContain(
+      '⏱ 诊断 | 闭合 2026-11-30（日线收盘） | 信号 2026-11-30 15:01:08 | 排队 45ms',
+    );
+    expect(logSpy).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /status=sent .*barCloseAt="2026-11-30（日线收盘）" signalAt="2026-11-30 15:01:08" queuedMs=45 httpMs=\d+/,
+      ),
+    );
+    logSpy.mockRestore();
+  });
+
+  it('falls back signalAt to signal.createdAt when alertEvent.createdAt is missing and logs httpMs on failure', async () => {
+    primeGroup(
+      [delivery()],
+      [{ id: 1, strategySignalId: 5 }],
+      [
+        makeSignal({
+          period: 30,
+          createdAt: new Date('2026-08-12T01:35:04.000Z'),
+        }),
+      ],
+      [{ status: StrategyAlertDeliveryStatus.DEAD_LETTERED }],
+    );
+    adapter.send.mockRejectedValue(new Error('socket hang up'));
+    const warnSpy = jest.spyOn((service as any).logger, 'warn');
+
+    await service.run(groupJob('wechat', [1]), 4, 5);
+
+    const text = adapter.send.mock.calls[0][0].text as string;
+    expect(text).toContain(
+      '⏱ 诊断 | 闭合 2026-08-12 09:35:00 | 信号 2026-08-12 09:35:04 | 排队 N/A',
+    );
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /status=transient_failure .*barCloseAt="2026-08-12 09:35:00" signalAt="2026-08-12 09:35:04" queuedMs=na httpMs=\d+/,
+      ),
+    );
+    warnSpy.mockRestore();
+  });
 });

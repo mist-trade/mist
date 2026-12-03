@@ -65,19 +65,38 @@ export function formatTradingDayString(dateOrTimestamp: Date | number): string {
 }
 
 /**
- * Format a Date or timestamp into Shanghai date string (YYYY-MM-DD).
+ * Format a Date or timestamp into Shanghai datetime parts (Asia/Shanghai wall clock).
  */
-export function formatShanghaiDateString(
-  dateOrTimestamp: Date | number,
-): string {
+function formatShanghaiDateTimeParts(dateOrTimestamp: Date | number): {
+  year: string;
+  month: string;
+  day: string;
+  hours: string;
+  minutes: string;
+  seconds: string;
+} {
   const date =
     typeof dateOrTimestamp === 'number'
       ? new Date(dateOrTimestamp)
       : dateOrTimestamp;
   const zoned = toZonedTime(date, TIME_ZONE);
-  const year = zoned.getFullYear().toString().padStart(4, '0');
-  const month = (zoned.getMonth() + 1).toString().padStart(2, '0');
-  const day = zoned.getDate().toString().padStart(2, '0');
+  return {
+    year: zoned.getFullYear().toString().padStart(4, '0'),
+    month: (zoned.getMonth() + 1).toString().padStart(2, '0'),
+    day: zoned.getDate().toString().padStart(2, '0'),
+    hours: zoned.getHours().toString().padStart(2, '0'),
+    minutes: zoned.getMinutes().toString().padStart(2, '0'),
+    seconds: zoned.getSeconds().toString().padStart(2, '0'),
+  };
+}
+
+/**
+ * Format a Date or timestamp into Shanghai date string (YYYY-MM-DD).
+ */
+export function formatShanghaiDateString(
+  dateOrTimestamp: Date | number,
+): string {
+  const { year, month, day } = formatShanghaiDateTimeParts(dateOrTimestamp);
   return `${year}-${month}-${day}`;
 }
 
@@ -87,17 +106,20 @@ export function formatShanghaiDateString(
 export function formatShanghaiDateTimeString(
   dateOrTimestamp: Date | number,
 ): string {
-  const date =
-    typeof dateOrTimestamp === 'number'
-      ? new Date(dateOrTimestamp)
-      : dateOrTimestamp;
-  const zoned = toZonedTime(date, TIME_ZONE);
-  const year = zoned.getFullYear().toString().padStart(4, '0');
-  const month = (zoned.getMonth() + 1).toString().padStart(2, '0');
-  const day = zoned.getDate().toString().padStart(2, '0');
-  const hours = zoned.getHours().toString().padStart(2, '0');
-  const minutes = zoned.getMinutes().toString().padStart(2, '0');
+  const { year, month, day, hours, minutes } =
+    formatShanghaiDateTimeParts(dateOrTimestamp);
   return `${year}-${month}-${day} ${hours}:${minutes}`;
+}
+
+/**
+ * Format a Date or timestamp into Shanghai datetime string with seconds (YYYY-MM-DD HH:mm:ss).
+ */
+export function formatShanghaiDateTimeSecondsString(
+  dateOrTimestamp: Date | number,
+): string {
+  const { year, month, day, hours, minutes, seconds } =
+    formatShanghaiDateTimeParts(dateOrTimestamp);
+  return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
 }
 
 /**

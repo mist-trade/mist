@@ -6,6 +6,7 @@ import {
   INTRADAY_ADD_WINDOW_END_MIN,
   formatShanghaiDateString,
   formatShanghaiDateTimeString,
+  formatShanghaiDateTimeSecondsString,
   isSessionCloseBar,
 } from './trading-session.util';
 
@@ -99,6 +100,27 @@ describe('trading-session.util formatShanghaiDateString and formatShanghaiDateTi
     expect(formatShanghaiDateTimeString(utcDate.getTime())).toBe(
       '2026-10-17 09:30',
     );
+  });
+
+  it('formats daily UTC midnight and close availability timestamps in Shanghai timezone with seconds', () => {
+    // 2026-11-29T16:00:00.000Z = 2026-11-30 00:00:00 Asia/Shanghai
+    const dailyMidnightUtc = new Date('2026-11-29T16:00:00.000Z');
+    expect(formatShanghaiDateString(dailyMidnightUtc)).toBe('2026-11-30');
+    expect(formatShanghaiDateTimeSecondsString(dailyMidnightUtc)).toBe(
+      '2026-11-30 00:00:00',
+    );
+    expect(
+      formatShanghaiDateTimeSecondsString(dailyMidnightUtc.getTime()),
+    ).toBe('2026-11-30 00:00:00');
+
+    // 2026-11-30T07:01:00.000Z = 2026-11-30 15:01:00 Asia/Shanghai
+    const dailyAvailableUtc = new Date('2026-11-30T07:01:00.000Z');
+    expect(formatShanghaiDateTimeSecondsString(dailyAvailableUtc)).toBe(
+      '2026-11-30 15:01:00',
+    );
+    expect(
+      formatShanghaiDateTimeSecondsString(dailyAvailableUtc.getTime()),
+    ).toBe('2026-11-30 15:01:00');
   });
 });
 
