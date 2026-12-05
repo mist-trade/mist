@@ -226,7 +226,7 @@ function requireQuantity(value: unknown): string | null {
 function makeFakeRedis() {
   const commands: RecordedCommand[] = [];
   const chain: Record<string, jest.Mock> = {};
-  for (const command of ['hset', 'hdel', 'zrem', 'expireat']) {
+  for (const command of ['hset', 'hdel', 'zrem', 'expire', 'expireat']) {
     chain[command] = jest.fn((...arguments_: unknown[]) => {
       commands.push({ command, arguments: arguments_ });
       return chain;
