@@ -82,19 +82,102 @@ describe('Clock', () => {
       process.env.MIST_MOCK_CLOCK_OFFSET_MS = '1000';
       expect(() => new Clock()).toThrow('NODE_ENV=production');
 
+      process.env.MIST_MOCK_CLOCK_OFFSET_MS = '-60000';
+      expect(() => new Clock()).toThrow('NODE_ENV=production');
+
       process.env.MIST_MOCK_CLOCK_OFFSET_MS = '0';
       expect(() => new Clock()).not.toThrow();
 
       process.env.MIST_MOCK_CLOCK_OFFSET_MS = '';
       expect(() => new Clock()).not.toThrow();
+
+      process.env.MIST_MOCK_CLOCK_SPEED = '2';
+      expect(() => new Clock()).toThrow('NODE_ENV=production');
+      process.env.MIST_MOCK_CLOCK_SPEED = '1';
+      expect(() => new Clock()).not.toThrow();
+      delete process.env.MIST_MOCK_CLOCK_SPEED;
+
+      process.env.MIST_MOCK_CLOCK_ANCHOR_REAL_MS = '1750000000000';
+      expect(() => new Clock()).toThrow('NODE_ENV=production');
+      delete process.env.MIST_MOCK_CLOCK_ANCHOR_REAL_MS;
     } finally {
       delete process.env.MIST_MOCK_MODE;
       delete process.env.MIST_MOCK_CLOCK_OFFSET_MS;
+      delete process.env.MIST_MOCK_CLOCK_SPEED;
+      delete process.env.MIST_MOCK_CLOCK_ANCHOR_REAL_MS;
       if (prevNodeEnv === undefined) {
         delete process.env.NODE_ENV;
       } else {
         process.env.NODE_ENV = prevNodeEnv;
       }
+    }
+  });
+
+  it('keeps speed=1 behavior identical to legacy realNow + offsetMs', () => {
+    process.env.MIST_MOCK_MODE = 'true';
+    process.env.MIST_MOCK_CLOCK_OFFSET_MS = '-60000';
+    process.env.MIST_MOCK_CLOCK_SPEED = '1';
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(1_750_000_000_000);
+    try {
+      const clock = new Clock();
+      expect(clock.getSpeed()).toBe(1);
+      expect(clock.now()).toBe(1_750_000_000_000 - 60_000);
+      spy.mockReturnValue(1_750_000_001_000);
+      expect(clock.now()).toBe(1_750_000_001_000 - 60_000);
+    } finally {
+      spy.mockRestore();
+      delete process.env.MIST_MOCK_MODE;
+      delete process.env.MIST_MOCK_CLOCK_OFFSET_MS;
+      delete process.env.MIST_MOCK_CLOCK_SPEED;
+    }
+  });
+
+  it('scales elapsed time by MIST_MOCK_CLOCK_SPEED=5 with explicit anchor and negative offset', () => {
+    const anchor = 1_750_000_000_000;
+    const offset = -3_600_000;
+    process.env.MIST_MOCK_MODE = 'true';
+    process.env.MIST_MOCK_CLOCK_OFFSET_MS = String(offset);
+    process.env.MIST_MOCK_CLOCK_SPEED = '5';
+    process.env.MIST_MOCK_CLOCK_ANCHOR_REAL_MS = String(anchor);
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(anchor);
+    try {
+      const clock = new Clock();
+      expect(clock.getSpeed()).toBe(5);
+      const t0 = clock.now();
+      expect(t0).toBe(anchor + offset);
+
+      spy.mockReturnValue(anchor + 1_000);
+      const t1 = clock.now();
+      expect(t1 - t0).toBe(5_000);
+      expect(t1).toBe(anchor + offset + 5_000);
+    } finally {
+      spy.mockRestore();
+      delete process.env.MIST_MOCK_MODE;
+      delete process.env.MIST_MOCK_CLOCK_OFFSET_MS;
+      delete process.env.MIST_MOCK_CLOCK_SPEED;
+      delete process.env.MIST_MOCK_CLOCK_ANCHOR_REAL_MS;
+    }
+  });
+
+  it('rejects out-of-range or invalid MIST_MOCK_CLOCK_SPEED and speed != 1 outside mock mode', () => {
+    process.env.MIST_MOCK_MODE = 'true';
+    try {
+      for (const invalid of ['0', '-1', '5.1', 'NaN', 'Infinity', 'abc']) {
+        process.env.MIST_MOCK_CLOCK_SPEED = invalid;
+        expect(() => new Clock()).toThrow('MIST_MOCK_CLOCK_SPEED');
+      }
+      process.env.MIST_MOCK_CLOCK_SPEED = '2.5';
+      expect(new Clock().getSpeed()).toBe(2.5);
+    } finally {
+      delete process.env.MIST_MOCK_MODE;
+      delete process.env.MIST_MOCK_CLOCK_SPEED;
+    }
+
+    process.env.MIST_MOCK_CLOCK_SPEED = '2';
+    try {
+      expect(() => new Clock()).toThrow('MIST_MOCK_MODE=true');
+    } finally {
+      delete process.env.MIST_MOCK_CLOCK_SPEED;
     }
   });
 });

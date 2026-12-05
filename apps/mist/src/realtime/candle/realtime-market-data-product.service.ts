@@ -174,13 +174,21 @@ export class RealtimeMarketDataProductService
       return;
     this.initializeStartupBoundary();
     void this.scanDue();
+    const rawSpeed =
+      typeof this.clock.getSpeed === 'function' ? this.clock.getSpeed() : 1;
+    const clockSpeed =
+      Number.isFinite(rawSpeed) && rawSpeed >= 1 ? rawSpeed : 1;
+    const effectiveScanIntervalMs = Math.max(
+      50,
+      Math.floor(DUE_SCAN_INTERVAL_MS / clockSpeed),
+    );
     this.scannerTimer = setInterval(
       () => void this.scanDue(),
-      DUE_SCAN_INTERVAL_MS,
+      effectiveScanIntervalMs,
     );
     this.scannerTimer.unref?.();
     this.logger.log(
-      `Due scanner started (mode=${this.mode}, grace=${this.graceMs}ms).`,
+      `Due scanner started (mode=${this.mode}, grace=${this.graceMs}ms, speed=${clockSpeed}, scanInterval=${effectiveScanIntervalMs}ms).`,
     );
   }
 

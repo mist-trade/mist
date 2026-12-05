@@ -51,6 +51,22 @@ export const mistEnvSchema = commonEnvSchema
       .description(
         'Optional integer millisecond offset for mock clock in non-production environments',
       ),
+    MIST_MOCK_CLOCK_SPEED: Joi.number()
+      .min(1)
+      .max(5)
+      .empty('')
+      .default(1)
+      .description(
+        'Mock clock speed multiplier in [1, 5] for non-production environments (requires MIST_MOCK_MODE=true when != 1)',
+      ),
+    MIST_MOCK_CLOCK_ANCHOR_REAL_MS: Joi.number()
+      .integer()
+      .min(0)
+      .empty('')
+      .optional()
+      .description(
+        'Optional UTC epoch milliseconds anchor for aligning mock clock speed-up across processes',
+      ),
     mysql_server_host: Joi.string().hostname().when('MIST_MOCK_MODE', {
       is: 'true',
       then: Joi.optional(),
@@ -249,6 +265,27 @@ export const mistEnvSchema = commonEnvSchema
           });
         }
       }
+      const speed = value['MIST_MOCK_CLOCK_SPEED'] as number | undefined;
+      if (speed !== undefined && speed !== 1) {
+        return helpers.message({
+          custom:
+            'MIST_MOCK_CLOCK_SPEED != 1 is forbidden when NODE_ENV=production',
+        });
+      }
+      if (value['MIST_MOCK_CLOCK_ANCHOR_REAL_MS'] !== undefined) {
+        return helpers.message({
+          custom:
+            'MIST_MOCK_CLOCK_ANCHOR_REAL_MS is forbidden when NODE_ENV=production',
+        });
+      }
+    } else if (
+      value['MIST_MOCK_MODE'] !== 'true' &&
+      value['MIST_MOCK_CLOCK_SPEED'] !== undefined &&
+      value['MIST_MOCK_CLOCK_SPEED'] !== 1
+    ) {
+      return helpers.message({
+        custom: 'MIST_MOCK_CLOCK_SPEED != 1 requires MIST_MOCK_MODE=true',
+      });
     }
     return value;
   }, 'realtime candle queue limit relationship and production mock guard');

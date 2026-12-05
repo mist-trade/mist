@@ -936,4 +936,38 @@ describe('RealtimeMarketDataProductService', () => {
       expect.stringContaining('1:tdx:'),
     );
   });
+
+  it('scales dueScanner interval with clock speed (1x=1000ms, 5x=200ms)', async () => {
+    const setIntervalSpy = jest.spyOn(global, 'setInterval');
+    try {
+      for (const [speed, expectedMs] of [
+        [1, 1000],
+        [5, 200],
+      ] as const) {
+        setIntervalSpy.mockClear();
+        const harness = makeRedisHarness();
+        harness.redis.disconnectOwned = jest.fn();
+        const service = new RealtimeMarketDataProductService(
+          makeConfig('shadow'),
+          {
+            now: () => Date.parse('2026-07-28T01:30:00.000Z'),
+            getSpeed: () => speed,
+          } as any,
+          harness.redis,
+          new OpenCandleAggregator(),
+          { seal: jest.fn(), discardDue: jest.fn() } as any,
+          emptyAllowlist,
+        );
+
+        service.onModuleInit();
+        expect(setIntervalSpy).toHaveBeenCalledWith(
+          expect.any(Function),
+          expectedMs,
+        );
+        await service.onModuleDestroy();
+      }
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+  });
 });

@@ -359,6 +359,61 @@ describe('mistEnvSchema mock mode', () => {
       expect(error).toBeUndefined();
     }
   });
+
+  it('validates MIST_MOCK_CLOCK_SPEED and MIST_MOCK_CLOCK_ANCHOR_REAL_MS in non-production', () => {
+    for (const speed of ['', '1', '2.5', '5']) {
+      const { error, value } = mistEnvSchema.validate({
+        MIST_MOCK_MODE: 'true',
+        NODE_ENV: 'development',
+        MIST_MOCK_CLOCK_SPEED: speed,
+        MIST_MOCK_CLOCK_ANCHOR_REAL_MS: '1750000000000',
+      });
+      expect(error).toBeUndefined();
+      expect(value.MIST_MOCK_CLOCK_SPEED).toBe(
+        speed === '' ? 1 : Number(speed),
+      );
+    }
+
+    for (const invalid of ['0', '-1', '5.1', 'NaN', 'Infinity', 'abc']) {
+      const { error } = mistEnvSchema.validate({
+        MIST_MOCK_MODE: 'true',
+        NODE_ENV: 'development',
+        MIST_MOCK_CLOCK_SPEED: invalid,
+      });
+      expect(error?.message).toContain('MIST_MOCK_CLOCK_SPEED');
+    }
+
+    const nonMockSpeed = mistEnvSchema.validate({
+      ...baseEnv,
+      MIST_MOCK_MODE: 'false',
+      MIST_MOCK_CLOCK_SPEED: '2',
+    });
+    expect(nonMockSpeed.error?.message).toContain(
+      'MIST_MOCK_CLOCK_SPEED != 1 requires MIST_MOCK_MODE=true',
+    );
+  });
+
+  it('forbids MIST_MOCK_CLOCK_SPEED != 1 or MIST_MOCK_CLOCK_ANCHOR_REAL_MS when NODE_ENV=production', () => {
+    const prodSpeed = mistEnvSchema.validate({
+      ...baseEnv,
+      NODE_ENV: 'production',
+      MIST_MOCK_MODE: 'false',
+      MIST_MOCK_CLOCK_SPEED: '2',
+    });
+    expect(prodSpeed.error?.message).toContain(
+      'MIST_MOCK_CLOCK_SPEED != 1 is forbidden when NODE_ENV=production',
+    );
+
+    const prodAnchor = mistEnvSchema.validate({
+      ...baseEnv,
+      NODE_ENV: 'production',
+      MIST_MOCK_MODE: 'false',
+      MIST_MOCK_CLOCK_ANCHOR_REAL_MS: '1750000000000',
+    });
+    expect(prodAnchor.error?.message).toContain(
+      'MIST_MOCK_CLOCK_ANCHOR_REAL_MS is forbidden when NODE_ENV=production',
+    );
+  });
 });
 
 describe('isMockMode', () => {
