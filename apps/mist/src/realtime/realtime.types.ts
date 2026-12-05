@@ -1,3 +1,5 @@
+import type { SecurityType } from '@app/shared-data';
+
 /** Supported realtime provider identities. */
 export type RealtimeSource = 'tdx' | 'qmt';
 
@@ -11,6 +13,7 @@ export interface CanonicalRealtimeSnapshot {
   source: RealtimeSource;
   securityId: number;
   providerSymbol: string;
+  securityType?: SecurityType;
   eventTime: string | null;
   capturedAt: string;
   prices: {

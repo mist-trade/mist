@@ -1,3 +1,4 @@
+import { SecurityType } from '@app/shared-data';
 import type { CanonicalRealtimeSnapshot } from '../realtime.types';
 import { resolveCandleBucket } from './candle-bucket.util';
 import { OpenCandleAggregator } from './open-candle-aggregator';
@@ -601,7 +602,7 @@ describe('toSealed VWAP bound correction', () => {
     return {
       tradingDay: '2026-08-11',
       source: 'tdx',
-      providerSymbol: '000001.SH',
+      providerSymbol: '600030.SH',
       securityId: 1,
       session: 'morning',
       bucketStartMs: 1786425000000,
@@ -760,5 +761,73 @@ describe('toSealed VWAP bound correction', () => {
 
     expect(sealed.high).toBe(0.519);
     expect(sealed.low).toBe(0.505);
+  });
+
+  it('skips VWAP expansion for index symbols and explicit SecurityType.INDEX', () => {
+    for (const providerSymbol of [
+      '399006.SZ',
+      '000001.SH',
+      '000688.SH',
+      '880003.SH',
+    ]) {
+      const sealed = toSealed(
+        makeState({
+          providerSymbol,
+          open: 3000,
+          high: 3005,
+          low: 2995,
+          close: 3002,
+          volumeDelta: '1000',
+          amountDelta: '50000000', // VWAP 50000 would pollute high if not skipped
+        }),
+      );
+      expect(sealed.high).toBe(3005);
+      expect(sealed.low).toBe(2995);
+    }
+
+    const explicitIndex = toSealed(
+      makeState({
+        providerSymbol: 'CUSTOM_IDX',
+        securityType: SecurityType.INDEX,
+        open: 1000,
+        high: 1005,
+        low: 995,
+        close: 1002,
+        volumeDelta: '1000',
+        amountDelta: '50000000',
+      }),
+    );
+    expect(explicitIndex.high).toBe(1005);
+    expect(explicitIndex.low).toBe(995);
+  });
+
+  it('still applies VWAP expansion for 000001.SZ (stock) and 520500.SH (ETF)', () => {
+    const stockSealed = toSealed(
+      makeState({
+        providerSymbol: '000001.SZ',
+        open: 10,
+        high: 10.2,
+        low: 9.9,
+        close: 10.1,
+        volumeDelta: '1000',
+        amountDelta: '10500', // VWAP 10.50 > high 10.20
+      }),
+    );
+    expect(stockSealed.high).toBe(10.5);
+    expect(stockSealed.low).toBe(9.9);
+
+    const etfSealed = toSealed(
+      makeState({
+        providerSymbol: '520500.SH',
+        open: 0.51,
+        high: 0.515,
+        low: 0.505,
+        close: 0.512,
+        volumeDelta: '10000',
+        amountDelta: '5186', // VWAP 0.5186 -> 0.519 > high 0.515
+      }),
+    );
+    expect(etfSealed.high).toBe(0.519);
+    expect(etfSealed.low).toBe(0.505);
   });
 });

@@ -1,3 +1,4 @@
+import type { SecurityType } from '@app/shared-data';
 import type { RealtimeSource } from '../realtime.types';
 
 /**
@@ -86,6 +87,7 @@ export interface OpenCandleState {
   source: RealtimeSource;
   providerSymbol: string;
   securityId: number;
+  securityType?: SecurityType;
   session: CandleSession;
   bucketStartMs: number;
   bucketEndMs: number;
@@ -134,6 +136,7 @@ export interface SealedCandle {
   source: RealtimeSource;
   providerSymbol: string;
   securityId: number;
+  securityType?: SecurityType;
   session: CandleSession;
   bucketStartMs: number;
   bucketEndMs: number;

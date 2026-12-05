@@ -13,6 +13,7 @@ import { Repository } from 'typeorm';
 export interface RealtimeAllowlistEntry {
   formatCode: string;
   securityId: number;
+  securityType?: SecurityType;
 }
 
 @Injectable()
@@ -71,6 +72,7 @@ export class RealtimeSecurityAllowlistService {
       .createQueryBuilder('assignment')
       .select('source_config.format_code', 'formatCode')
       .addSelect('security.id', 'securityId')
+      .addSelect('security.type', 'securityType')
       .innerJoin('assignment.security', 'security')
       .innerJoin('assignment.sourceConfig', 'source_config')
       .where('security.type IN (:...types)', {

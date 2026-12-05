@@ -18,3 +18,4 @@ export * from './enums/strategy-status.enum';
 export * from './enums/backtest-run-status.enum';
 export * from './backtest-target-issue';
 export * from './utils/mysql-unique-conflict.util';
+export * from './security-classification.util';

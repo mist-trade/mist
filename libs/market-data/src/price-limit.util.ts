@@ -1,5 +1,12 @@
 import { TRADING_RULES } from '@app/constants';
+import {
+  ETF_SECURITY_PATTERN,
+  extractSixDigitCode,
+  isEtfSecurity,
+} from '@app/shared-data';
 import type { StrategyBar } from './strategy-bar';
+
+export { ETF_SECURITY_PATTERN, extractSixDigitCode, isEtfSecurity };
 
 export interface PriceLimits {
   readonly limitUp: number;
@@ -11,8 +18,6 @@ export interface OneWordLimitOptions {
   readonly effectiveTimestampMs?: number;
 }
 
-export const ETF_SECURITY_PATTERN =
-  /^(51\d|52\d|53\d|55\d|56\d|58[89]|159)\d{3}$/;
 export const CHINEXT_STAR_SECURITY_PATTERN = /^(30[01]|68[89])\d{3}$/;
 export const STAR_ETF_SECURITY_PATTERN = /^58[89]\d{3}$/;
 export const CHINEXT_STAR_ETF_NAME_PATTERN = /(科创|创业板|双创)/;
@@ -30,19 +35,6 @@ const PRICE_LIMIT_RATIO_SCALE = 10_000;
 const DEFAULT_PRICE_LIMIT_DIVISOR = 100_000_000n; // 10^(6 + 4 - 2)
 const ETF_PRICE_LIMIT_DIVISOR = 10_000_000n; // 10^(6 + 4 - 3)
 const HALF_UP_DIVISOR = 2n;
-
-function extractSixDigitCode(code: string): string {
-  const trimmed = code.trim().toUpperCase();
-  const match = trimmed.match(/^(\d{6})/);
-  return match ? match[1] : trimmed;
-}
-
-/**
- * 判定标的是否为 ETF 基金 (上交所 51x/52x/53x/55x/56x/588-589, 深交所 159)
- */
-export function isEtfSecurity(code: string): boolean {
-  return ETF_SECURITY_PATTERN.test(extractSixDigitCode(code));
-}
 
 /**
  * 判定标的是否为创业板或科创板 (创业板 300/301, 科创板 688/689 CDR，涨跌幅 20%)

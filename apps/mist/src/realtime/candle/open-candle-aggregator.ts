@@ -1,6 +1,6 @@
 import { Decimal8, normalizeExternalDecimalText } from '@app/decimal';
 import { CANDLE_FIELDS, CANDLE_STATUS, CANDLE_VALIDITY } from '@app/constants';
-import { isEtfSecurity } from '@app/market-data/price-limit.util';
+import { isEtfSecurity, isIndexSecurity } from '@app/shared-data';
 import { Injectable } from '@nestjs/common';
 
 const DEFAULT_SEALED_PRICE_SCALE = 2;
@@ -414,6 +414,7 @@ export class OpenCandleAggregator {
       source: snapshot.source,
       providerSymbol: snapshot.providerSymbol,
       securityId: snapshot.securityId,
+      securityType: snapshot.securityType,
       session: bucket.session,
       bucketStartMs: bucket.bucketStartMs,
       bucketEndMs: bucket.bucketEndMs,
@@ -466,6 +467,12 @@ export class OpenCandleAggregator {
       };
     }
 
+    if (
+      state.securityType === undefined &&
+      snapshot.securityType !== undefined
+    ) {
+      state.securityType = snapshot.securityType;
+    }
     state.high = Math.max(state.high, price);
     state.low = Math.min(state.low, price);
     state.close = price;
@@ -621,6 +628,7 @@ function toClosingSnapshot(
 
 export function toSealed(state: OpenCandleState): SealedCandle {
   const isEtf = isEtfSecurity(state.providerSymbol);
+  const isIndex = isIndexSecurity(state.providerSymbol, state.securityType);
   const priceScale = isEtf
     ? ETF_SEALED_PRICE_SCALE
     : DEFAULT_SEALED_PRICE_SCALE;
@@ -632,10 +640,12 @@ export function toSealed(state: OpenCandleState): SealedCandle {
   // (amount/volume, from real exchange trade totals) may fall outside the
   // band when intrabucket price spikes land between samples. Clamp the band
   // to include VWAP so the sealed candle is always self-consistent.
+  // Indices do not have a tradeable VWAP (exchange volume/amount are constituent
+  // aggregates, not index-point volume), so VWAP expansion is skipped for them.
   // Fixed-point contract (F1-q): amount/volume divide in Decimal8 (BigInt,
   // scale-8) with half-up rounding — 2 decimals for stocks/indices and
   // 3 decimals for ETFs, no binary-float intermediate arithmetic.
-  if (state.volumeDelta && state.amountDelta) {
+  if (!isIndex && state.volumeDelta && state.amountDelta) {
     const volume = Decimal8.parseCanonical(state.volumeDelta);
     const amount = Decimal8.parseCanonical(state.amountDelta);
     if (

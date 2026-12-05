@@ -1,4 +1,9 @@
-import { DataSource, Period } from '@app/shared-data';
+import {
+  DataSource,
+  ETF_SECURITY_PATTERN,
+  isEtfSecurity,
+  Period,
+} from '@app/shared-data';
 
 export const ETF_DAILY_REQUIRED_COLUMNS = [
   'ts_code',
@@ -25,8 +30,9 @@ export const ETF_PRICE_DECIMALS = 4;
 export const ETF_QUANTITY_DECIMALS = 8;
 export const ETF_DAILY_SOURCE = DataSource.VENDOR_A;
 export const ETF_DAILY_PERIOD = Period.DAY;
-export const ETF_DAILY_TS_CODE_PATTERN =
-  /^(51\d|52\d|53\d|55\d|56\d|58[89]|159)\d{3}\.(SH|SZ)$/;
+export const ETF_DAILY_TS_CODE_PATTERN = new RegExp(
+  `${ETF_SECURITY_PATTERN.source.slice(0, -1)}\\.(SH|SZ)$`,
+);
 export const ETF_RECONCILE_DEFAULT_PRICE_TOLERANCE = 0.005;
 export const ETF_RECONCILE_DEFAULT_VOLUME_TOLERANCE = 0.02;
 export const ETF_RECONCILE_RATIO_DRIFT_FLOOR = 0.005;
@@ -341,7 +347,7 @@ export function classifyEtfTsCode(raw: unknown): EtfTsCodeClassification {
   if (!codeMatch) {
     return { kind: ETF_TS_CODE_KINDS.INVALID };
   }
-  if (!ETF_DAILY_TS_CODE_PATTERN.test(normalized)) {
+  if (!isEtfSecurity(codeMatch[1])) {
     return {
       kind: ETF_TS_CODE_KINDS.NON_ETF,
       tsCode: normalized,

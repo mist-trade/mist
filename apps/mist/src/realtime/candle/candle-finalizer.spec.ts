@@ -14,7 +14,7 @@ interface FakeChain {
   hset: jest.Mock;
   hdel: jest.Mock;
   zrem: jest.Mock;
-  expireat: jest.Mock;
+  expire: jest.Mock;
   exec: jest.Mock;
 }
 
@@ -37,8 +37,8 @@ function makeFakeRedis(): {
       commands.push({ cmd: 'zrem', args });
       return chain;
     }),
-    expireat: jest.fn((...args: unknown[]) => {
-      commands.push({ cmd: 'expireat', args });
+    expire: jest.fn((...args: unknown[]) => {
+      commands.push({ cmd: 'expire', args });
       return chain;
     }),
     exec: jest.fn(async () => []),
@@ -132,11 +132,43 @@ describe('CandleFinalizer', () => {
     );
     expect(manifest).toBeDefined();
 
-    // EXPIREAT on closed, watermark, manifest and the exact market due key.
-    const expires = fake.commands.filter((c) => c.cmd === 'expireat');
+    // EXPIRE on closed, watermark, manifest and the exact market due key.
+    const expires = fake.commands.filter((c) => c.cmd === 'expire');
     expect(expires).toHaveLength(4);
+    const expectedTtl =
+      Date.parse('2026-07-29T00:00:00+08:00') / 1_000 -
+      Math.floor(candle.bucketEndMs / 1_000);
     expect(new Set(expires.map((command) => command.args[1]))).toEqual(
-      new Set([Date.parse('2026-07-29T00:00:00+08:00') / 1_000]),
+      new Set([expectedTtl]),
+    );
+  });
+
+  it('produces positive relative ttlSeconds for historical trading days when logical clock is intraday', async () => {
+    const fake = makeFakeRedis();
+    fake.chain.exec.mockResolvedValue([]);
+    fake.multi.mockReturnValue(fake.chain);
+    const bucketStartMs = Date.parse('2020-07-28T01:30:00.000Z');
+    const bucketEndMs = Date.parse('2020-07-28T01:31:00.000Z');
+    const candle = makeSealed({
+      tradingDay: '20200728',
+      bucketStartMs,
+      bucketEndMs,
+    });
+
+    const ok = await new CandleFinalizer().seal(
+      fake as any,
+      candle,
+      bucketEndMs,
+    );
+    expect(ok).toBe(true);
+    const expires = fake.commands.filter((c) => c.cmd === 'expire');
+    expect(expires).toHaveLength(4);
+    const expectedTtl =
+      Date.parse('2020-07-29T00:00:00+08:00') / 1_000 -
+      Math.floor(bucketEndMs / 1_000);
+    expect(expectedTtl).toBeGreaterThan(0);
+    expect(new Set(expires.map((command) => command.args[1]))).toEqual(
+      new Set([expectedTtl]),
     );
   });
 
@@ -167,6 +199,7 @@ describe('CandleFinalizer', () => {
     expect(deletedFields).toEqual([
       'closingCumulativeVolume',
       'closingCumulativeAmount',
+      'invalidReason',
     ]);
   });
 
@@ -341,5 +374,39 @@ describe('CandleFinalizer', () => {
       finalizationFailureTotal: 1,
       recordLimitBreachTotal: 0,
     });
+  });
+
+  it('clears stale invalidReason from watermark when sealing a valid candle after discardDue(no_snapshot)', async () => {
+    const fake = makeFakeRedis();
+    fake.chain.exec.mockResolvedValue([]);
+    fake.multi.mockReturnValue(fake.chain);
+
+    const finalizer = new CandleFinalizer();
+    const bucketStartMs = Date.parse('2026-07-28T01:30:00.000Z');
+    const nowMs = Date.parse('2026-07-28T01:31:30.000Z');
+
+    await finalizer.discardDue(
+      fake as any,
+      { securityId: 1, source: 'tdx', bucketStartMs },
+      'no_snapshot',
+      nowMs,
+    );
+
+    const validCandle = makeSealed({
+      bucketStartMs: Date.parse('2026-07-28T01:31:00.000Z'),
+      bucketEndMs: Date.parse('2026-07-28T01:32:00.000Z'),
+      validity: 'valid',
+      invalidReason: null,
+    });
+    const ok = await finalizer.seal(fake as any, validCandle, nowMs + 60_000);
+    expect(ok).toBe(true);
+
+    const hdelInvalidReason = fake.commands.find(
+      (command) =>
+        command.cmd === 'hdel' &&
+        String(command.args[0]).includes(':watermark') &&
+        command.args[1] === 'invalidReason',
+    );
+    expect(hdelInvalidReason).toBeDefined();
   });
 });

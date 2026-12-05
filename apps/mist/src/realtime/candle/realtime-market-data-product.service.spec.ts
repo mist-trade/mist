@@ -52,7 +52,7 @@ function makeRedisHarness() {
   const chain = {
     zadd: jest.fn().mockReturnThis(),
     hset: jest.fn().mockReturnThis(),
-    expireat: jest.fn().mockReturnThis(),
+    expire: jest.fn().mockReturnThis(),
     exec: jest.fn().mockResolvedValue([]),
   };
   const client = {
@@ -127,7 +127,7 @@ describe('RealtimeMarketDataProductService', () => {
     const fakeMulti = {
       zadd: jest.fn().mockReturnThis(),
       hset: jest.fn().mockReturnThis(),
-      expireat: jest.fn().mockReturnThis(),
+      expire: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue([]),
     };
     const fakeClient = { multi: jest.fn().mockReturnValue(fakeMulti) };
@@ -159,7 +159,7 @@ describe('RealtimeMarketDataProductService', () => {
     const fakeMulti = {
       zadd: jest.fn().mockReturnThis(),
       hset: jest.fn().mockReturnThis(),
-      expireat: jest.fn().mockReturnThis(),
+      expire: jest.fn().mockReturnThis(),
       exec: jest.fn().mockResolvedValue([]),
     };
     const fakeClient = { multi: jest.fn().mockReturnValue(fakeMulti) };
@@ -344,11 +344,14 @@ describe('RealtimeMarketDataProductService', () => {
       0,
       64,
     );
-    expect(harness.chain.expireat).toHaveBeenCalledWith(
+    const expectedTtl =
+      Date.parse('2026-07-29T00:00:00+08:00') / 1_000 -
+      Math.floor(Date.parse('2026-07-28T01:30:00.000Z') / 1_000);
+    expect(harness.chain.expire).toHaveBeenCalledWith(
       expect.stringContaining('20260728'),
-      Date.parse('2026-07-29T00:00:00+08:00') / 1_000,
+      expectedTtl,
     );
-    for (const [key] of harness.chain.expireat.mock.calls) {
+    for (const [key] of harness.chain.expire.mock.calls) {
       expect(String(key).startsWith('bull:')).toBe(false);
     }
   });

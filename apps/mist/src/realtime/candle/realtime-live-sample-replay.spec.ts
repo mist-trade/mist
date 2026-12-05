@@ -226,7 +226,7 @@ function emit(client: object, message: Record<string, unknown>) {
 function makeFakeRedis() {
   const commands: RecordedCommand[] = [];
   const chain: Record<string, jest.Mock> = {};
-  for (const command of ['hset', 'hdel', 'zrem', 'expireat']) {
+  for (const command of ['hset', 'hdel', 'zrem', 'expire']) {
     chain[command] = jest.fn((...args: unknown[]) => {
       commands.push({ cmd: command, args });
       return chain;

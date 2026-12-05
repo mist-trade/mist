@@ -144,6 +144,7 @@ export class CandleFinalizer {
       );
       return false;
     }
+    const ttlSeconds = Math.max(1, expiresAt - Math.floor(nowMs / 1_000));
 
     const multi = redis.multi();
 
@@ -169,6 +170,9 @@ export class CandleFinalizer {
     if (candle.closingCumulativeAmount === null) {
       multi.hdel(wmK, 'closingCumulativeAmount');
     }
+    if (!candle.invalidReason) {
+      multi.hdel(wmK, 'invalidReason');
+    }
 
     // Remove the due member for this bucket.
     multi.zrem(dueK_, member);
@@ -177,10 +181,10 @@ export class CandleFinalizer {
     multi.hset(manifestK, manifest);
 
     // Exact current-day retention. This does not touch any shared BullMQ key.
-    multi.expireat(closedK, expiresAt);
-    multi.expireat(wmK, expiresAt);
-    multi.expireat(manifestK, expiresAt);
-    multi.expireat(dueK_, expiresAt);
+    multi.expire(closedK, ttlSeconds);
+    multi.expire(wmK, ttlSeconds);
+    multi.expire(manifestK, ttlSeconds);
+    multi.expire(dueK_, ttlSeconds);
 
     try {
       const results = await multi.exec();
@@ -264,6 +268,7 @@ export class CandleFinalizer {
       this.recordFinalizationFailure(false);
       return false;
     }
+    const ttlSeconds = Math.max(1, expiresAt - Math.floor(nowMs / 1_000));
 
     const multi = redis.multi();
     multi.hset(wmK, {
@@ -273,9 +278,9 @@ export class CandleFinalizer {
     });
     multi.zrem(dueK_, member);
     multi.hset(manifestK, manifest);
-    multi.expireat(wmK, expiresAt);
-    multi.expireat(manifestK, expiresAt);
-    multi.expireat(dueK_, expiresAt);
+    multi.expire(wmK, ttlSeconds);
+    multi.expire(manifestK, ttlSeconds);
+    multi.expire(dueK_, ttlSeconds);
 
     try {
       const committed = (await multi.exec()) !== null;

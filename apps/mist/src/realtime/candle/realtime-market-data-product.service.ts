@@ -308,7 +308,19 @@ export class RealtimeMarketDataProductService
     const effectiveGraceMs = snapshotBucket
       ? this.effectiveGraceMs(snapshotBucket.bucketStartMs)
       : this.graceMs;
-    const outcome = this.aggregator.applySnapshot(snapshot, {
+    const dataSource =
+      snapshot.source === 'tdx' ? DataSource.TDX : DataSource.QMT;
+    const resolvedSecurityType =
+      snapshot.securityType ??
+      this.allowlist.resolveEffective?.(dataSource, snapshot.providerSymbol)
+        ?.securityType ??
+      this.allowlist.resolve?.(dataSource, snapshot.providerSymbol)
+        ?.securityType;
+    const enrichedSnapshot =
+      snapshot.securityType === undefined && resolvedSecurityType !== undefined
+        ? { ...snapshot, securityType: resolvedSecurityType }
+        : snapshot;
+    const outcome = this.aggregator.applySnapshot(enrichedSnapshot, {
       acceptedAtMs: acceptedAt,
       graceMs: effectiveGraceMs,
     });
@@ -516,8 +528,12 @@ export class RealtimeMarketDataProductService
       if (Math.floor(acceptedAt / 1_000) >= expiresAt) {
         throw new Error(`tradingDay=${bucket.tradingDay} is already expired`);
       }
-      multi.expireat(manifestK, expiresAt);
-      multi.expireat(dueKey(bucket.tradingDay), expiresAt);
+      const ttlSeconds = Math.max(
+        1,
+        expiresAt - Math.floor(acceptedAt / 1_000),
+      );
+      multi.expire(manifestK, ttlSeconds);
+      multi.expire(dueKey(bucket.tradingDay), ttlSeconds);
       if ((await multi.exec()) === null) {
         throw new Error('due registration transaction returned null');
       }
