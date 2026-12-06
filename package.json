@@ -198,7 +198,8 @@
       "^@app/visual-command$": "<rootDir>/libs/visual-command/src/index.ts",
       "^@app/market-data$": "<rootDir>/libs/market-data/src/index.ts",
       "^@app/market-data/panel$": "<rootDir>/libs/market-data/src/panel/index.ts",
-      "^@app/market-data/(.*)$": "<rootDir>/libs/market-data/src/$1"
+      "^@app/market-data/(.*)$": "<rootDir>/libs/market-data/src/$1",
+      "^@app/portfolio-engine$": "<rootDir>/libs/portfolio-engine/src/index.ts"
     }
   }
 }

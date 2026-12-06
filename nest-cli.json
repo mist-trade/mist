@@ -191,6 +191,15 @@
       "compilerOptions": {
         "tsConfigPath": "libs/market-data/tsconfig.lib.json"
       }
+    },
+    "portfolio-engine": {
+      "type": "library",
+      "root": "libs/portfolio-engine",
+      "entryFile": "index",
+      "sourceRoot": "libs/portfolio-engine/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/portfolio-engine/tsconfig.lib.json"
+      }
     }
   }
 }

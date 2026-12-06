@@ -101,6 +101,9 @@
       ],
       "@app/market-data/*": [
         "libs/market-data/src/*"
+      ],
+      "@app/portfolio-engine": [
+        "libs/portfolio-engine/src/index.ts"
       ]
     }
   },
