@@ -21,8 +21,8 @@ export type StrategyBarType = 'complete' | 'incomplete';
  * Runtime adapters own source-unit normalization before constructing this type.
  */
 export interface StrategyBar {
-  readonly securityId: number;
-  readonly securityCode?: string;
+  readonly securityCode: string;
+  readonly securityId?: number;
   readonly source: StrategyMarketSource;
   readonly period: number;
   readonly timestamp: Date;

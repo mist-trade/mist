@@ -390,7 +390,7 @@ export class ChanBspFactorPlugin implements FactorPlugin {
         readonly [FACTOR_EVALUATION_SCOPE_SYMBOL]?: string;
       }
     )[FACTOR_EVALUATION_SCOPE_SYMBOL];
-    const baseKey = `${context.securityId}:${context.period}:${units}:${direction}:${pointsKey}`;
+    const baseKey = `${context.securityCode}:${context.period}:${units}:${direction}:${pointsKey}`;
     return evalScope ? `${evalScope}|${baseKey}` : baseKey;
   }
 

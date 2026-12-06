@@ -174,7 +174,7 @@ export class IndicatorController {
         continue;
       }
       result.push({
-        id: bar.rawBar.securityId,
+        id: bar.rawBar.securityId ?? 0,
         high: effective.high,
         low: effective.low,
         open: effective.open,

@@ -176,8 +176,8 @@ export class TradingEngine {
       bar: {
         timestamp: bar.timestamp,
         close: bar.close,
-        securityCode: bar.securityCode ?? '',
-        securityId: bar.securityId,
+        securityCode: bar.securityCode,
+        securityId: bar.securityId ?? position.securityId,
       },
       position,
       macroRegime,

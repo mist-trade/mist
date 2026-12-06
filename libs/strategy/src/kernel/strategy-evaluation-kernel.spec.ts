@@ -159,10 +159,10 @@ function makeStrategyBar(
   time: Date,
   close = 10,
   period = 30,
-  securityId = 1,
+  securityCode = '000001',
 ): StrategyBar {
   return {
-    securityId,
+    securityCode,
     source: 'qmt',
     period,
     timestamp: time,
@@ -197,7 +197,6 @@ function makeKernelConfig(
   overrides: Partial<KernelConfig> & { publicFrom: Date },
 ): KernelConfig {
   return {
-    securityId: 1,
     securityCode: '000001',
     plans: [
       {
@@ -332,7 +331,6 @@ describe('StrategyEvaluationKernel（统一 push 内核）', () => {
       contextRequirements: {},
     };
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: bars[0].timestamp,
       plans: [plan],
@@ -362,7 +360,6 @@ describe('StrategyEvaluationKernel（通道与意图盖章）', () => {
     const registry = new InMemoryFactorPluginRegistry();
     registry.register(plugin);
     return new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: new Date(0),
       registry,
@@ -490,7 +487,6 @@ describe('StrategyEvaluationKernel（虚拟出场端口）', () => {
     const registry = new InMemoryFactorPluginRegistry();
     registry.register(new RuleDeclaringPlugin());
     return new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: new Date(0),
       registry,
@@ -604,7 +600,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
   it('context bar 只进窗口、不触发求值（planSkips 不变）', async () => {
     const { bars5m } = makeMultiPeriodBars();
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: new Date(0),
       plans: [
@@ -634,7 +629,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
   it('同刻 5m 先推、30m 后推：30m 求值时 series.5 已含 10:00 那根（无未来分钟）', async () => {
     const { bars5m, bars30m } = makeMultiPeriodBars();
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: new Date(0),
       plans: [
@@ -677,7 +671,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
   it('声明 context 窗口不足 → 跳过该 plan（fail-closed，不判定不发射）', async () => {
     const { bars30m } = makeMultiPeriodBars();
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: new Date(0),
       plans: [
@@ -703,7 +696,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
   it('插件读未声明 context → 显式跳过该 plan（不 NEUTRAL、不崩组）', async () => {
     const { bars30m: bars30mReader } = makeMultiPeriodBars();
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: new Date(0),
       plans: [
@@ -731,7 +723,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
   it('per-period prewarm 聚合取最差（任一 empty → empty）', async () => {
     const { bars30m } = makeMultiPeriodBars();
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: bars30m[2].timestamp,
       plans: [
@@ -806,7 +797,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
     const b1 = makeStrategyBar(new Date('2026-01-05T02:00:00Z'), 10, 30);
     const b2 = makeStrategyBar(new Date('2026-01-05T02:30:00Z'), 10, 30);
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: b1.timestamp,
       registry,
@@ -881,7 +871,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
 
     const publicFrom = new Date('2026-01-05T00:00:00Z');
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom,
       registry,
@@ -978,7 +967,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
 
     const bar = makeStrategyBar(new Date('2026-01-05T02:00:00Z'), 11, 30);
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: bar.timestamp,
       registry,
@@ -1015,7 +1003,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
     const registry = makeAlwaysMatchedRegistry();
     const publicFrom = new Date('2026-01-05T02:00:00.000Z');
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom,
       registry,
@@ -1108,7 +1095,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
 
     const bar = makeStrategyBar(new Date('2026-01-05T02:00:00.000Z'), 10, 30);
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: bar.timestamp,
       registry,
@@ -1209,7 +1195,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
 
     const bar = makeStrategyBar(new Date('2026-01-05T02:00:00.000Z'), 10, 30);
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: bar.timestamp,
       registry,
@@ -1341,7 +1326,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
       },
     };
     const kernelAfter = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: bar.timestamp,
       registry: buildTestRegistry(),
@@ -1392,7 +1376,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
       },
     };
     const kernelBare = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: bar.timestamp,
       registry: buildTestRegistry(),
@@ -1467,7 +1450,6 @@ describe('StrategyEvaluationKernel（多周期窗口）', () => {
     registry.register(plugin);
 
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom,
       registry,

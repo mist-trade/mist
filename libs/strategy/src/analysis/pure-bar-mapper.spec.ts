@@ -10,7 +10,6 @@ function strategyBar(
   overrides: Partial<StrategyBar> = {},
 ): StrategyBar {
   return {
-    securityId: 7,
     securityCode: '000001',
     source: 'tdx',
     period: 30,
@@ -78,7 +77,7 @@ describe('pure bar mapper', () => {
     ]);
 
     expect(k.id).toBe(1);
-    expect(k.symbol).toBe('7');
+    expect(k.symbol).toBe('000001');
     expect(k.time.toISOString()).toBe(time);
     expect(k.open).toBe(10.1);
     expect(k.high).toBe(11.1);

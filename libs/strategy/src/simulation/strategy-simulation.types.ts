@@ -46,7 +46,6 @@ export interface SimulationFrame {
 
 export interface SimulationSessionConfig {
   readonly sessionId?: string;
-  readonly securityId?: number;
   readonly securityCode: string;
   readonly period: number;
   readonly source?: StrategyMarketSource;

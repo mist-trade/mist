@@ -33,7 +33,7 @@ describe('ChanBspFactorPlugin 增量与分型扳机测试', () => {
   function makeMockProjectedBar(time: Date, period = 30) {
     return {
       rawBar: {
-        securityId: 1,
+        securityCode: '000001',
         source: 'qmt',
         period,
         timestamp: time,
@@ -92,7 +92,6 @@ describe('ChanBspFactorPlugin 增量与分型扳机测试', () => {
     jest.spyOn(plugin as any, 'detectEvents').mockReturnValue(mockEvents);
 
     const context = {
-      securityId: 1,
       securityCode: '000001',
       timestamp: timeA,
       period: 30,
@@ -145,7 +144,6 @@ describe('ChanBspFactorPlugin 增量与分型扳机测试', () => {
     jest.spyOn(plugin as any, 'detectEvents').mockReturnValue(mockEvents);
 
     const context = {
-      securityId: 1,
       securityCode: '000001',
       timestamp: timeA,
       period: 30,
@@ -173,7 +171,6 @@ describe('ChanBspFactorPlugin 增量与分型扳机测试', () => {
     const timeB = new Date('2025-09-15T10:30:00.000Z');
 
     const makeContext = (time: Date) => ({
-      securityId: 1,
       securityCode: '000001',
       timestamp: time,
       period: 30,
@@ -246,7 +243,6 @@ describe('ChanBspFactorPlugin 增量与分型扳机测试', () => {
     const timeA = new Date('2025-09-15T10:00:00.000Z');
 
     const makeContext = (period: number) => ({
-      securityId: 1,
       securityCode: '000001',
       timestamp: timeA,
       period,
@@ -287,7 +283,6 @@ describe('ChanBspFactorPlugin 增量与分型扳机测试', () => {
     const pivotTime = new Date('2025-09-15T10:45:00.000Z');
 
     const context = {
-      securityId: 1,
       securityCode: '000001',
       timestamp: barTime,
       period: 5,
@@ -346,7 +341,6 @@ describe('ChanBspFactorPlugin 增量与分型扳机测试', () => {
     const attributesNonContained = new Map<string, any>();
     attributesNonContained.set(contextSeriesKey('000001', 5), barsNonContained);
     const contextNonContained = {
-      securityId: 1,
       securityCode: '000001',
       timestamp: new Date(baseTime.getTime() + 60 * 60000),
       period: 5,
@@ -393,7 +387,6 @@ describe('ChanBspFactorPlugin 增量与分型扳机测试', () => {
     const attributesContained = new Map<string, any>();
     attributesContained.set(contextSeriesKey('000001', 5), barsContained);
     const contextContained = {
-      securityId: 1,
       securityCode: '000001',
       timestamp: new Date(baseTime.getTime() + 60 * 60000),
       period: 5,
@@ -451,7 +444,6 @@ describe('ChanBspFactorPlugin 增量与分型扳机测试', () => {
 
     // 同树分支 A (second_buy) onFail 或串行评估到分支 B (third_buy，极值时间更早)
     const context = {
-      securityId: 1,
       securityCode: '000001',
       timestamp: timePivot,
       period: 30,
@@ -546,7 +538,6 @@ describe('ChanBspFactorPlugin 增量与分型扳机测试', () => {
       },
     };
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom: bars[0].timestamp,
       registry,
@@ -610,7 +601,6 @@ describe('ChanBspFactorPlugin 增量与分型扳机测试', () => {
       try {
         await plugin.evaluate(
           {
-            securityId: 1,
             securityCode: '000001',
             timestamp: new Date(startTime + 119 * 60_000),
             period: 30,
@@ -664,7 +654,6 @@ describe('ChanBspFactorPlugin 增量与分型扳机测试', () => {
     try {
       await plugin.evaluate(
         {
-          securityId: 1,
           securityCode: '000001',
           timestamp: new Date(startTime + 179 * 60_000),
           period: 30,

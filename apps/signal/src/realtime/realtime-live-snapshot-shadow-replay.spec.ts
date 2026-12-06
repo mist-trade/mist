@@ -198,6 +198,7 @@ function closedRecordToBar(
   const record = JSON.parse(write.arguments[2]) as Record<string, unknown>;
   return {
     securityId: fixture.securityId,
+    securityCode: String(fixture.securityId),
     source: fixture.source,
     period: 1,
     timestamp: new Date(bucketStartMs),

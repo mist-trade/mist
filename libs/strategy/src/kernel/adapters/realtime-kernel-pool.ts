@@ -57,6 +57,7 @@ export type PreMarketWarmupFailureReason =
 
 export interface PreMarketWarmupTarget {
   readonly securityId: number;
+  readonly securityCode?: string;
   readonly source: StrategyRealtimeSource;
   readonly plans: readonly RealtimeStrategyExecutionPlan[];
 }
@@ -139,7 +140,7 @@ export class RealtimeKernelPool {
     }
     if (plans.length === 0) return [];
 
-    const key = groupKey(bar.securityId, bar.source);
+    const key = groupKey(bar.securityId ?? bar.securityCode, bar.source);
     const planSignature = planSignatureOf(plans);
     let group = this.groups.get(key);
     if (!group || planSignature !== group.planSignature) {
@@ -203,7 +204,10 @@ export class RealtimeKernelPool {
           syntheticAnchorBar(target, anchorAt),
           target.plans,
           planSignature,
-          { validateIntegrity: true },
+          {
+            validateIntegrity: true,
+            hasSyntheticSecurityCode: !target.securityCode,
+          },
         );
         this.groups.set(key, group);
         this.warmedTradingDays.set(key, tradingDayOf(anchorAt));
@@ -264,7 +268,10 @@ export class RealtimeKernelPool {
     bar: StrategyBar,
     plans: readonly RealtimeStrategyExecutionPlan[],
     planSignature: string,
-    options?: { readonly validateIntegrity?: boolean },
+    options?: {
+      readonly validateIntegrity?: boolean;
+      readonly hasSyntheticSecurityCode?: boolean;
+    },
   ): Promise<KernelGroup> {
     if (plans.length === 0) {
       throw new TypeError('kernel group requires at least one plan');
@@ -310,7 +317,9 @@ export class RealtimeKernelPool {
 
     // 逐周期 hydration：历史（触发日之前）canonical + 当日触发源
     const hydratedByPeriod = new Map<number, StrategyBar[]>();
-    let securityCode = bar.securityCode;
+    let securityCode: string | undefined = options?.hasSyntheticSecurityCode
+      ? undefined
+      : bar.securityCode;
     for (const period of [...periods].sort((left, right) => left - right)) {
       let budget = 0;
       for (const plan of plans) {
@@ -323,9 +332,9 @@ export class RealtimeKernelPool {
         }
       }
       const hydrated = await this.marketData.loadRealtimeWindow({
-        securityId: bar.securityId,
+        securityId: bar.securityId ?? 0,
         source: requireRealtimeSource(bar.source),
-        securityCode: bar.securityCode,
+        ...(securityCode ? { securityCode } : {}),
         period,
         anchorAt: bar.timestamp,
         anchorAvailabilityMs: availabilityKey(bar).getTime(),
@@ -347,7 +356,10 @@ export class RealtimeKernelPool {
       }
       hydratedByPeriod.set(period, [...ordered]);
       if (!securityCode) {
-        securityCode = hydrated.bars.find((b) => b.securityCode)?.securityCode;
+        const foundCode = hydrated.bars.find(
+          (b) => b.securityCode,
+        )?.securityCode;
+        if (foundCode) securityCode = foundCode;
       }
     }
 
@@ -358,9 +370,9 @@ export class RealtimeKernelPool {
     for (const survPeriod of groupSurveillancePeriods) {
       try {
         const hydrated = await this.marketData.loadRealtimeWindow({
-          securityId: bar.securityId,
+          securityId: bar.securityId ?? 0,
           source: requireRealtimeSource(bar.source),
-          securityCode: bar.securityCode,
+          ...(securityCode ? { securityCode } : {}),
           period: survPeriod,
           anchorAt: bar.timestamp,
           anchorAvailabilityMs: availabilityKey(bar).getTime(),
@@ -402,8 +414,7 @@ export class RealtimeKernelPool {
     }
 
     const kernel = new StrategyEvaluationKernel({
-      securityId: bar.securityId,
-      securityCode: securityCode ?? String(bar.securityId),
+      securityCode: securityCode ?? bar.securityCode,
       publicFrom: bar.timestamp,
       registry: this.registry,
       virtualExitPolicy:
@@ -457,6 +468,7 @@ function syntheticAnchorBar(
 ): StrategyBar {
   return Object.freeze({
     securityId: target.securityId,
+    securityCode: target.securityCode ?? String(target.securityId),
     source: target.source,
     period: 1,
     timestamp: anchorAt,
@@ -532,6 +544,7 @@ export class WarmupDataIntegrityError extends Error {
 
 function sameBar(left: StrategyBar, right: StrategyBar): boolean {
   return (
+    left.securityCode === right.securityCode &&
     left.securityId === right.securityId &&
     left.source === right.source &&
     left.period === right.period &&
@@ -563,8 +576,8 @@ function assertCapacity(capacity: number): void {
   }
 }
 
-function groupKey(securityId: number, source: string): string {
-  return `${securityId}\u0000${source}`;
+function groupKey(identity: number | string, source: string): string {
+  return `${identity}\u0000${source}`;
 }
 
 function planSignatureOf(

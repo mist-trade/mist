@@ -30,6 +30,7 @@ function makeBuilder(rows: unknown[]) {
 function row(timestamp: string, source: DataSource = DataSource.TDX) {
   return {
     securityId: 7,
+    security: { id: 7, code: '000001' },
     source,
     period: Period.ONE_MIN,
     timestamp: new Date(timestamp),
@@ -252,9 +253,9 @@ describe('BacktestMarketDataAdapter', () => {
           .mockReturnValueOnce(vendorQuery.builder)
           .mockReturnValueOnce(qmtQuery.builder),
       } as never);
+      adapter.getIdentityMap().register(7, '000001');
 
       const page = await adapter.readReplayPage({
-        securityId: 7,
         securityCode: '000001',
         selection: CANONICAL,
         period: Period.ONE_MIN,
@@ -297,9 +298,9 @@ describe('BacktestMarketDataAdapter', () => {
           .mockReturnValueOnce(qmtQuery.builder)
           .mockReturnValueOnce(vendorQuery.builder),
       } as never);
+      adapter.getIdentityMap().register(7, '000001');
 
       const window = await adapter.loadReplayWindow({
-        securityId: 7,
         securityCode: '000001',
         selection: CANONICAL,
         period: Period.ONE_MIN,
@@ -366,8 +367,8 @@ describe('BacktestMarketDataAdapter', () => {
           .mockReturnValueOnce(canonicalVendorQuery.builder)
           .mockReturnValueOnce(canonicalQmtQuery.builder),
       } as never);
+      canonicalAdapter.getIdentityMap().register(7, '000001');
       const canonicalPage = await canonicalAdapter.readReplayPage({
-        securityId: 7,
         securityCode: '000001',
         selection: CANONICAL,
         period: Period.ONE_MIN,
@@ -380,6 +381,52 @@ describe('BacktestMarketDataAdapter', () => {
       });
       expect('isSuspended' in canonicalPage.bars[0]).toBe(false);
       expect(canonicalPage.bars[1].isSuspended).toBe(true);
+    });
+
+    it('rejects empty or dual securityCode+securityId replay criteria and resolves securityId from DB when uncached', async () => {
+      const adapter = new BacktestMarketDataAdapter({} as never);
+      await expect(
+        adapter.readReplayPage({
+          selection: PROVIDER_TDX,
+          period: Period.ONE_MIN,
+          startAt: new Date('2025-07-01T00:00:00.000Z'),
+          endAt: new Date('2025-07-10T00:00:00.000Z'),
+        } as never),
+      ).rejects.toThrow(/exactly one of securityCode or securityId/);
+
+      await expect(
+        adapter.loadReplayWindow({
+          securityId: 7,
+          securityCode: '000001',
+          selection: CANONICAL,
+          period: Period.ONE_MIN,
+          endAt: new Date('2025-07-10T00:00:00.000Z'),
+          requiredBars: 2,
+        } as never),
+      ).rejects.toThrow(/exactly one of securityCode or securityId/);
+
+      const lookupQuery = makeBuilder([]);
+      lookupQuery.builder.getRawOne = jest
+        .fn()
+        .mockResolvedValue({ securityId: 7, code: '000001' });
+      const dataQuery = makeBuilder([
+        row('2025-07-04T01:30:00.000Z', DataSource.QMT),
+      ]);
+      const dbAdapter = new BacktestMarketDataAdapter({
+        createQueryBuilder: jest
+          .fn()
+          .mockReturnValueOnce(lookupQuery.builder)
+          .mockReturnValueOnce(dataQuery.builder),
+      } as never);
+      const dbPage = await dbAdapter.readReplayPage({
+        securityCode: '000001.SH',
+        selection: { kind: 'provider', source: 'qmt' },
+        period: Period.ONE_MIN,
+        startAt: new Date('2025-07-04T00:00:00.000Z'),
+        endAt: new Date('2025-07-06T00:00:00.000Z'),
+      });
+      expect(dbPage.bars).toHaveLength(1);
+      expect(dbAdapter.getIdentityMap().requireId('000001.SH')).toBe(7);
     });
   });
 });

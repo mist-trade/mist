@@ -10,6 +10,7 @@ import {
 function bar(timestamp: string, close = 10.5): StrategyBar {
   return {
     securityId: 9,
+    securityCode: '000001',
     source: 'tdx',
     period: 5,
     timestamp: new Date(timestamp),

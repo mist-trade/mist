@@ -12,7 +12,7 @@ import type { VirtualExitPolicyPort } from '../virtual-exit/virtual-exit.port';
  */
 export interface ExternalContextRequirement {
   readonly securityCode: string;
-  /** 可选：管线按 id 路由 bar（securityCode 在 StrategyBar 上是可选字段） */
+  /** 仅持久化/实时边缘适配器按 id 拉取外部窗口时挂载的过渡路由提示 */
   readonly securityId?: number;
   readonly period: number;
   readonly minBars: number;
@@ -46,7 +46,6 @@ export interface KernelPlan {
 }
 
 export interface KernelConfig {
-  readonly securityId: number;
   readonly securityCode: string;
   /**
    * 相位边界：`timestamp < publicFrom` 为预热相（静默求值、插件游标推进、不发射）；

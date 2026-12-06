@@ -1,6 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { SecurityIdentityMap } from '@app/market-data';
 import { VirtualFillEventEntity } from '@app/shared-data';
 import type {
   VirtualFillEvent,
@@ -18,10 +19,19 @@ import { liToYuan, yuanToLi } from '@app/strategy';
  */
 @Injectable()
 export class VirtualFillLogService implements VirtualFillLogPort {
+  private readonly identityMap: SecurityIdentityMap;
+
   constructor(
     @InjectRepository(VirtualFillEventEntity)
     private readonly repo: Repository<VirtualFillEventEntity>,
-  ) {}
+    @Optional() identityMap?: SecurityIdentityMap,
+  ) {
+    this.identityMap = identityMap ?? new SecurityIdentityMap();
+  }
+
+  public getIdentityMap(): SecurityIdentityMap {
+    return this.identityMap;
+  }
 
   async append(event: VirtualFillEvent): Promise<void> {
     const alertEventId = Number(event.idempotencyKey);
@@ -30,10 +40,17 @@ export class VirtualFillLogService implements VirtualFillLogPort {
         `VirtualFillLogService: 实时锚点必须为正整数 alertEventId，收到 "${event.idempotencyKey}"（离线合成键请走内存日志端口）`,
       );
     }
+    const securityId =
+      typeof event.securityId === 'number' &&
+      Number.isSafeInteger(event.securityId) &&
+      event.securityId > 0
+        ? event.securityId
+        : this.identityMap.requireId(event.securityCode);
+    this.identityMap.register(securityId, event.securityCode);
     try {
       await this.repo.insert({
         alertEventId: String(alertEventId),
-        securityId: event.securityId,
+        securityId,
         securityCode: event.securityCode,
         side: event.side,
         quantity: event.quantity,
@@ -70,18 +87,30 @@ export class VirtualFillLogService implements VirtualFillLogPort {
       where: { securityId },
       order: { id: 'ASC' },
     });
-    return rows.map((row) => ({
-      idempotencyKey: row.alertEventId,
-      securityId: row.securityId,
-      securityCode: row.securityCode,
-      side: row.side,
-      quantity: row.quantity,
-      priceLi: yuanToLi(Number(row.price)),
-      feesLi: BigInt(row.fees),
-      netAmountLi: BigInt(row.netAmount),
-      tradingDay: row.tradingDay,
-      instruction: undefined,
-    }));
+    return rows.map((row) => {
+      if (row.securityCode) {
+        this.identityMap.register(row.securityId, row.securityCode);
+      }
+      return {
+        idempotencyKey: row.alertEventId,
+        securityId: row.securityId,
+        securityCode: row.securityCode,
+        side: row.side,
+        quantity: row.quantity,
+        priceLi: yuanToLi(Number(row.price)),
+        feesLi: BigInt(row.fees),
+        netAmountLi: BigInt(row.netAmount),
+        tradingDay: row.tradingDay,
+        instruction: undefined,
+      };
+    });
+  }
+
+  async loadBySecurityCode(
+    securityCode: string,
+  ): Promise<readonly VirtualFillEvent[]> {
+    const securityId = this.identityMap.requireId(securityCode);
+    return this.loadBySecurity(securityId);
   }
 }
 

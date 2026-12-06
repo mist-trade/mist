@@ -1,6 +1,7 @@
 import { normalizeExternalDecimalText } from '@app/decimal';
 import { isValidDate } from '@app/utils';
 import { KPriceProjector } from './k-price-projector';
+import { securityCodesMatch } from './security-identity-map';
 
 import type {
   StrategyBar,
@@ -66,8 +67,8 @@ export function resolveSuspendFlag(
 }
 
 export interface CanonicalStrategyBarInput {
-  readonly securityId: number;
-  readonly securityCode?: string;
+  readonly securityCode: string;
+  readonly securityId?: number;
   readonly source: StrategyMarketSource;
   readonly period: number;
   readonly timestamp: Date;
@@ -84,7 +85,12 @@ export interface CanonicalStrategyBarInput {
 export function createCanonicalStrategyBar(
   input: CanonicalStrategyBarInput,
 ): StrategyBar {
-  const priceOptions = { securityCode: input.securityCode };
+  const securityCode =
+    typeof input.securityCode === 'string' ? input.securityCode.trim() : '';
+  if (!securityCode) {
+    throw new TypeError('StrategyBar requires a non-empty securityCode');
+  }
+  const priceOptions = { securityCode };
   const open = KPriceProjector(input.open, priceOptions);
   const high = KPriceProjector(input.high, priceOptions);
   const low = KPriceProjector(input.low, priceOptions);
@@ -92,8 +98,8 @@ export function createCanonicalStrategyBar(
   assertOhlcTopology(open, high, low, close);
 
   return Object.freeze({
-    securityId: input.securityId,
-    securityCode: input.securityCode,
+    ...(input.securityId !== undefined ? { securityId: input.securityId } : {}),
+    securityCode,
     source: input.source,
     period: requirePositivePeriod(input.period),
     timestamp: requireTimestamp(input.timestamp),
@@ -133,6 +139,34 @@ export function mapKToStrategyBar(
     typeof options === 'object' && options !== null
       ? options.securityCode
       : undefined;
+  const explicitCode =
+    typeof explicitSecurityCode === 'string' ? explicitSecurityCode.trim() : '';
+  const hasSecurityRelation = k.security !== undefined && k.security !== null;
+  const relationCode = hasSecurityRelation
+    ? typeof k.security.code === 'string'
+      ? k.security.code.trim()
+      : ''
+    : '';
+  if (hasSecurityRelation && !relationCode) {
+    throw new TypeError(
+      'historical strategy K with security relation requires a non-empty security.code',
+    );
+  }
+  if (
+    relationCode &&
+    explicitCode &&
+    !securityCodesMatch(relationCode, explicitCode)
+  ) {
+    throw new TypeError(
+      `historical strategy K securityCode mismatch: relation="${relationCode}" vs explicit="${explicitCode}"`,
+    );
+  }
+  const securityCode = relationCode || explicitCode;
+  if (!securityCode) {
+    throw new TypeError(
+      'historical strategy K requires a non-empty securityCode',
+    );
+  }
   const explicitIsSuspended =
     typeof options === 'object' && options !== null
       ? options.isSuspended
@@ -140,8 +174,8 @@ export function mapKToStrategyBar(
   const isSuspended =
     explicitIsSuspended ?? resolveSuspendFlag(k.kExtensionQmt?.suspendFlag);
   return createCanonicalStrategyBar({
-    securityId,
-    securityCode: k.security?.code ?? explicitSecurityCode,
+    ...(securityId !== undefined ? { securityId } : {}),
+    securityCode,
     source: mapSource(k.source),
     period: k.period,
     timestamp: k.timestamp,
@@ -156,8 +190,11 @@ export function mapKToStrategyBar(
   });
 }
 
-function selectedSecurityId(k: K): number {
+function selectedSecurityId(k: K): number | undefined {
   const securityId = k.security?.id ?? k.securityId;
+  if (securityId === undefined || securityId === null) {
+    return undefined;
+  }
   if (!Number.isSafeInteger(securityId) || securityId <= 0) {
     throw new TypeError('historical strategy K requires a positive securityId');
   }

@@ -140,7 +140,9 @@ describe('tools/strategy-dev/server.ts (DEV-P0-09 & DEV-PERF-01)', () => {
       expect(bar.source).toBe(constants.DEFAULT_DEV_MARKET_SOURCE);
       const code = bar.securityCode ?? '';
       const set = idsByCode.get(code) ?? new Set<number>();
-      set.add(bar.securityId);
+      if (bar.securityId !== undefined) {
+        set.add(bar.securityId);
+      }
       idsByCode.set(code, set);
     }
 
@@ -202,7 +204,6 @@ describe('tools/strategy-dev/server.ts (DEV-P0-09 & DEV-PERF-01)', () => {
 
     const session = new StrategySimulationSession(primaryBars, {
       securityCode: '000001',
-      securityId: constants.DEFAULT_DEV_SECURITY_ID,
       period: 1440,
       windowBudget: 3,
       flow: {

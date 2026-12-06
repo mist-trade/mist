@@ -357,7 +357,7 @@ function buildBars(
   return Array.from({ length: count }, (_, index) => {
     const close = 10 + Math.sin(index / 3) + index * 0.05;
     return {
-      securityId: 1,
+      securityCode: '000001',
       source: 'tdx',
       period: 1,
       timestamp: new Date(Date.UTC(2026, 7, 3, 1, index)),

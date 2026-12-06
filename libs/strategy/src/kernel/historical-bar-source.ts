@@ -1,8 +1,10 @@
 import type {
   ReplayDataSelection,
+  ReplaySecurityTarget,
   StrategyBar,
   StrategyReplayMarketDataPort,
 } from '@app/market-data';
+import { securityCodesMatch } from '@app/market-data';
 import { availabilityKey } from './availability';
 import {
   A_SHARE_DATA_MIN_BOUNDARY,
@@ -20,9 +22,7 @@ const SURVEILLANCE_PREWARM_BARS = 48;
 const STREAM_RANK_EXTERNAL = 0;
 const STREAM_RANK_MAIN = 1;
 
-export interface HistoricalReplayCriteria {
-  readonly securityId: number;
-  readonly securityCode?: string;
+export type HistoricalReplayCriteria = ReplaySecurityTarget & {
   readonly selection: ReplayDataSelection;
   /** 求值周期：onBar/onSignal 只对该周期的 bar 触发（执行引擎/结果落盘口径） */
   readonly evaluationPeriod: number;
@@ -45,7 +45,7 @@ export interface HistoricalReplayCriteria {
   readonly requiredBars: number;
   /** 可选显式指定回放起点，未提供时默认回落为 publicFrom */
   readonly startDate?: Date;
-}
+};
 
 export interface HistoricalReplaySummary {
   readonly prewarmStatus: PrewarmStatus;
@@ -63,8 +63,7 @@ export interface HistoricalReplaySummary {
 }
 
 interface PeriodStream {
-  readonly securityId: number;
-  readonly securityCode?: string;
+  readonly target: ReplaySecurityTarget;
   readonly period: number;
   readonly isExternal: 0 | 1;
   buffer: StrategyBar[];
@@ -120,8 +119,6 @@ export class HistoricalBarSource {
     HistoricalBarSource.validateBoundary(this.criteria);
 
     const {
-      securityId,
-      securityCode,
       selection,
       evaluationPeriod,
       contextPeriods,
@@ -130,6 +127,11 @@ export class HistoricalBarSource {
       preWarmEndAt,
       requiredBars,
     } = this.criteria;
+    const mainTarget: ReplaySecurityTarget =
+      'securityCode' in this.criteria &&
+      typeof this.criteria.securityCode === 'string'
+        ? { securityCode: this.criteria.securityCode }
+        : { securityId: this.criteria.securityId! };
 
     const periodDemands = new Map<number, number>([
       [evaluationPeriod, requiredBars],
@@ -150,20 +152,28 @@ export class HistoricalBarSource {
     }
     const externalDemand = new Map<string, ExternalContextRequirement>();
     for (const req of externalContextRequirements ?? []) {
-      if (typeof req.securityId !== 'number') continue;
-      const key = `${req.securityId}|${req.period}`;
+      const key = `${req.securityCode}|${req.period}`;
       const existing = externalDemand.get(key);
       if (!existing || req.minBars > existing.minBars) {
         externalDemand.set(key, req);
       }
     }
+    const resolveExternalTarget = (
+      req: ExternalContextRequirement,
+    ): ReplaySecurityTarget =>
+      'securityId' in mainTarget && typeof req.securityId === 'number'
+        ? { securityId: req.securityId }
+        : { securityCode: req.securityCode };
+    const isMainBar = (bar: StrategyBar): boolean =>
+      mainTarget.securityCode !== undefined
+        ? securityCodesMatch(bar.securityCode, mainTarget.securityCode)
+        : bar.securityId === mainTarget.securityId;
 
     // ① 预热段：主/context + surveillance + 外部标的分别取历史窗，按 (availabilityKey, isExternal, period) 归并推入
     const prewarmTaggedStreams: TaggedPrewarmStream[] = [];
     for (const [period, demand] of periodDemands) {
       const response = await this.port.loadReplayWindow({
-        securityId,
-        ...(securityCode ? { securityCode } : {}),
+        ...mainTarget,
         selection,
         period,
         endAt: this.preWarmBoundary(period, preWarmEndAt),
@@ -177,8 +187,7 @@ export class HistoricalBarSource {
     }
     for (const survPeriod of [...surveillanceSet].sort((a, b) => a - b)) {
       const response = await this.port.loadReplayWindow({
-        securityId,
-        ...(securityCode ? { securityCode } : {}),
+        ...mainTarget,
         selection,
         period: survPeriod,
         endAt: this.preWarmBoundary(survPeriod, preWarmEndAt),
@@ -194,8 +203,7 @@ export class HistoricalBarSource {
     }
     for (const req of externalDemand.values()) {
       const response = await this.port.loadReplayWindow({
-        securityId: req.securityId!,
-        ...(req.securityCode ? { securityCode: req.securityCode } : {}),
+        ...resolveExternalTarget(req),
         selection,
         period: req.period,
         endAt: this.preWarmBoundary(req.period, preWarmEndAt),
@@ -214,7 +222,7 @@ export class HistoricalBarSource {
     )) {
       await kernel.push(bar);
       await onPushed?.(bar);
-      if (bar.securityId === securityId && bar.period === evaluationPeriod) {
+      if (isMainBar(bar) && bar.period === evaluationPeriod) {
         await onBar?.(bar);
       }
     }
@@ -223,8 +231,7 @@ export class HistoricalBarSource {
     const streams = new Map<string, PeriodStream>();
     for (const period of periodDemands.keys()) {
       streams.set(`main:${period}`, {
-        securityId,
-        ...(securityCode ? { securityCode } : {}),
+        target: mainTarget,
         period,
         isExternal: STREAM_RANK_MAIN,
         buffer: [],
@@ -234,8 +241,7 @@ export class HistoricalBarSource {
     }
     for (const survPeriod of surveillanceSet) {
       streams.set(`surv:${survPeriod}`, {
-        securityId,
-        ...(securityCode ? { securityCode } : {}),
+        target: mainTarget,
         period: survPeriod,
         isExternal: STREAM_RANK_MAIN,
         buffer: [],
@@ -245,8 +251,7 @@ export class HistoricalBarSource {
     }
     for (const [extKey, req] of externalDemand) {
       streams.set(`ext:${extKey}`, {
-        securityId: req.securityId!,
-        ...(req.securityCode ? { securityCode: req.securityCode } : {}),
+        target: resolveExternalTarget(req),
         period: req.period,
         isExternal: STREAM_RANK_EXTERNAL,
         buffer: [],
@@ -261,7 +266,7 @@ export class HistoricalBarSource {
       if (!next) break;
       const signals = await kernel.push(next);
       await onPushed?.(next);
-      if (next.securityId === securityId && next.period === evaluationPeriod) {
+      if (isMainBar(next) && next.period === evaluationPeriod) {
         barCount += 1;
         publicBarCount += 1;
         await onBar?.(next);
@@ -335,8 +340,7 @@ export class HistoricalBarSource {
   private async refill(stream: PeriodStream): Promise<void> {
     const { selection, preWarmEndAt, endAt } = this.criteria;
     const page = await this.port.readReplayPage({
-      securityId: stream.securityId,
-      ...(stream.securityCode ? { securityCode: stream.securityCode } : {}),
+      ...stream.target,
       selection,
       period: stream.period,
       startAt: this.preWarmBoundary(stream.period, preWarmEndAt),

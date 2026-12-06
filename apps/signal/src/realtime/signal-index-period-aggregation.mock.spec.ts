@@ -186,7 +186,7 @@ describe('SignalIndexPeriodAggregation Mock Suite', () => {
       find: jest.fn().mockResolvedValue(historicalBars),
       createQueryBuilder: jest
         .fn()
-        .mockReturnValue(chainBuilder(historicalBars, '000001')),
+        .mockReturnValue(chainBuilder(historicalBars, '399006')),
     } as unknown as Repository<K>;
 
     const adapter = new SignalStrategyMarketDataAdapter(

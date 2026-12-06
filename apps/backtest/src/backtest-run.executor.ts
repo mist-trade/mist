@@ -477,7 +477,6 @@ export class BacktestRunExecutor {
       (period) => period < run.period,
     );
     const kernel = new StrategyEvaluationKernel({
-      securityId,
       securityCode,
       publicFrom: run.startDate,
       virtualExitPolicy:
@@ -507,9 +506,16 @@ export class BacktestRunExecutor {
             kind: 'provider',
             source: run.source as StrategyHistorySource,
           };
+    const identityMap = (
+      this.marketData as {
+        getIdentityMap?: () => { register(id: number, code: string): void };
+      }
+    ).getIdentityMap?.();
+    identityMap?.register(securityId, securityCode);
+    const replayTarget =
+      selection.kind === 'canonical' ? { securityCode } : { securityId };
     const source = new HistoricalBarSource(this.marketData, {
-      securityId,
-      securityCode,
+      ...replayTarget,
       selection,
       evaluationPeriod: run.period,
       contextPeriods: compiled.contextRequirements,
@@ -524,8 +530,7 @@ export class BacktestRunExecutor {
     // 首日涨跌停基准：回放起点前一交易日收盘（日线标签边界截断，与预热同构）。
     // 无前置 bar 时保持 broker 的 bar.open 回退，不造数。
     const preCloseWindow = await this.marketData.loadReplayWindow({
-      securityId,
-      securityCode,
+      ...replayTarget,
       selection,
       period: 1440,
       endAt: shanghaiMidnight(preWarmEndAt),

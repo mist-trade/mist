@@ -7,7 +7,7 @@ import { normalizeExternalDecimalText } from '../../../decimal/src/decimal8';
 
 function makeBar(time: Date, close = 10, period = 30): StrategyBar {
   return Object.freeze({
-    securityId: 1,
+    securityCode: '000001',
     source: 'tdx' as const,
     period,
     timestamp: time,
@@ -78,7 +78,6 @@ function makeKernel(
   registry.register(plugin);
   const flow = guard('g1', plugin.id, guard('g2', plugin.id, terminal));
   return new StrategyEvaluationKernel({
-    securityId: 1,
     securityCode: '000001',
     publicFrom: bars[0].timestamp,
     registry,

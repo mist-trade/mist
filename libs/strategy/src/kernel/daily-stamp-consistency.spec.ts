@@ -28,7 +28,6 @@ it('daily stamp consistency: hydration + live-derived bars interleave without cu
   const registry = new InMemoryFactorPluginRegistry();
   registry.register(plugin);
   const kernel = new StrategyEvaluationKernel({
-    securityId: 1,
     securityCode: '000001',
     publicFrom: new Date(-8640000000000000),
     registry,
@@ -58,7 +57,7 @@ it('daily stamp consistency: hydration + live-derived bars interleave without cu
     ],
   });
   const daily = (tradingDayISO: string, close: number) => ({
-    securityId: 1,
+    securityCode: '000001',
     source: 'qmt' as const,
     period: 1440,
     timestamp: shanghaiMidnightOf(new Date(tradingDayISO)),

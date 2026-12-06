@@ -14,6 +14,7 @@ describe('period-aggregation.helper', () => {
       const bars: StrategyBar[] = [
         {
           securityId: 1,
+          securityCode: '000001',
           source: 'tdx',
           period: 1,
           timestamp: new Date('2026-10-30T09:31:00+08:00'),
@@ -27,6 +28,7 @@ describe('period-aggregation.helper', () => {
         },
         {
           securityId: 1,
+          securityCode: '000001',
           source: 'tdx',
           period: 1,
           timestamp: new Date('2026-10-30T09:32:00+08:00'),
@@ -47,6 +49,7 @@ describe('period-aggregation.helper', () => {
       const bars: StrategyBar[] = [
         {
           securityId: 1,
+          securityCode: '000001',
           source: 'tdx',
           period: 1,
           timestamp: new Date('2026-10-30T09:31:00+08:00'),
@@ -110,6 +113,7 @@ describe('period-aggregation.helper', () => {
       for (let i = 0; i < DAILY_EXPECTED_BUCKETS; i++) {
         buckets.set(i, {
           securityId: 1,
+          securityCode: '000001',
           source: 'tdx',
           period: 1,
           timestamp: new Date(i * 60_000),

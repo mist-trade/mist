@@ -62,6 +62,7 @@ function historicalBars(count: number, period: number): StrategyBar[] {
   const start = Date.UTC(2026, 7, 3, 1, 30);
   return Array.from({ length: count }, (_, i) => ({
     securityId: 7,
+    securityCode: '000001',
     source: 'qmt' as const,
     period,
     timestamp: new Date(start + i * period * 60_000),
@@ -233,6 +234,7 @@ describe('RealtimeKernelPool — 跨标的依赖（外部窗口预热与扇出�
   ): readonly StrategyBar[] {
     return closes.map((close, i) => ({
       securityId,
+      securityCode: securityId === 12 ? '880003' : '000001',
       source: 'qmt' as const,
       period,
       timestamp: new Date(startMs + i * period * 60_000),

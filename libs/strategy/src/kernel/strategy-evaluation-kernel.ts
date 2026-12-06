@@ -1,5 +1,5 @@
 import type { ProjectedStrategyBar, StrategyBar } from '@app/market-data';
-import { StrategySeriesImputer } from '@app/market-data';
+import { securityCodesMatch, StrategySeriesImputer } from '@app/market-data';
 import { DECISION_ACTIONS } from '../strategy.constants';
 import type { DecisionResult } from '../decision-flow/decision-flow.types';
 import { DecisionFlowEvaluator } from '../decision-flow/decision-flow-evaluator';
@@ -54,7 +54,6 @@ const VIRTUAL_EXIT_TRACE_NODE_TYPE = 'VIRTUAL_EXIT';
  * 发射侧不感知、不受影响。
  */
 export class StrategyEvaluationKernel {
-  public readonly securityId: number;
   public readonly securityCode: string;
   public readonly publicFrom: Date;
   /** 内核维护的全部声明周期（求值周期 ∪ context 周期），升序 */
@@ -68,10 +67,6 @@ export class StrategyEvaluationKernel {
   private readonly windows = new Map<number, StrategySeriesImputer>();
 
   private readonly externalWindows = new Map<string, ExternalWindowState>();
-  private readonly externalBySecurityId = new Map<
-    number,
-    ExternalWindowState[]
-  >();
   private readonly externalBySecurityCode = new Map<
     string,
     ExternalWindowState[]
@@ -95,8 +90,13 @@ export class StrategyEvaluationKernel {
         'StrategyEvaluationKernel requires at least one plan',
       );
     }
-    this.securityId = config.securityId;
-    this.securityCode = config.securityCode;
+    if (
+      typeof config.securityCode !== 'string' ||
+      config.securityCode.trim().length === 0
+    ) {
+      throw new TypeError('StrategyEvaluationKernel requires securityCode');
+    }
+    this.securityCode = config.securityCode.trim();
     this.publicFrom = config.publicFrom;
     this.plans = config.plans;
 
@@ -168,10 +168,6 @@ export class StrategyEvaluationKernel {
           preWarmActual: 0,
         };
         this.externalWindows.set(key, state);
-        const byId = req.securityId ?? -1;
-        const listId = this.externalBySecurityId.get(byId) ?? [];
-        listId.push(state);
-        this.externalBySecurityId.set(byId, listId);
         const listCode =
           this.externalBySecurityCode.get(req.securityCode) ?? [];
         listCode.push(state);
@@ -224,7 +220,7 @@ export class StrategyEvaluationKernel {
    */
   public async push(bar: StrategyBar): Promise<readonly KernelSignal[]> {
     // 跨标的路由：外部标的的 bar 只落窗不求值；未声明的外部 bar 静默忽略。
-    if (bar.securityId !== this.securityId) {
+    if (!securityCodesMatch(bar.securityCode, this.securityCode)) {
       this.pushExternal(bar);
       return [];
     }
@@ -248,6 +244,7 @@ export class StrategyEvaluationKernel {
     if (isPreWarm) {
       window.append(bar);
       this.trimWindow(bar.period);
+      this.pushExternal(bar);
       this.preWarmActual.set(
         bar.period,
         (this.preWarmActual.get(bar.period) ?? 0) + 1,
@@ -278,6 +275,7 @@ export class StrategyEvaluationKernel {
 
     window.append(bar);
     this.trimWindow(bar.period);
+    this.pushExternal(bar);
     this.cursors.set(bar.period, bar.timestamp.getTime());
     this.publicBarCount += 1;
 
@@ -444,13 +442,20 @@ export class StrategyEvaluationKernel {
   }
 
   private pushExternal(bar: StrategyBar): void {
-    const states =
-      this.externalBySecurityId.get(bar.securityId) ??
-      (bar.securityCode
-        ? this.externalBySecurityCode.get(bar.securityCode)
-        : undefined);
-    if (!states) return;
-    const state = states.find((w) => w.period === bar.period);
+    let state = this.externalBySecurityCode
+      .get(bar.securityCode)
+      ?.find((w) => w.period === bar.period);
+    if (!state) {
+      for (const candidate of this.externalWindows.values()) {
+        if (
+          candidate.period === bar.period &&
+          securityCodesMatch(bar.securityCode, candidate.securityCode)
+        ) {
+          state = candidate;
+          break;
+        }
+      }
+    }
     if (!state) return;
     const ts = bar.timestamp.getTime();
     if (state.cursor !== undefined && ts <= state.cursor) return;
@@ -497,14 +502,15 @@ export class StrategyEvaluationKernel {
       );
     }
     for (const state of this.externalWindows.values()) {
-      attributes.set(
-        contextSeriesKey(state.securityCode, state.period),
-        Object.freeze(state.imputer.read()),
-      );
+      const key = contextSeriesKey(state.securityCode, state.period);
+      const extSeries = state.imputer.read();
+      const existing = attributes.get(key) as readonly unknown[] | undefined;
+      if (!existing || extSeries.length >= existing.length) {
+        attributes.set(key, Object.freeze(extSeries));
+      }
     }
 
     return {
-      securityId: this.securityId,
       securityCode: this.securityCode,
       timestamp,
       period: evalPeriod,

@@ -179,6 +179,7 @@ export class IndicatorService {
 
     return readCanonicalRange(this.canonicalSegmentReader, segments, {
       securityId: foundSecurity.id,
+      securityCode: foundSecurity.code,
       period: query.period,
       startAt: query.startDate,
       endAt: query.endDate,
@@ -218,6 +219,8 @@ export class IndicatorService {
       .limit(params.limit);
 
     const rows = await query.getMany();
-    return rows.map(mapKToStrategyBar);
+    return rows.map((row) =>
+      mapKToStrategyBar(row, { securityCode: params.securityCode }),
+    );
   }
 }

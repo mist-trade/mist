@@ -19,7 +19,7 @@ function makeMockBar(
 ): ProjectedStrategyBar {
   return {
     rawBar: {
-      securityId: 101,
+      securityCode: '600000',
       source: 'tdx',
       period: 5,
       timestamp: time,
@@ -103,7 +103,6 @@ describe('Phase 3: Parity Verification (Legacy DSL vs Decision Flow Tree)', () =
 
       // 2. 新决策流引擎计算
       const context: FactorContext = {
-        securityId: currentBar.rawBar.securityId,
         securityCode: '600000',
         timestamp: currentBar.rawBar.timestamp,
         period: currentBar.rawBar.period,
@@ -187,7 +186,6 @@ describe('Phase 3: Parity Verification (Legacy DSL vs Decision Flow Tree)', () =
 
     // Step A: 评估 barA
     const ctxA: FactorContext = {
-      securityId: 101,
       securityCode: '600000',
       timestamp: barA.rawBar.timestamp,
       period: 5,
@@ -198,7 +196,6 @@ describe('Phase 3: Parity Verification (Legacy DSL vs Decision Flow Tree)', () =
 
     // Step B: 评估 barA + barB
     const ctxB: FactorContext = {
-      securityId: 101,
       securityCode: '600000',
       timestamp: barB.rawBar.timestamp,
       period: 5,

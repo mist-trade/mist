@@ -48,7 +48,6 @@ const SANITIZE_REPLACEMENT = '_';
 const DEFAULT_PROXY_INDEX_SUFFIX = '.SH';
 const INDEX_CODE_000001 = '000001';
 const INDEX_CODE_000001_SH = '000001.SH';
-const PROXY_SECURITY_ID = 0;
 const NS_PER_MS = 1_000_000n;
 const FLOATS_PER_BAR_WATERMARK = 5;
 const FIELD_OFFSET_OPEN = 1;
@@ -519,7 +518,6 @@ async function evaluateBarsCausal(params: {
     const prefixStart = Math.max(0, i + 1 - REGIME_MAX_WINDOW_BARS);
     const prefix = bars.slice(prefixStart, i + 1);
     const context: FactorContext = {
-      securityId: PROXY_SECURITY_ID,
       securityCode: proxyCode,
       timestamp: bar.timestamp,
       period: PERIOD_MINUTES['1d'],

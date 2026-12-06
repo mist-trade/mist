@@ -7,6 +7,7 @@ const ONE_MILLISECOND = 1;
 
 export interface CanonicalSegmentRead {
   readonly securityId: number;
+  readonly securityCode?: string;
   readonly source: DataSource;
   readonly period: number;
   /** Inclusive lower bound, null for unbounded. */
@@ -25,6 +26,7 @@ export interface CanonicalSegmentReader {
 
 export interface CanonicalWindowParams {
   readonly securityId: number;
+  readonly securityCode?: string;
   readonly period: number;
   readonly endAt: Date;
   readonly requiredBars: number;
@@ -32,6 +34,7 @@ export interface CanonicalWindowParams {
 
 export interface CanonicalRangeParams {
   readonly securityId: number;
+  readonly securityCode?: string;
   readonly period: number;
   readonly startAt: Date;
   readonly endAt: Date;
@@ -86,6 +89,7 @@ export async function loadCanonicalWindow(
 
     const bars = await reader.read({
       securityId: params.securityId,
+      ...(params.securityCode ? { securityCode: params.securityCode } : {}),
       source: segment.source,
       period: params.period,
       from: lower,
@@ -125,6 +129,7 @@ export async function readCanonicalPage(
 
     const page = await reader.read({
       securityId: params.securityId,
+      ...(params.securityCode ? { securityCode: params.securityCode } : {}),
       source: segment.source,
       period: params.period,
       from: lower,

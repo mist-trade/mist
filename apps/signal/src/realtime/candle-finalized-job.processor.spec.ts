@@ -916,6 +916,7 @@ describe('CandleFinalizedJobProcessor', () => {
 function makeBar(timestamp: string, close: number): StrategyBar {
   return {
     securityId: 9,
+    securityCode: '000001',
     source: 'tdx',
     period: 1,
     timestamp: new Date(timestamp),

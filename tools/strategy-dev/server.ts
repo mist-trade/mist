@@ -306,7 +306,7 @@ function toStrategyBar(
 function toChanKlines(projectedBars: readonly any[]): readonly ChanK[] {
   return projectedBars.map((p, idx) => ({
     id: idx + 1,
-    symbol: String(p.rawBar.securityId),
+    symbol: p.rawBar.securityCode,
     time: p.rawBar.timestamp,
     open: p.ohlc.effective?.open ?? p.rawBar.open,
     high: p.ohlc.effective?.high ?? p.rawBar.high,
@@ -1182,7 +1182,6 @@ async function runUnifiedSimulationBacktest(options: RunBacktestOptions) {
 
   // 5. 内存 replay port（缺数据/乱序 fail-closed）
   const port = new InMemoryReplayPort({
-    securityId: DEFAULT_DEV_SECURITY_ID,
     securityCode: options.code,
     series: seriesMap,
     ...(externalSeriesMap.size > 0
@@ -1206,7 +1205,6 @@ async function runUnifiedSimulationBacktest(options: RunBacktestOptions) {
     : new Date(lastTimestampMs);
 
   const kernel = new StrategyEvaluationKernel({
-    securityId: DEFAULT_DEV_SECURITY_ID,
     securityCode: options.code,
     publicFrom,
     registry,
@@ -1235,7 +1233,6 @@ async function runUnifiedSimulationBacktest(options: RunBacktestOptions) {
 
   // 7. 多序列合并推流（HistoricalBarSource：k 路归并，onBar/onSignal 仅求值周期与监控信号）
   const replaySource = new HistoricalBarSource(port, {
-    securityId: DEFAULT_DEV_SECURITY_ID,
     securityCode: options.code,
     selection: { kind: 'canonical' },
     evaluationPeriod: options.period,

@@ -355,7 +355,6 @@ describe('ExternalFactorPluginLoader', () => {
       });
 
       const d1 = {
-        securityId: 1,
         securityCode: '000001',
         source: 'tdx' as const,
         period: 1440,

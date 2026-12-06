@@ -8,7 +8,7 @@ describe('StrategySeriesImputer — 阈值冻结 (0/null/NaN)', () => {
   const base = (
     overrides: Partial<StrategyBar> & { timestamp: Date },
   ): StrategyBar => ({
-    securityId: 1,
+    securityCode: '000001',
     source: 'tdx',
     period: 5,
     open: 10,

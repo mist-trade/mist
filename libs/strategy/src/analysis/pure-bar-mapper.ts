@@ -36,7 +36,7 @@ export function toChanKSeries(
     if (!ohlc) continue;
     series.push({
       id: i + 1,
-      symbol: String(b.rawBar.securityId),
+      symbol: b.rawBar.securityCode,
       time: b.rawBar.timestamp,
       open: ohlc.open,
       high: ohlc.high,

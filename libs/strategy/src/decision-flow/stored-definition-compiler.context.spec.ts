@@ -251,12 +251,12 @@ describe('stored definition compiler — external context requirements derivatio
   it('derives external requirements and merges duplicates with max minBars', () => {
     factorPluginRegistry.register(
       extPluginWith('plugin.e1', [
-        { securityCode: '880003', securityId: 12, period: 1440, minBars: 500 },
+        { securityCode: '880003', period: 1440, minBars: 500 },
       ]),
     );
     factorPluginRegistry.register(
       extPluginWith('plugin.e2', [
-        { securityCode: '880003', securityId: 12, period: 1440, minBars: 875 },
+        { securityCode: '880003', period: 1440, minBars: 875 },
         { securityCode: '000300', period: 1440, minBars: 100 },
       ]),
     );
@@ -268,7 +268,7 @@ describe('stored definition compiler — external context requirements derivatio
 
     expect(compiled.externalContextRequirements).toEqual([
       { securityCode: '000300', period: 1440, minBars: 100 },
-      { securityCode: '880003', securityId: 12, period: 1440, minBars: 875 },
+      { securityCode: '880003', period: 1440, minBars: 875 },
     ]);
   });
 

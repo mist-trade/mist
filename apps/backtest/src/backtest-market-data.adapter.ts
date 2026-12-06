@@ -1,15 +1,17 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, isBacktestSource, K } from '@app/shared-data';
-import { isValidDate } from '@app/utils';
+import { isValidDate, normalizeSecurityCode } from '@app/utils';
 import {
   loadCanonicalWindow,
   mapKToStrategyBar,
   readCanonicalPage,
   resolveSegments,
+  SecurityIdentityMap,
   type CanonicalSegmentRead,
   type CanonicalSegmentReader,
   type ReplayDataSelection,
+  type ReplaySecurityTarget,
   type ResolvedSegment,
   type StrategyBar,
   type StrategyHistorySource,
@@ -66,23 +68,34 @@ const REPLAY_BAR_COLUMNS = [
  */
 @Injectable()
 export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
+  private readonly identityMap: SecurityIdentityMap;
+
   private readonly segmentReader: CanonicalSegmentReader = {
     read: (params) => this.readSegment(params),
   };
 
   constructor(
     @InjectRepository(K) private readonly repository: Repository<K>,
-  ) {}
+    @Optional() identityMap?: SecurityIdentityMap,
+  ) {
+    this.identityMap = identityMap ?? new SecurityIdentityMap();
+  }
+
+  public getIdentityMap(): SecurityIdentityMap {
+    return this.identityMap;
+  }
 
   async loadReplayWindow(
     criteria: StrategyReplayWindowCriteria,
   ): Promise<StrategyReplayWindow> {
     assertWindowCriteria(criteria);
+    const { securityId, securityCode } = await this.resolveIdentity(criteria);
 
     if (criteria.selection.kind === CANONICAL_SELECTION_KIND) {
-      const segments = resolveCanonicalSegments(criteria);
+      const segments = resolveCanonicalSegments(criteria, securityCode);
       const bars = await loadCanonicalWindow(this.segmentReader, segments, {
-        securityId: criteria.securityId,
+        securityId,
+        ...(securityCode ? { securityCode } : {}),
         period: criteria.period,
         endAt: criteria.endAt,
         requiredBars: criteria.requiredBars,
@@ -92,7 +105,7 @@ export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
 
     const rows = await this.repository.find({
       where: {
-        securityId: criteria.securityId,
+        securityId,
         source: toDataSource(criteria.selection.source),
         period: criteria.period,
         timestamp: LessThan(criteria.endAt),
@@ -104,9 +117,7 @@ export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
     return {
       bars: rows
         .reverse()
-        .map((row) =>
-          mapKToStrategyBar(row, { securityCode: criteria.securityCode }),
-        ),
+        .map((row) => mapKToStrategyBar(row, { securityCode })),
     };
   }
 
@@ -114,11 +125,13 @@ export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
     criteria: StrategyReplayPageCriteria,
   ): Promise<StrategyReplayPage> {
     assertCriteria(criteria);
+    const { securityId, securityCode } = await this.resolveIdentity(criteria);
 
     if (criteria.selection.kind === CANONICAL_SELECTION_KIND) {
-      const segments = resolveCanonicalSegments(criteria);
+      const segments = resolveCanonicalSegments(criteria, securityCode);
       return readCanonicalPage(this.segmentReader, segments, {
-        securityId: criteria.securityId,
+        securityId,
+        ...(securityCode ? { securityCode } : {}),
         period: criteria.period,
         startAt: criteria.startAt,
         endAt: criteria.endAt,
@@ -136,7 +149,7 @@ export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
       .leftJoin(REPLAY_QMT_EXT_RELATION, REPLAY_QMT_EXT_ALIAS)
       .addSelect([...REPLAY_QMT_EXT_COLUMNS])
       .where(REPLAY_PREDICATE.SECURITY_ID, {
-        securityId: criteria.securityId,
+        securityId,
       })
       .andWhere(REPLAY_PREDICATE.SOURCE, {
         source: criteria.selection.source,
@@ -156,9 +169,7 @@ export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
       .limit(BACKTEST_REPLAY_PAGE_SIZE);
 
     const rows = await query.getMany();
-    const bars = rows.map((row) =>
-      mapKToStrategyBar(row, { securityCode: criteria.securityCode }),
-    );
+    const bars = rows.map((row) => mapKToStrategyBar(row, { securityCode }));
     return {
       bars,
       nextAfterTimestamp:
@@ -166,6 +177,51 @@ export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
           ? new Date(bars[bars.length - 1].timestamp.getTime())
           : null,
     };
+  }
+
+  private async resolveIdentity(criteria: ReplaySecurityTarget): Promise<{
+    readonly securityId: number;
+    readonly securityCode?: string;
+  }> {
+    if ('securityCode' in criteria && criteria.securityCode !== undefined) {
+      const securityCode = criteria.securityCode.trim();
+      const securityId =
+        this.identityMap.findId(securityCode) ??
+        (await this.resolveSecurityId(securityCode));
+      return { securityId, securityCode };
+    }
+    const securityId = criteria.securityId!;
+    return {
+      securityId,
+      securityCode: this.identityMap.findCode(securityId),
+    };
+  }
+
+  private async resolveSecurityId(securityCode: string): Promise<number> {
+    const trimmed = securityCode.trim();
+    const canonical = normalizeSecurityCode(trimmed);
+    const candidates =
+      canonical && canonical !== trimmed ? [trimmed, canonical] : [trimmed];
+    const row = await this.repository
+      .createQueryBuilder(REPLAY_ALIAS)
+      .leftJoin('k.security', 'security')
+      .select('k.securityId', 'securityId')
+      .addSelect('security.code', 'code')
+      .where('security.code IN (:...codes)', { codes: candidates })
+      .limit(1)
+      .getRawOne<{ securityId: number; code?: string }>();
+    if (
+      !row ||
+      typeof row.securityId !== 'number' ||
+      !Number.isSafeInteger(row.securityId) ||
+      row.securityId <= 0
+    ) {
+      throw new Error(
+        `security "${securityCode}" not found for replay market-data query`,
+      );
+    }
+    this.identityMap.register(row.securityId, row.code ?? trimmed);
+    return this.identityMap.requireId(securityCode);
   }
 
   private async readSegment(
@@ -203,26 +259,59 @@ export class BacktestMarketDataAdapter implements StrategyReplayMarketDataPort {
       .limit(params.limit);
 
     const rows = await query.getMany();
-    return rows.map(mapKToStrategyBar);
+    return rows.map((row) =>
+      mapKToStrategyBar(row, { securityCode: params.securityCode }),
+    );
   }
 }
 
 function resolveCanonicalSegments(
   criteria: StrategyReplayWindowCriteria | StrategyReplayPageCriteria,
+  resolvedSecurityCode?: string,
 ): readonly ResolvedSegment[] {
-  if (!criteria.securityCode) {
+  const code = resolvedSecurityCode ?? criteria.securityCode;
+  if (!code) {
     throw new TypeError(
       'canonical replay requires securityCode to resolve the splice policy',
     );
   }
   const policy = CanonicalPolicyLoader.load();
-  return resolveSegments(policy, criteria.securityCode, criteria.period);
+  return resolveSegments(policy, code, criteria.period);
+}
+
+function assertReplayTarget(
+  target: ReplaySecurityTarget,
+  context: 'replay' | 'replay window',
+): void {
+  const hasCode = target.securityCode !== undefined;
+  const hasId = target.securityId !== undefined;
+  if (hasCode === hasId) {
+    throw new TypeError(
+      `${context} criteria must specify exactly one of securityCode or securityId`,
+    );
+  }
+  if (hasCode) {
+    if (
+      typeof target.securityCode !== 'string' ||
+      target.securityCode.trim().length === 0
+    ) {
+      throw new TypeError(`${context} securityCode must be a non-empty string`);
+    }
+    return;
+  }
+  if (
+    typeof target.securityId !== 'number' ||
+    !Number.isSafeInteger(target.securityId) ||
+    target.securityId <= 0
+  ) {
+    throw new TypeError(
+      `${context} securityId must be a positive safe integer`,
+    );
+  }
 }
 
 function assertCriteria(criteria: StrategyReplayPageCriteria): void {
-  if (!Number.isSafeInteger(criteria.securityId) || criteria.securityId <= 0) {
-    throw new TypeError('replay securityId must be a positive safe integer');
-  }
+  assertReplayTarget(criteria, 'replay');
   if (!Number.isSafeInteger(criteria.period) || criteria.period <= 0) {
     throw new TypeError('replay period must be a positive safe integer');
   }
@@ -239,11 +328,7 @@ function assertCriteria(criteria: StrategyReplayPageCriteria): void {
 }
 
 function assertWindowCriteria(criteria: StrategyReplayWindowCriteria): void {
-  if (!Number.isSafeInteger(criteria.securityId) || criteria.securityId <= 0) {
-    throw new TypeError(
-      'replay window securityId must be a positive safe integer',
-    );
-  }
+  assertReplayTarget(criteria, 'replay window');
   if (!Number.isSafeInteger(criteria.period) || criteria.period <= 0) {
     throw new TypeError('replay window period must be a positive safe integer');
   }

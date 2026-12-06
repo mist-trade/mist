@@ -111,6 +111,7 @@ export type {
   StrategyRealtimeSource,
 } from './strategy-bar';
 export type {
+  ReplaySecurityTarget,
   StrategyMarketDataPort,
   StrategyMarketObservation,
   StrategyRealtimeMarketDataPort,
@@ -190,3 +191,8 @@ export type {
   CanonicalSegmentReader,
   CanonicalWindowParams,
 } from './canonical/canonical-series';
+export {
+  SecurityIdentityMap,
+  securityCodesMatch,
+} from './security-identity-map';
+export type { SecurityIdentityEntry } from './security-identity-map';

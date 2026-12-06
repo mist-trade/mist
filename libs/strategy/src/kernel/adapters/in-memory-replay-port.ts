@@ -6,6 +6,7 @@ import type {
   StrategyReplayWindow,
   StrategyReplayWindowCriteria,
 } from '@app/market-data';
+import { securityCodesMatch } from '@app/market-data';
 
 /** 本地/测试 replay port 的缺省分页大小（drive 翻页粒度）。 */
 export const DEFAULT_REPLAY_PAGE_SIZE = 2000;
@@ -25,13 +26,18 @@ export class ReplaySeriesMissingError extends Error {
 }
 
 export interface InMemoryReplayPortOptions {
-  readonly securityId: number;
+  readonly securityId?: number;
   readonly securityCode?: string;
   /** period → 升序 StrategyBar 序列（构造方负责过滤与映射，port 只做窗口/分页） */
   readonly series: ReadonlyMap<number, readonly StrategyBar[]>;
   /** 外部标的（按 securityId → period → 升序 StrategyBar 序列） */
   readonly externalSeries?: ReadonlyMap<
     number,
+    ReadonlyMap<number, readonly StrategyBar[]>
+  >;
+  /** 外部标的（按 securityCode → period → 升序 StrategyBar 序列） */
+  readonly externalSeriesByCode?: ReadonlyMap<
+    string,
     ReadonlyMap<number, readonly StrategyBar[]>
   >;
   readonly pageSize?: number;
@@ -56,18 +62,25 @@ function periodName(period: number): string {
  * 驱动（三链路同构的唯一排序基础）。
  */
 export class InMemoryReplayPort implements StrategyReplayMarketDataPort {
-  private readonly mainSecurityId: number;
+  private readonly mainSecurityId?: number;
+  private readonly mainSecurityCode?: string;
   private readonly series: ReadonlyMap<number, readonly StrategyBar[]>;
   private readonly externalSeries?: ReadonlyMap<
     number,
+    ReadonlyMap<number, readonly StrategyBar[]>
+  >;
+  private readonly externalSeriesByCode?: ReadonlyMap<
+    string,
     ReadonlyMap<number, readonly StrategyBar[]>
   >;
   private readonly pageSize: number;
 
   constructor(options: InMemoryReplayPortOptions) {
     this.mainSecurityId = options.securityId;
+    this.mainSecurityCode = options.securityCode;
     this.series = options.series;
     this.externalSeries = options.externalSeries;
+    this.externalSeriesByCode = options.externalSeriesByCode;
     this.pageSize = options.pageSize ?? DEFAULT_REPLAY_PAGE_SIZE;
 
     const missing: number[] = [];
@@ -112,19 +125,51 @@ export class InMemoryReplayPort implements StrategyReplayMarketDataPort {
   }
 
   private resolveBars(
-    securityId: number,
-    period: number,
+    criteria: Pick<StrategyReplayWindowCriteria, 'period'> &
+      (
+        | { readonly securityCode: string; readonly securityId?: never }
+        | { readonly securityId: number; readonly securityCode?: never }
+      ),
   ): readonly StrategyBar[] {
-    if (securityId !== this.mainSecurityId) {
-      return this.externalSeries?.get(securityId)?.get(period) ?? [];
+    if ('securityCode' in criteria && criteria.securityCode !== undefined) {
+      if (
+        this.mainSecurityCode &&
+        securityCodesMatch(criteria.securityCode, this.mainSecurityCode)
+      ) {
+        return this.series.get(criteria.period) ?? [];
+      }
+      const exact = this.externalSeriesByCode
+        ?.get(criteria.securityCode)
+        ?.get(criteria.period);
+      if (exact) return exact;
+      if (this.externalSeriesByCode) {
+        for (const [code, byPeriod] of this.externalSeriesByCode) {
+          if (securityCodesMatch(code, criteria.securityCode)) {
+            return byPeriod.get(criteria.period) ?? [];
+          }
+        }
+      }
+      if (!this.mainSecurityCode) {
+        return this.series.get(criteria.period) ?? [];
+      }
+      return [];
     }
-    return this.series.get(period) ?? [];
+    if (
+      this.mainSecurityId !== undefined &&
+      criteria.securityId !== this.mainSecurityId
+    ) {
+      return (
+        this.externalSeries?.get(criteria.securityId)?.get(criteria.period) ??
+        []
+      );
+    }
+    return this.series.get(criteria.period) ?? [];
   }
 
   public async loadReplayWindow(
     criteria: StrategyReplayWindowCriteria,
   ): Promise<StrategyReplayWindow> {
-    const bars = this.resolveBars(criteria.securityId, criteria.period);
+    const bars = this.resolveBars(criteria);
     const endMs = criteria.endAt.getTime();
     let windowEnd = bars.length;
     while (windowEnd > 0 && bars[windowEnd - 1].timestamp.getTime() >= endMs) {
@@ -137,7 +182,7 @@ export class InMemoryReplayPort implements StrategyReplayMarketDataPort {
   public async readReplayPage(
     criteria: StrategyReplayPageCriteria,
   ): Promise<StrategyReplayPage> {
-    const bars = this.resolveBars(criteria.securityId, criteria.period);
+    const bars = this.resolveBars(criteria);
     const afterMs = criteria.afterTimestamp?.getTime() ?? null;
     const startMs = criteria.startAt.getTime();
     const endMs = criteria.endAt.getTime();

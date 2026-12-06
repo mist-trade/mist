@@ -88,6 +88,29 @@ describe('source mapping guard', () => {
     expect(bars[0].securityCode).toBe('000001');
   });
 
+  it('rejects uninitialized k.security.code and mismatched relation vs explicit securityCode', () => {
+    const emptyRelationRow = {
+      ...kRow(DataSource.QMT),
+      security: { id: 5, code: '' } as never,
+    } as unknown as K;
+    expect(() =>
+      mapKToStrategyBar(emptyRelationRow, { securityCode: '000001' }),
+    ).toThrow(/non-empty security\.code/);
+
+    const mismatchedRow = {
+      ...kRow(DataSource.QMT),
+      security: { id: 5, code: '000001.SH' } as never,
+    } as unknown as K;
+    expect(() =>
+      mapKToStrategyBar(mismatchedRow, { securityCode: '000001.SZ' }),
+    ).toThrow(/securityCode mismatch/);
+
+    const matchedBar = mapKToStrategyBar(mismatchedRow, {
+      securityCode: '000001',
+    });
+    expect(matchedBar.securityCode).toBe('000001.SH');
+  });
+
   it('propagates explicit securityCode and retains 4 decimals for ETF 520500.SH', () => {
     const etfRow = {
       ...kRow(DataSource.QMT),
@@ -120,6 +143,7 @@ describe('source mapping guard', () => {
 
     const omitted = createCanonicalStrategyBar({
       securityId: 1,
+      securityCode: '000001',
       source: 'tdx',
       period: 1440,
       timestamp: new Date(Date.UTC(2026, 8, 29, 0, 0)),

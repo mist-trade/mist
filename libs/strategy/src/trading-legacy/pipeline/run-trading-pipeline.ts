@@ -9,6 +9,7 @@
  * 实时投递与私仓脚本全部是它的数据适配器。
  */
 import type { StrategyBar } from '@app/market-data';
+import { securityCodesMatch } from '@app/market-data';
 import { formatShanghaiDateString } from '@app/timezone';
 import { availabilityKey } from '../../kernel/availability';
 import { StrategyEvaluationKernel } from '../../kernel/strategy-evaluation-kernel';
@@ -56,7 +57,8 @@ export interface PipelineInput {
   /** 编译后的内核求值计划（compileStoredDefinitionVersion 产物） */
   readonly plans: readonly KernelPlan[];
   readonly registry: FactorPluginRegistry;
-  readonly securityId: number;
+  /** 过渡期可选数字 ID；缺省时由 SecurityIdentityMap 按 securityCode 分配 */
+  readonly securityId?: number;
   readonly securityCode: string;
   /** 相位边界：timestamp < publicFrom 为预热相（不发射） */
   readonly publicFrom: Date;
@@ -156,8 +158,12 @@ export async function runTradingPipeline(
     feeConfig: feeConfigLi,
   });
 
+  const legacySecurityId = assignLegacyTransitionSecurityId(
+    input.securityCode,
+    input.securityId,
+  );
+
   const kernel = new StrategyEvaluationKernel({
-    securityId: input.securityId,
     securityCode: input.securityCode,
     publicFrom: input.publicFrom,
     plans: input.plans,
@@ -177,7 +183,9 @@ export async function runTradingPipeline(
           period,
           timestamp: bar.timestamp,
         }).getTime(),
-        isExternal: bar.securityId !== input.securityId ? 0 : 1,
+        isExternal: securityCodesMatch(bar.securityCode, input.securityCode)
+          ? 1
+          : 0,
       });
     }
   }
@@ -186,6 +194,7 @@ export async function runTradingPipeline(
   if (input.executionMode === NEXT_BAR_EXECUTION_MODE) {
     return runNextBarOpenPipeline({
       input,
+      legacySecurityId,
       kernel,
       engine,
       merged,
@@ -199,6 +208,7 @@ export async function runTradingPipeline(
 
   return runAssumedClosePipeline({
     input,
+    legacySecurityId,
     kernel,
     engine,
     merged,
@@ -207,15 +217,42 @@ export async function runTradingPipeline(
   });
 }
 
+/**
+ * Legacy offline transition helper: assigns a deterministic positive integer
+ * securityId for `trading-legacy` ledger/broker outputs when callers omit `securityId`.
+ * @deprecated Remove with `trading-legacy` retirement in S2-11.
+ */
+function assignLegacyTransitionSecurityId(
+  securityCode: string,
+  explicitSecurityId?: number,
+): number {
+  if (
+    typeof explicitSecurityId === 'number' &&
+    Number.isSafeInteger(explicitSecurityId) &&
+    explicitSecurityId > 0
+  ) {
+    return explicitSecurityId;
+  }
+  const normalized = securityCode.trim().toUpperCase();
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < normalized.length; i += 1) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 1) + 1;
+}
+
 function compareMergedBars(a: MergedBarEntry, b: MergedBarEntry): number {
   const keyDiff = a.availMs - b.availMs;
   if (keyDiff !== 0) return keyDiff;
   if (a.period !== b.period) return a.period - b.period;
   // 外部 Context 标的优先入窗，确保主标的当期求值能读取最新上下文
   if (a.isExternal !== b.isExternal) return a.isExternal - b.isExternal;
-  const idDiff = (a.bar.securityId ?? 0) - (b.bar.securityId ?? 0);
-  if (idDiff !== 0) return idDiff;
-  return (a.bar.securityCode ?? '').localeCompare(b.bar.securityCode ?? '');
+  if (a.bar.securityId !== undefined && b.bar.securityId !== undefined) {
+    const idDiff = a.bar.securityId - b.bar.securityId;
+    if (idDiff !== 0) return idDiff;
+  }
+  return a.bar.securityCode.localeCompare(b.bar.securityCode);
 }
 
 function resolveSignalPeriod(
@@ -233,10 +270,11 @@ function resolveSignalPeriod(
 function buildSignalGroupInput(
   group: SignalGroup<KernelSignal>,
   input: PipelineInput,
+  legacySecurityId: number,
 ): SignalGroupInput {
   const seenKeys = new Map<string, number>();
   return {
-    securityId: input.securityId,
+    securityId: legacySecurityId,
     securityCode: input.securityCode,
     effectiveTime: group.descriptor.effectiveTime,
     tradingDay: group.descriptor.tradingDay,
@@ -263,6 +301,7 @@ function buildSignalGroupInput(
 function renderPipelineReport(
   groupResults: readonly GroupResultEntry[],
   input: PipelineInput,
+  legacySecurityId: number,
 ): string {
   // 交易手册（REQ-FACADE-05）：与线上投递同一渲染器；多组以空行分隔
   return groupResults
@@ -273,7 +312,7 @@ function renderPipelineReport(
       buildTradingManual({
         securityCode: input.securityCode,
         securityName: input.securityName ?? '',
-        securityId: input.securityId,
+        securityId: legacySecurityId,
         effectiveTime: r.group.effectiveTime,
         decision: r.decision,
       }),
@@ -283,13 +322,22 @@ function renderPipelineReport(
 
 async function runAssumedClosePipeline(params: {
   readonly input: PipelineInput;
+  readonly legacySecurityId: number;
   readonly kernel: StrategyEvaluationKernel;
   readonly engine: TradingEngine;
   readonly merged: readonly MergedBarEntry[];
   readonly seedCapitalLi: bigint;
   readonly feeConfigLi?: FeeConfigLi;
 }): Promise<PipelineResult> {
-  const { input, kernel, engine, merged, seedCapitalLi, feeConfigLi } = params;
+  const {
+    input,
+    legacySecurityId,
+    kernel,
+    engine,
+    merged,
+    seedCapitalLi,
+    feeConfigLi,
+  } = params;
   const signals: KernelSignal[] = [];
   for (const { bar } of merged) {
     const emitted = await kernel.push(bar);
@@ -298,7 +346,7 @@ async function runAssumedClosePipeline(params: {
 
   // 分组（REQ-FACADE-03）：与线上扇出同一实现
   const groups = groupSignals(signals, (signal) => ({
-    securityId: input.securityId,
+    securityId: legacySecurityId,
     period: resolveSignalPeriod(signal, input),
     signalTime: signal.signalTime,
   }));
@@ -315,7 +363,7 @@ async function runAssumedClosePipeline(params: {
   );
 
   for (const rawGroup of ordered) {
-    const group = buildSignalGroupInput(rawGroup, input);
+    const group = buildSignalGroupInput(rawGroup, input, legacySecurityId);
     const snapshot = accumulator.snapshot(rawGroup.descriptor.tradingDay);
     const decision = engine.decide(group, snapshot, input.macroRegime);
 
@@ -332,7 +380,7 @@ async function runAssumedClosePipeline(params: {
       const turnoverLi = priceLi * BigInt(instruction.quantity);
       const fill: VirtualFillEvent = {
         idempotencyKey: instruction.idempotencyKey,
-        securityId: input.securityId,
+        securityId: legacySecurityId,
         securityCode: input.securityCode,
         side:
           instruction.action === ORDER_SIDES.BUY
@@ -366,12 +414,13 @@ async function runAssumedClosePipeline(params: {
     signals,
     groups: groupResults,
     fills,
-    report: renderPipelineReport(groupResults, input),
+    report: renderPipelineReport(groupResults, input, legacySecurityId),
   };
 }
 
 async function runNextBarOpenPipeline(params: {
   readonly input: PipelineInput;
+  readonly legacySecurityId: number;
   readonly kernel: StrategyEvaluationKernel;
   readonly engine: TradingEngine;
   readonly merged: readonly MergedBarEntry[];
@@ -383,6 +432,7 @@ async function runNextBarOpenPipeline(params: {
 }): Promise<PipelineResult> {
   const {
     input,
+    legacySecurityId,
     kernel,
     engine,
     merged,
@@ -403,7 +453,8 @@ async function runNextBarOpenPipeline(params: {
   const execDays = new Set<string>();
   let firstExecBar: StrategyBar | undefined;
   for (const entry of merged) {
-    if (entry.bar.securityId !== input.securityId) continue;
+    if (!securityCodesMatch(entry.bar.securityCode, input.securityCode))
+      continue;
     if (entry.period === execPeriod) {
       execDays.add(formatShanghaiDateString(entry.bar.timestamp));
       firstExecBar ??= entry.bar;
@@ -457,7 +508,7 @@ async function runNextBarOpenPipeline(params: {
     pendingSignals.push(...remaining);
 
     const groups = groupSignals(sealed, (signal) => ({
-      securityId: input.securityId,
+      securityId: legacySecurityId,
       period: resolveSignalPeriod(signal, input),
       signalTime: signal.signalTime,
     }));
@@ -476,7 +527,7 @@ async function runNextBarOpenPipeline(params: {
       );
 
     for (const rawGroup of ordered) {
-      const group = buildSignalGroupInput(rawGroup, input);
+      const group = buildSignalGroupInput(rawGroup, input, legacySecurityId);
       const tradingDay = barDayForSnapshot ?? rawGroup.descriptor.tradingDay;
       const snapshot = accumulator.snapshot(tradingDay);
       const decision = engine.decide(group, snapshot, macroRegime);
@@ -539,7 +590,7 @@ async function runNextBarOpenPipeline(params: {
 
         if (submitQty <= 0) continue;
         const order = broker.submitOrder({
-          securityId: input.securityId,
+          securityId: legacySecurityId,
           securityCode: input.securityCode,
           side: instruction.action,
           orderType: ORDER_TYPES.MARKET,
@@ -574,7 +625,7 @@ async function runNextBarOpenPipeline(params: {
   };
 
   for (const { period, bar, availMs } of merged) {
-    const isMainSec = bar.securityId === input.securityId;
+    const isMainSec = securityCodesMatch(bar.securityCode, input.securityCode);
     const barDay = isMainSec ? formatShanghaiDateString(bar.timestamp) : null;
     const isExecutionBar =
       isMainSec &&
@@ -601,7 +652,7 @@ async function runNextBarOpenPipeline(params: {
         const turnoverLi = priceLi * BigInt(filled.filledQuantity);
         const fill: VirtualFillEvent = {
           idempotencyKey: meta?.idempotencyKey ?? `offline-${filled.orderId}`,
-          securityId: input.securityId,
+          securityId: legacySecurityId,
           securityCode: input.securityCode,
           side: filled.side,
           quantity: filled.filledQuantity,
@@ -634,6 +685,6 @@ async function runNextBarOpenPipeline(params: {
     signals,
     groups: groupResults,
     fills,
-    report: renderPipelineReport(groupResults, input),
+    report: renderPipelineReport(groupResults, input, legacySecurityId),
   };
 }

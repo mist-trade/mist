@@ -21,7 +21,7 @@ function makeMockBar(
 ): ProjectedStrategyBar {
   return {
     rawBar: {
-      securityId: 1,
+      securityCode: '000001',
       source: 'tdx',
       period: 5,
       timestamp: time,
@@ -90,7 +90,6 @@ describe('Phase 2: Decision Flow Engine', () => {
       };
 
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 5,
@@ -133,7 +132,6 @@ describe('Phase 2: Decision Flow Engine', () => {
       };
 
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 5,
@@ -174,7 +172,6 @@ describe('Phase 2: Decision Flow Engine', () => {
       };
 
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 5,
@@ -242,7 +239,6 @@ describe('Phase 2: Decision Flow Engine', () => {
       };
 
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 5,
@@ -292,7 +288,6 @@ describe('Phase 2: Decision Flow Engine', () => {
       };
 
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 5,
@@ -330,7 +325,6 @@ describe('Phase 2: Decision Flow Engine', () => {
       };
 
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 5,
@@ -390,7 +384,6 @@ describe('Phase 2: Decision Flow Engine', () => {
       };
 
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 5,
@@ -473,7 +466,6 @@ describe('Phase 2: Decision Flow Engine', () => {
       expect(flow.type).toBe('GUARD');
 
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(baseTime.getTime() + 60000),
         period: 5,
@@ -571,7 +563,6 @@ describe('Phase 2: Decision Flow Engine', () => {
 
       // 1. 测试 HOLDING 状态: 路由走出场分支，发射 SELL 信号
       const holdingContext: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date('2026-11-20T10:00:00Z'),
         period: 5,
@@ -601,7 +592,6 @@ describe('Phase 2: Decision Flow Engine', () => {
 
       // 2. 测试 FLAT 状态: 路由走入场分支，发射 BUY 信号
       const flatContext: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date('2026-11-20T10:00:00Z'),
         period: 5,
@@ -688,7 +678,6 @@ describe('Phase 2: Decision Flow Engine', () => {
       };
 
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date('2026-01-05T02:00:00.000Z'),
         period: 1440,
@@ -742,7 +731,6 @@ describe('Phase 2: Decision Flow Engine', () => {
       await evaluator.evaluate(
         flow,
         {
-          securityId: 1,
           securityCode: '000001',
           timestamp: new Date('2026-01-05T02:00:00.000Z'),
           period: 30,
@@ -842,7 +830,6 @@ describe('Phase 2: Decision Flow Engine', () => {
       });
 
       const ctxBase = (): FactorContext => ({
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date('2026-01-05T02:00:00.000Z'),
         period: 30,
@@ -992,7 +979,6 @@ describe('Phase 2: Decision Flow Engine', () => {
       };
 
       const result = await evaluator.evaluate(flow, {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date('2026-01-05T02:00:00.000Z'),
         period: 30,

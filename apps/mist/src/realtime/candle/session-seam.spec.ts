@@ -33,6 +33,7 @@ function acceptProbe(minuteOfDay: number): boolean {
 
   const bar: StrategyBar = {
     securityId: 1,
+    securityCode: '000001',
     source: 'tdx',
     period: 1,
     timestamp: new Date(bucket.bucketStartMs),

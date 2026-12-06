@@ -17,7 +17,7 @@ function makeMockBar(
 ): ProjectedStrategyBar {
   return {
     rawBar: {
-      securityId: 1,
+      securityCode: '000001',
       source: 'tdx',
       period: 5,
       timestamp: time,
@@ -104,7 +104,6 @@ describe('Phase 1: Factor Plugins & Registry', () => {
 
     it('returns BUY when ROE and debt ratio are safe', async () => {
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 1440,
@@ -125,7 +124,6 @@ describe('Phase 1: Factor Plugins & Registry', () => {
 
     it('returns SELL (veto) when ROE is below threshold or debt ratio is too high', async () => {
       const context: FactorContext = {
-        securityId: 2,
         securityCode: '000002',
         timestamp: new Date(),
         period: 1440,
@@ -146,7 +144,6 @@ describe('Phase 1: Factor Plugins & Registry', () => {
 
     it('returns NEUTRAL when passAction is set to NEUTRAL and criteria pass', async () => {
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 1440,
@@ -168,7 +165,6 @@ describe('Phase 1: Factor Plugins & Registry', () => {
 
     it('returns NEUTRAL when financial data is completely missing', async () => {
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 1440,
@@ -186,7 +182,6 @@ describe('Phase 1: Factor Plugins & Registry', () => {
 
     it('returns BUY when net inflow exceeds threshold', async () => {
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 1440,
@@ -199,7 +194,6 @@ describe('Phase 1: Factor Plugins & Registry', () => {
 
     it('returns SELL when net outflow exceeds threshold', async () => {
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 1440,
@@ -212,7 +206,6 @@ describe('Phase 1: Factor Plugins & Registry', () => {
 
     it('returns BUY based on non-dimensional turnover ratio (minInflowRatio)', async () => {
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 1440,
@@ -233,7 +226,6 @@ describe('Phase 1: Factor Plugins & Registry', () => {
 
     it('returns NEUTRAL if bar count is below minimum required', async () => {
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(),
         period: 5,
@@ -268,7 +260,6 @@ describe('Phase 1: Factor Plugins & Registry', () => {
       ];
 
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(baseTime.getTime() + 60000),
         period: 5,
@@ -302,7 +293,6 @@ describe('Phase 1: Factor Plugins & Registry', () => {
       ];
 
       const context: FactorContext = {
-        securityId: 1,
         securityCode: '000001',
         timestamp: baseTime,
         period: 5,

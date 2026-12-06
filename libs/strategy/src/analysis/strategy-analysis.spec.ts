@@ -107,7 +107,7 @@ function buildBars(count: number): StrategyBar[] {
   return Array.from({ length: count }, (_, index) => {
     const close = 100 + Math.sin(index / 3) * 5 + index * 0.37;
     return {
-      securityId: 1,
+      securityCode: '000001',
       source: 'tdx',
       period: 1,
       timestamp: new Date(Date.UTC(2026, 0, 1, 0, index)),

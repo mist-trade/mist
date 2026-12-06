@@ -42,6 +42,7 @@ describe('SignalStrategyMarketDataAdapter', () => {
       outcome: 'sealed',
       bar: {
         securityId: 9,
+        securityCode: '000001',
         source: 'tdx',
         period: 1,
         timestamp: new Date('2026-08-04T01:30:00.000Z'),
@@ -58,6 +59,7 @@ describe('SignalStrategyMarketDataAdapter', () => {
       'mist:realtime:v1:day:20260804:tdx:9:candle:1m:closed',
       String(Date.parse('2026-08-04T01:30:00.000Z')),
     );
+    expect(adapter.getIdentityMap().requireCode(9)).toBe('000001');
   });
 
   it('hydrates one canonical-history + current-day window with the anchor excluded', async () => {
@@ -327,7 +329,7 @@ function repository(options: { rows?: K[]; code?: string }): Repository<K> {
 
 function historicalK(timestamp: string): K {
   return Object.assign(new K(), {
-    security: Object.assign(new Security(), { id: 9 }),
+    security: Object.assign(new Security(), { id: 9, code: '000001' }),
     source: DataSource.TDX,
     period: Period.ONE_MIN,
     timestamp: new Date(timestamp),

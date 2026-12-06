@@ -41,8 +41,7 @@ export interface FactorOpinion {
 }
 
 export interface FactorContext {
-  /** 标的唯一ID与代码 */
-  readonly securityId: number;
+  /** 归一化标的唯一代码（如 '000001.SH', '510300.SH'） */
   readonly securityCode: string;
 
   /** 当前评估基准时间戳（撮合时间点） */
@@ -116,7 +115,6 @@ export interface FactorPluginMetadata {
     params?: Record<string, unknown>,
   ): readonly {
     securityCode: string;
-    securityId?: number;
     period: number;
     minBars: number;
   }[];

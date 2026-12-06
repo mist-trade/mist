@@ -104,6 +104,7 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
         const close = Math.round(price * 100) / 100;
         bars.push({
           securityId: 9,
+          securityCode: '600000.SH',
           source: 'tdx',
           period: 1,
           timestamp: new Date(baseTime + (startOffset + i) * 60_000),
@@ -180,7 +181,6 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
       // Lane A：历史回放（回测）— 预热段 + 单页公开区间
       const laneA: ComparableSimulationSignal[] = [];
       const kernelA = new StrategyEvaluationKernel({
-        securityId: 9,
         securityCode: '600000.SH',
         publicFrom,
         plans: [
@@ -264,7 +264,6 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
 
       // Lane C：本地会话（单步推演）— 内核 + 帧缓存壳
       const session = new StrategySimulationSession(allBars, {
-        securityId: 9,
         securityCode: '600000.SH',
         period: 1,
         startDate: publicFrom,
@@ -305,6 +304,7 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
             Math.round((10 + Math.sin((startSlot + i) / 3) * 0.4) * 100) / 100;
           return {
             securityId: 9,
+            securityCode: '600000.SH',
             source: 'tdx' as const,
             period: 30,
             timestamp: new Date(base + (startSlot + i) * 30 * 60_000),
@@ -325,6 +325,7 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
             Math.round((10 + Math.sin((startSlot + i) / 3) * 0.4) * 100) / 100;
           return {
             securityId: 9,
+            securityCode: '600000.SH',
             source: 'tdx' as const,
             period: 5,
             timestamp: new Date(base + (startSlot + i) * 5 * 60_000),
@@ -432,7 +433,6 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
           isBuy: boolean;
         }[] = [];
         const kernelA = new StrategyEvaluationKernel({
-          securityId: 9,
           securityCode: '600000.SH',
           publicFrom,
           plans: kernelPlan,
@@ -521,7 +521,6 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
 
         // Lane C：本地会话（合并流 + 求值周期配置）
         const session = new StrategySimulationSession(merged, {
-          securityId: 9,
           securityCode: '600000.SH',
           period: 30,
           startDate: publicFrom,

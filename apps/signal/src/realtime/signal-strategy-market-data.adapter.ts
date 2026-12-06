@@ -6,6 +6,7 @@ import {
   mapKToStrategyBar,
   loadCanonicalWindow,
   resolveSegments,
+  SecurityIdentityMap,
   type StrategyBar,
   type StrategyMarketObservation,
   type StrategyRealtimeMarketDataPort,
@@ -63,6 +64,10 @@ export class SignalStrategyMarketDataAdapter
     private readonly redis: SignalRealtimeRedisService,
   ) {}
 
+  public getIdentityMap(): SecurityIdentityMap {
+    return this.identityMap;
+  }
+
   async resolveRealtimeObservation(
     trigger: StrategyTrigger,
   ): Promise<StrategyMarketObservation> {
@@ -85,9 +90,10 @@ export class SignalStrategyMarketDataAdapter
       throw new Error('sealed realtime candle record is missing');
     }
     const record = decodeRealtimeClosedCandleRecordV1(parseJson(raw));
+    const securityCode = await this.resolveSecurityCode(trigger.securityId);
     return Object.freeze({
       outcome: 'sealed',
-      bar: mapClosedRecord(trigger, record),
+      bar: mapClosedRecord(trigger, record, securityCode),
     });
   }
 
@@ -100,15 +106,30 @@ export class SignalStrategyMarketDataAdapter
     criteria: StrategyRealtimeWindowCriteria,
   ): Promise<StrategyRealtimeWindow> {
     assertCriteria(criteria);
+    if (criteria.securityCode) {
+      this.identityMap.register(criteria.securityId, criteria.securityCode);
+    }
+    const securityCode =
+      criteria.securityCode ??
+      (await this.resolveSecurityCode(criteria.securityId));
     const hydrationBarLimit = criteria.requiredBars;
     const tradingDay = shanghaiTradingDay(criteria.anchorAt);
     const dayStart = shanghaiDayStart(tradingDay);
-    const redisBars = await this.loadCurrentDayBars(criteria, tradingDay);
+    const redisBars = await this.loadCurrentDayBars(
+      criteria,
+      tradingDay,
+      securityCode,
+    );
     const historicalNeeded = Math.max(0, hydrationBarLimit - redisBars.length);
     const historical =
       historicalNeeded === 0
         ? []
-        : await this.loadCanonicalHistory(criteria, historicalNeeded, dayStart);
+        : await this.loadCanonicalHistory(
+            criteria,
+            historicalNeeded,
+            dayStart,
+            securityCode,
+          );
     const bars = [...historical, ...redisBars];
     return Object.freeze({
       bars: Object.freeze(bars.slice(-hydrationBarLimit)),
@@ -119,15 +140,14 @@ export class SignalStrategyMarketDataAdapter
     criteria: StrategyRealtimeWindowCriteria,
     requiredBars: number,
     dayStart: Date,
+    securityCode: string,
   ): Promise<readonly StrategyBar[]> {
-    const securityCode =
-      criteria.securityCode ??
-      (await this.resolveSecurityCode(criteria.securityId));
     const policy = CanonicalPolicyLoader.load();
     // policy 未覆盖该周期 → resolveSegments 抛 CanonicalDataError（显式失败）
     const segments = resolveSegments(policy, securityCode, criteria.period);
     return loadCanonicalWindow(this.canonicalSegmentReader, segments, {
       securityId: criteria.securityId,
+      securityCode,
       period: criteria.period,
       endAt: dayStart,
       requiredBars,
@@ -141,6 +161,9 @@ export class SignalStrategyMarketDataAdapter
   private async readCanonicalSegment(
     params: CanonicalSegmentRead,
   ): Promise<readonly StrategyBar[]> {
+    const securityCode =
+      params.securityCode ??
+      (await this.resolveSecurityCode(params.securityId));
     const query = this.kRepository
       .createQueryBuilder(CANONICAL_K_ALIAS)
       .select([...CANONICAL_K_COLUMNS])
@@ -163,11 +186,11 @@ export class SignalStrategyMarketDataAdapter
       .orderBy('k.timestamp', params.order === 'asc' ? 'ASC' : 'DESC')
       .limit(params.limit);
     const rows = await query.getMany();
-    return rows.map(mapKToStrategyBar);
+    return rows.map((row) => mapKToStrategyBar(row, { securityCode }));
   }
 
   private async resolveSecurityCode(securityId: number): Promise<string> {
-    const cached = this.securityCodeCache.get(securityId);
+    const cached = this.identityMap.findCode(securityId);
     if (cached) return cached;
     const row = await this.kRepository
       .createQueryBuilder('k')
@@ -179,15 +202,16 @@ export class SignalStrategyMarketDataAdapter
     if (!row?.code) {
       throw new Error(`security ${securityId} not found for canonical policy`);
     }
-    this.securityCodeCache.set(securityId, row.code);
-    return row.code;
+    this.identityMap.register(securityId, row.code);
+    return this.identityMap.requireCode(securityId);
   }
 
-  private readonly securityCodeCache = new Map<number, string>();
+  private readonly identityMap = new SecurityIdentityMap();
 
   private async loadCurrentDayBars(
     criteria: StrategyRealtimeWindowCriteria,
     tradingDay: string,
+    securityCode: string,
   ): Promise<readonly StrategyBar[]> {
     const values = await this.redis.client.hgetall(
       closedCandleKey(tradingDay, criteria.source, criteria.securityId),
@@ -209,6 +233,7 @@ export class SignalStrategyMarketDataAdapter
         return mapClosedRecord(
           trigger,
           decodeRealtimeClosedCandleRecordV1(parseJson(raw)),
+          securityCode,
         );
       })
       .filter(
@@ -233,9 +258,11 @@ export class SignalStrategyMarketDataAdapter
 function mapClosedRecord(
   trigger: StrategyTrigger,
   record: RealtimeClosedCandleRecordV1,
+  securityCode: string,
 ): StrategyBar {
   return createCanonicalStrategyBar({
     securityId: trigger.securityId,
+    securityCode,
     source: trigger.source,
     period: 1,
     timestamp: trigger.timestamp,

@@ -8,7 +8,7 @@ function makeBar(
   // 2026-08-03 09:30 CST = 01:30Z
   const baseMs = Date.UTC(2026, 7, 3, 1, 30);
   return {
-    securityId: 1,
+    securityCode: '000001',
     source: 'tdx',
     period: 1,
     timestamp: new Date(baseMs + minuteOffset * 60_000),

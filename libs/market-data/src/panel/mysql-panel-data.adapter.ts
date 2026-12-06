@@ -6,6 +6,7 @@ import {
   createCanonicalStrategyBar,
   resolveSuspendFlag,
 } from '../k-strategy-bar-mapper';
+import { SecurityIdentityMap } from '../security-identity-map';
 import type {
   StrategyBar,
   StrategyHistorySource,
@@ -89,14 +90,17 @@ export type MySqlPanelAdapterOptions =
   | {
       readonly executor: PanelMysqlQueryExecutor;
       readonly cache?: PanelFeatureCache;
+      readonly identityMap?: SecurityIdentityMap;
     }
   | {
       readonly pool: MysqlPoolLike;
       readonly cache?: PanelFeatureCache;
+      readonly identityMap?: SecurityIdentityMap;
     }
   | {
       readonly connection: MySqlPanelConnectionConfig;
       readonly cache?: PanelFeatureCache;
+      readonly identityMap?: SecurityIdentityMap;
     };
 
 interface MatchedSecurity {
@@ -229,6 +233,7 @@ function parseQuantityInput(raw: unknown): string | null {
 export class MySqlPanelDataAdapter implements PanelDataPort {
   private readonly executor: PanelMysqlQueryExecutor;
   private readonly cache: PanelFeatureCache;
+  private readonly identityMap: SecurityIdentityMap;
 
   constructor(options: MySqlPanelAdapterOptions) {
     if ('executor' in options) {
@@ -241,6 +246,11 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
       );
     }
     this.cache = options.cache ?? new PanelFeatureCache();
+    this.identityMap = options.identityMap ?? new SecurityIdentityMap();
+  }
+
+  public getIdentityMap(): SecurityIdentityMap {
+    return this.identityMap;
   }
 
   async loadDailyPanel(query: DailyPanelQuery): Promise<PanelFrame> {
@@ -437,6 +447,7 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
       if (!sec) {
         continue;
       }
+      const securityCode = this.identityMap.requireCode(securityId);
 
       const dedupKey = `${securityId}${WATERMARK_SEP}${tsMs}`;
       if (seenKeys.has(dedupKey)) {
@@ -449,7 +460,7 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
       );
       const bar = createCanonicalStrategyBar({
         securityId,
-        securityCode: sec.requestedCode,
+        securityCode,
         source,
         period,
         timestamp: new Date(tsMs),
@@ -463,10 +474,10 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
         ...(suspendFlag !== undefined ? { isSuspended: suspendFlag } : {}),
       });
 
-      let list = barsByCode.get(sec.requestedCode);
+      let list = barsByCode.get(securityCode);
       if (!list) {
         list = [];
-        barsByCode.set(sec.requestedCode, list);
+        barsByCode.set(securityCode, list);
       }
       list.push(bar);
     }
@@ -615,6 +626,7 @@ export class MySqlPanelDataAdapter implements PanelDataPort {
     for (const entry of entries) {
       const securityId = idByCanonical.get(entry.canonicalCode);
       if (securityId !== undefined) {
+        this.identityMap.register(securityId, entry.requestedCode);
         const dbMeta = dbMetaByCanonical.get(entry.canonicalCode);
         matched.push({
           securityId,

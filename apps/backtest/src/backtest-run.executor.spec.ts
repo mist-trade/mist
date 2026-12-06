@@ -544,6 +544,7 @@ function strategyBar(timestamp: string, period = 1): StrategyBar {
   const close = 10.5;
   return {
     securityId: 9,
+    securityCode: '600000.SH',
     source: 'tdx',
     period,
     timestamp: new Date(timestamp),
@@ -604,6 +605,7 @@ describe('BacktestRunExecutor 统一内核回放', () => {
   function chanBspBars(): StrategyBar[] {
     return createChanFullOutputFixture().map((k, index) => ({
       securityId: 9,
+      securityCode: '600000.SH',
       source: 'tdx',
       period: 30,
       timestamp: new Date(k.time),

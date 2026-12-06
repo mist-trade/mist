@@ -68,7 +68,6 @@ it('chan T+1 一致性：确认 bar 收盘出信号，同 bar 不成交，次根
   }) as never);
 
   const kernel = new StrategyEvaluationKernel({
-    securityId: 1,
     securityCode: '000001',
     publicFrom: new Date(-8640000000000000),
     registry,

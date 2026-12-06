@@ -12,16 +12,22 @@ export type ReplayDataSelection =
   | { readonly kind: 'canonical' }
   | { readonly kind: 'provider'; readonly source: StrategyHistorySource };
 
-export interface StrategyReplayPageCriteria {
-  readonly securityId: number;
-  /** Required for canonical selection (policy overrides are keyed by code). */
-  readonly securityCode?: string;
+/**
+ * Mutually exclusive security selector for historical replay queries:
+ * - `securityCode`: canonical and code-keyed replay paths (mapped at DB adapter boundary);
+ * - `securityId`: legacy numeric-ID persistence edge (`provider` replay only).
+ */
+export type ReplaySecurityTarget =
+  | { readonly securityCode: string; readonly securityId?: never }
+  | { readonly securityId: number; readonly securityCode?: never };
+
+export type StrategyReplayPageCriteria = ReplaySecurityTarget & {
   readonly selection: ReplayDataSelection;
   readonly period: number;
   readonly startAt: Date;
   readonly endAt: Date;
   readonly afterTimestamp?: Date;
-}
+};
 
 export interface StrategyReplayPage {
   readonly bars: readonly StrategyBar[];
@@ -69,16 +75,13 @@ export type StrategyMarketObservation =
       readonly timestamp: Date;
     };
 
-export interface StrategyReplayWindowCriteria {
-  readonly securityId: number;
-  /** Required for canonical selection (policy overrides are keyed by code). */
-  readonly securityCode?: string;
+export type StrategyReplayWindowCriteria = ReplaySecurityTarget & {
   readonly selection: ReplayDataSelection;
   readonly period: number;
   /** Exclusive upper bound: only bars strictly before this timestamp are returned. */
   readonly endAt: Date;
   readonly requiredBars: number;
-}
+};
 
 export interface StrategyReplayWindow {
   readonly bars: readonly StrategyBar[];

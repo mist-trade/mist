@@ -144,6 +144,11 @@ function toCandidate(
     ) ?? plans[0];
   const signalKind: 'entry' | 'exit' =
     plan.signalKind ?? (signal.signalKind === 'exit' ? 'exit' : 'entry');
+  if (bar.securityId === undefined) {
+    throw new TypeError(
+      `realtime candidate requires bar.securityId (securityCode=${bar.securityCode})`,
+    );
+  }
   return Object.freeze({
     definitionId: signal.definitionId,
     versionId: signal.versionId,

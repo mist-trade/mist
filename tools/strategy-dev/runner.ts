@@ -94,19 +94,17 @@ function resolvePeriod(rawPeriod: any, fallback = 30): number {
 function toStrategyBar(
   rawK: any,
   period: number,
-  securityId = 1,
   source: StrategyMarketSource = 'tdx',
   securityCode?: string,
 ): StrategyBar {
   const resolvedSecurityCode =
     securityCode ||
     (typeof rawK.symbol === 'string' && rawK.symbol.trim()
-      ? rawK.symbol
-      : undefined);
+      ? rawK.symbol.trim()
+      : '000001');
   const priceOptions = { securityCode: resolvedSecurityCode };
   return Object.freeze({
-    securityId,
-    ...(resolvedSecurityCode ? { securityCode: resolvedSecurityCode } : {}),
+    securityCode: resolvedSecurityCode,
     source,
     period,
     timestamp: new Date(rawK.time || rawK.timestamp),
@@ -190,7 +188,7 @@ async function runStrategyDev(): Promise<void> {
     (p) => p < periodNum,
   );
   const bars = klines.map((k) =>
-    toStrategyBar(k, periodNum, undefined, undefined, securityCode),
+    toStrategyBar(k, periodNum, undefined, securityCode),
   );
   const seriesMap = new Map<number, StrategyBar[]>([[periodNum, bars]]);
   const activeSurveillance: number[] = [];
@@ -205,7 +203,7 @@ async function runStrategyDev(): Promise<void> {
         seriesMap.set(
           survPeriod,
           survKlines.map((k) =>
-            toStrategyBar(k, survPeriod, undefined, undefined, securityCode),
+            toStrategyBar(k, survPeriod, undefined, securityCode),
           ),
         );
         activeSurveillance.push(survPeriod);
@@ -214,10 +212,9 @@ async function runStrategyDev(): Promise<void> {
       // 无次级监控行情数据时跳过
     }
   }
-  const externalSeriesMap = new Map<number, Map<number, StrategyBar[]>>();
+  const externalSeriesByCode = new Map<string, Map<number, StrategyBar[]>>();
   const resolvedExternalReqs = compiled.externalContextRequirements.map(
-    (req, idx) => {
-      const extSecurityId = req.securityId ?? -(idx + 1);
+    (req) => {
       try {
         const extKlines = loadCanonicalKlines({
           code: req.securityCode,
@@ -226,25 +223,19 @@ async function runStrategyDev(): Promise<void> {
         });
         if (extKlines.length > 0) {
           const extBars = extKlines.map((k) =>
-            toStrategyBar(
-              k,
-              req.period,
-              extSecurityId,
-              undefined,
-              req.securityCode,
-            ),
+            toStrategyBar(k, req.period, undefined, req.securityCode),
           );
-          let byPeriod = externalSeriesMap.get(extSecurityId);
+          let byPeriod = externalSeriesByCode.get(req.securityCode);
           if (!byPeriod) {
             byPeriod = new Map<number, StrategyBar[]>();
-            externalSeriesMap.set(extSecurityId, byPeriod);
+            externalSeriesByCode.set(req.securityCode, byPeriod);
           }
           byPeriod.set(req.period, extBars);
         }
       } catch {
         // 无外部行情数据时交由内核 fail-closed 护栏处理
       }
-      return { ...req, securityId: extSecurityId };
+      return req;
     },
   );
   for (const reqPeriodStr of Object.keys(compiled.contextRequirements)) {
@@ -260,7 +251,7 @@ async function runStrategyDev(): Promise<void> {
           seriesMap.set(
             ctxPeriod,
             ctxKlines.map((k) =>
-              toStrategyBar(k, ctxPeriod, undefined, undefined, securityCode),
+              toStrategyBar(k, ctxPeriod, undefined, securityCode),
             ),
           );
         }
@@ -271,9 +262,7 @@ async function runStrategyDev(): Promise<void> {
   }
 
   const RUNNER_VIRTUAL_EXIT_MODE = 'assumed_close';
-  const RUNNER_SECURITY_ID = 1;
   const kernel = new StrategyEvaluationKernel({
-    securityId: RUNNER_SECURITY_ID,
     securityCode,
     publicFrom: new Date(-8640000000000000), // 全时序流式推演，无静默截断
     registry,
@@ -302,16 +291,13 @@ async function runStrategyDev(): Promise<void> {
 
   // 3. 逐 Bar 推流驱动内核求值 (生产同构管线，无未来函数泄漏)
   const port = new InMemoryReplayPort({
-    securityId: RUNNER_SECURITY_ID,
     securityCode,
     series: seriesMap,
-    ...(externalSeriesMap.size > 0
-      ? { externalSeries: externalSeriesMap }
-      : {}),
+    ...(externalSeriesByCode.size > 0 ? { externalSeriesByCode } : {}),
   });
   const endAt = bars.length > 0 ? bars[bars.length - 1]!.timestamp : new Date();
   const source = new HistoricalBarSource(port, {
-    securityId: RUNNER_SECURITY_ID,
+    securityCode,
     selection: { kind: 'canonical' },
     evaluationPeriod: periodNum,
     contextPeriods: compiled.contextRequirements,

@@ -47,7 +47,7 @@ class CustomAlphaFactorPlugin implements FactorPlugin {
 
 function makeStrategyBar(time: Date, close = 10, period = 30): StrategyBar {
   return {
-    securityId: 1,
+    securityCode: '000001',
     source: 'qmt',
     period,
     timestamp: time,
@@ -96,7 +96,6 @@ describe('策略推演纯透传专项测试 (Strategy Simulation Pass-Through Sp
     const evaluator = new DecisionFlowEvaluator({ registry });
     const flow = createFlow('plugin.alpha.custom-left-buy', 'BUY');
     const result = await evaluator.evaluate(flow, {
-      securityId: 1,
       securityCode: '000001',
       timestamp: new Date('2026-08-26T10:00:00.000Z'),
       period: 30,
@@ -121,7 +120,6 @@ describe('策略推演纯透传专项测试 (Strategy Simulation Pass-Through Sp
 
     const publicFrom = new Date('2026-08-26T09:30:00.000Z');
     const kernel = new StrategyEvaluationKernel({
-      securityId: 1,
       securityCode: '000001',
       publicFrom,
       plans: [
@@ -262,7 +260,6 @@ describe('策略推演纯透传专项测试 (Strategy Simulation Pass-Through Sp
 
     const opinion = await plugin.evaluate(
       {
-        securityId: 1,
         securityCode: '000001',
         timestamp: new Date(startTime + (prices.length - 1) * 30 * 60 * 1000),
         period: 30,
@@ -311,6 +308,7 @@ describe('StrategySimulationSession — 跨标的 bar 因果归并（任务3）'
   ): readonly StrategyBar[] {
     return closes.map((close, i) => ({
       securityId,
+      securityCode: securityId === 12 ? '880003' : '000001',
       source: 'qmt' as const,
       period: 1440,
       timestamp: new Date(Date.UTC(2026, 0, startDay + i, 16, 0, 0)),
@@ -337,7 +335,6 @@ describe('StrategySimulationSession — 跨标的 bar 因果归并（任务3）'
     ];
     const session = new StrategySimulationSession(allBars, {
       securityCode: '000001',
-      securityId: 1,
       period: 1440,
       windowBudget: 5,
       flow: {
@@ -355,7 +352,7 @@ describe('StrategySimulationSession — 跨标的 bar 因果归并（任务3）'
         },
       },
       externalContextRequirements: [
-        { securityCode: '880003', securityId: 12, period: 1440, minBars: 3 },
+        { securityCode: '880003', period: 1440, minBars: 3 },
       ],
       externalBars: dayBars(12, externalCloses, 5),
       registry,
@@ -431,7 +428,6 @@ describe('StrategySimulationSession — 跨标的 bar 因果归并（任务3）'
     ];
 
     const session = new StrategySimulationSession(targetBars, {
-      securityId: 1,
       securityCode: '000001',
       period: 30,
       startDate: new Date('2026-01-06T01:30:00.000Z'), // 09:30 上海（早于 jan6Daily 15:01 可用时刻，但晚于 jan6Daily 00:00 裸时间戳）
@@ -451,7 +447,7 @@ describe('StrategySimulationSession — 跨标的 bar 因果归并（任务3）'
         },
       },
       externalContextRequirements: [
-        { securityCode: '880003', securityId: 12, period: 1440, minBars: 1 },
+        { securityCode: '880003', period: 1440, minBars: 1 },
       ],
       externalBars: [jan5Daily, jan6Daily],
       registry,

@@ -76,7 +76,7 @@ function computeHighLowRange(ordered: readonly StrategyBar[]): {
 }
 
 export function reduceSlot(
-  securityId: number,
+  securityId: number | undefined,
   source: StrategyBar['source'],
   period: number,
   slotStartMs: number,
@@ -97,7 +97,7 @@ export function reduceSlot(
     if (ts < slotEndMs) regularPresent += 1;
   }
   return Object.freeze({
-    securityId,
+    ...(securityId !== undefined ? { securityId } : {}),
     securityCode: securityCode ?? first.securityCode,
     source,
     period,
@@ -113,7 +113,7 @@ export function reduceSlot(
 }
 
 export function reduceDaily(
-  securityId: number,
+  securityId: number | undefined,
   source: StrategyBar['source'],
   tradingDayMs: number,
   buckets: Map<number, StrategyBar>,
@@ -127,7 +127,7 @@ export function reduceDaily(
   const last = ordered.at(-1)!;
   const { high, low } = computeHighLowRange(ordered);
   return Object.freeze({
-    securityId,
+    ...(securityId !== undefined ? { securityId } : {}),
     securityCode: securityCode ?? first.securityCode,
     source,
     period: 1440,

@@ -4,6 +4,7 @@ import type {
   StrategyReplayPageCriteria,
   StrategyReplayWindowCriteria,
 } from '@app/market-data';
+import { securityCodesMatch } from '@app/market-data';
 import { HistoricalBarSource, StrategyEvaluationKernel } from './index';
 import type { VirtualExitPolicyPort } from '../virtual-exit';
 import { InMemoryFactorPluginRegistry } from '../factor/factor-plugin-registry';
@@ -144,11 +145,18 @@ describe('HistoricalBarSource (surveillancePeriods & externalContextRequirements
     );
 
     const allBars = [extPre, extPub, mainD0, surv5m, mainD1];
+    const matchesTarget = (
+      bar: StrategyBar,
+      criteria: StrategyReplayWindowCriteria | StrategyReplayPageCriteria,
+    ) =>
+      'securityCode' in criteria && criteria.securityCode !== undefined
+        ? securityCodesMatch(bar.securityCode, criteria.securityCode)
+        : bar.securityId === criteria.securityId;
     const port: StrategyReplayMarketDataPort = {
       loadReplayWindow: async (criteria: StrategyReplayWindowCriteria) => ({
         bars: allBars.filter(
           (b) =>
-            b.securityId === criteria.securityId &&
+            matchesTarget(b, criteria) &&
             b.period === criteria.period &&
             b.timestamp < criteria.endAt,
         ),
@@ -156,7 +164,7 @@ describe('HistoricalBarSource (surveillancePeriods & externalContextRequirements
       readReplayPage: async (criteria: StrategyReplayPageCriteria) => ({
         bars: allBars.filter(
           (b) =>
-            b.securityId === criteria.securityId &&
+            matchesTarget(b, criteria) &&
             b.period === criteria.period &&
             b.timestamp >= criteria.startAt &&
             b.timestamp <= criteria.endAt,
@@ -167,7 +175,6 @@ describe('HistoricalBarSource (surveillancePeriods & externalContextRequirements
 
     const publicFrom = new Date('2026-01-04T00:00:00.000Z');
     const kernel = new StrategyEvaluationKernel({
-      securityId: MAIN_ID,
       securityCode: '000001',
       publicFrom,
       registry,
@@ -196,7 +203,6 @@ describe('HistoricalBarSource (surveillancePeriods & externalContextRequirements
     });
 
     const source = new HistoricalBarSource(port, {
-      securityId: MAIN_ID,
       securityCode: '000001',
       selection: { kind: 'canonical' },
       evaluationPeriod: 1440,

@@ -563,13 +563,10 @@ export function deriveExternalContextRequirements(
           `factor plugin ${pluginId} declared an invalid external context requirement: ${securityCode}@${String(req.period)} x${String(req.minBars)}`,
         );
       }
-      const securityId = Number.isSafeInteger(req.securityId)
-        ? req.securityId
-        : undefined;
       const key = `${securityCode}|${period}`;
       const existing = merged.get(key);
       if (!existing || minBars > existing.minBars) {
-        merged.set(key, { securityCode, securityId, period, minBars });
+        merged.set(key, { securityCode, period, minBars });
       }
     }
   }

@@ -44,12 +44,15 @@ function detectKEntity(bars: readonly (K | StrategyBar)[]): boolean {
 
 function mapKToStrategyBarInternal(k: K): StrategyBar | null {
   try {
-    const securityId =
+    const rawSecurityId =
       (k.security as unknown as { id?: number } | undefined)?.id ??
       (k as unknown as { securityId?: number }).securityId;
-    if (!Number.isSafeInteger(securityId) || (securityId as number) <= 0) {
-      return null;
-    }
+    const securityId =
+      typeof rawSecurityId === 'number' &&
+      Number.isSafeInteger(rawSecurityId) &&
+      rawSecurityId > 0
+        ? rawSecurityId
+        : undefined;
     const source = mapSource(k.source as unknown as string);
     if (!source) return null;
     const period =
@@ -64,9 +67,13 @@ function mapKToStrategyBarInternal(k: K): StrategyBar | null {
       : null;
     if (!timestamp) return null;
 
-    const securityCode = (
-      k.security as unknown as { code?: string } | undefined
-    )?.code;
+    const rawCode = (k.security as unknown as { code?: string } | undefined)
+      ?.code;
+    const securityCode =
+      typeof rawCode === 'string' && rawCode.trim().length > 0
+        ? rawCode.trim()
+        : null;
+    if (!securityCode) return null;
 
     // Open/High/Low/Close: K entity stores as string "10.00" / "0.5010", TypeORM returns string
     // Convert via KPriceProjector: string must be DECIMAL(20,4) canonical, number must be finite
@@ -103,8 +110,8 @@ function mapKToStrategyBarInternal(k: K): StrategyBar | null {
     const isSuspended = resolveSuspendFlag(k.kExtensionQmt?.suspendFlag);
 
     return Object.freeze({
-      securityId: securityId as number,
-      ...(securityCode ? { securityCode } : {}),
+      ...(securityId !== undefined ? { securityId } : {}),
+      securityCode,
       source,
       period,
       timestamp,

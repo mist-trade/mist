@@ -19,6 +19,7 @@ function barAt(
 ): StrategyBar {
   return {
     securityId: 9,
+    securityCode: '000001',
     source: 'tdx',
     period: 1,
     timestamp: new Date(SESSION_START_MS + offsetMinute * 60_000),
@@ -39,6 +40,7 @@ function afternoonBarAt(
 ): StrategyBar {
   return {
     securityId: 9,
+    securityCode: '000001',
     source: 'tdx',
     period: 1,
     timestamp: new Date(AFTERNOON_START_MS + offsetMinute * 60_000),
@@ -58,7 +60,7 @@ function triggerOf(
   outcome: StrategyTrigger['outcome'] = 'sealed',
 ): StrategyTrigger {
   return {
-    securityId: bar.securityId,
+    securityId: bar.securityId ?? 9,
     source: bar.source as StrategyRealtimeSource,
     period: 1,
     timestamp: bar.timestamp,
@@ -88,6 +90,7 @@ describe('RealtimePeriodBuilder（右标语义）', () => {
     const derived5m = emitted[5];
     expect(derived5m).toEqual({
       securityId: 9,
+      securityCode: '000001',
       source: 'tdx',
       period: 5,
       // 右标：槽 [09:30,09:35) 的标签 = 09:35（与 canonical 历史 5m 同构）

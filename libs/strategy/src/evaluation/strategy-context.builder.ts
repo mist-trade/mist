@@ -9,6 +9,7 @@ import {
   type StrategyMacdObservation,
 } from '../analysis/strategy-macd';
 import type { ProjectedStrategyBar, StrategyBar } from '@app/market-data';
+import { securityCodesMatch } from '@app/market-data';
 import type { StrategyFieldPath } from '../rules/strategy-field.catalog';
 import type {
   CompiledStrategyCondition,
@@ -370,7 +371,7 @@ function assertOrderedMarketGroup(bars: readonly ProjectedStrategyBar[]): void {
   let previousTimestamp = Number.NEGATIVE_INFINITY;
   for (const bar of bars) {
     if (
-      bar.rawBar.securityId !== first.rawBar.securityId ||
+      !securityCodesMatch(bar.rawBar.securityCode, first.rawBar.securityCode) ||
       bar.rawBar.source !== first.rawBar.source ||
       bar.rawBar.period !== first.rawBar.period
     ) {

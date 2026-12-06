@@ -130,7 +130,6 @@ export class StrategySimulationSession {
       (p) => Number.isSafeInteger(p) && p > 0 && p < config.period,
     );
     this.kernel = new StrategyEvaluationKernel({
-      securityId: config.securityId ?? 1,
       securityCode: config.securityCode,
       publicFrom,
       virtualExitPolicy:

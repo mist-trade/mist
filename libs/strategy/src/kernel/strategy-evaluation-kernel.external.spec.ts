@@ -123,7 +123,6 @@ describe('StrategyEvaluationKernel（跨标的上下文窗口）', () => {
     const registry = new InMemoryFactorPluginRegistry();
     registry.register(plugin);
     const kernel = new StrategyEvaluationKernel({
-      securityId: TARGET_ID,
       securityCode: TARGET_CODE,
       publicFrom: new Date(0),
       registry,
@@ -203,7 +202,6 @@ describe('StrategyEvaluationKernel（跨标的上下文窗口）', () => {
     const registry = new InMemoryFactorPluginRegistry();
     registry.register(plugin);
     const kernel = new StrategyEvaluationKernel({
-      securityId: TARGET_ID,
       securityCode: TARGET_CODE,
       publicFrom: new Date(0),
       registry,
@@ -234,5 +232,49 @@ describe('StrategyEvaluationKernel（跨标的上下文窗口）', () => {
     // 至少：外部 bar 没有让内核崩溃，目标 bar 正常推进
     expect(targetBars.length).toBe(6);
     expect(macroBars.length).toBe(6);
+  });
+
+  it('主标的与 externalContextRequirements 同码（如 880003 自参考）→ 主推送同步填充外部窗口并正常点火', async () => {
+    const plugin = new MacroReaderPlugin();
+    const registry = new InMemoryFactorPluginRegistry();
+    registry.register(plugin);
+    const kernel = new StrategyEvaluationKernel({
+      securityCode: MACRO_CODE,
+      publicFrom: new Date(0),
+      registry,
+      plans: [
+        {
+          definitionId: 901,
+          versionId: 1,
+          flow: makeFlow(),
+          ruleSnapshot: Object.freeze({}),
+          period: 1440,
+          requiredBarCount: 3,
+          contextRequirements: {},
+          externalContextRequirements: [
+            {
+              securityCode: MACRO_CODE,
+              period: 1440,
+              minBars: 5,
+            },
+          ],
+        },
+      ],
+    });
+    const { macroBars } = makeStreams(10);
+    const all: KernelSignal[] = [];
+    for (const bar of macroBars) {
+      all.push(...(await kernel.push(bar)));
+    }
+    const signalDates = all
+      .filter((s) => s.signalType === 'MACRO_BUY')
+      .map((s) => formatShanghaiDateString(s.signalTime));
+    expect(signalDates.length).toBeGreaterThan(0);
+    expect(signalDates[0]).toBe(
+      formatShanghaiDateString(macroBars[4].timestamp),
+    );
+    expect(kernel.diagnostics().externalWindows).toEqual([
+      { securityCode: MACRO_CODE, period: 1440, windowSize: 5, budget: 5 },
+    ]);
   });
 });

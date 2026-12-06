@@ -16,7 +16,7 @@ function makeMockBar(time: Date, value: number): ProjectedStrategyBar {
   const low = value - 0.5;
   return {
     rawBar: {
-      securityId: 1,
+      securityCode: '000001',
       source: 'tdx',
       period: 5,
       timestamp: time,
@@ -56,7 +56,6 @@ function toBars(values: number[]): ProjectedStrategyBar[] {
 
 function makeContext(bars: ProjectedStrategyBar[]): FactorContext {
   return {
-    securityId: 1,
     securityCode: '000001',
     timestamp:
       bars.length > 0

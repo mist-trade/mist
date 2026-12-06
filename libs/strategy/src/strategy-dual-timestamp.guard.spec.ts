@@ -10,7 +10,7 @@ import { normalizeExternalDecimalText } from '../../decimal/src/decimal8';
 describe('Strategy Dual-Timestamp & Frontier Parity Boundary Guard (架构红线门禁)', () => {
   function makeStrategyBar(time: Date, close = 10, period = 30): StrategyBar {
     return Object.freeze({
-      securityId: 1,
+      securityCode: '000001',
       source: 'tdx',
       period,
       timestamp: time,
@@ -41,7 +41,6 @@ describe('Strategy Dual-Timestamp & Frontier Parity Boundary Guard (架构红线
       });
 
       const config: KernelConfig = {
-        securityId: 1,
         securityCode: '000001',
         publicFrom: bars[0].timestamp,
         plans: [
@@ -90,7 +89,6 @@ describe('Strategy Dual-Timestamp & Frontier Parity Boundary Guard (架构红线
       const timeOld = new Date('2025-09-15T09:30:00.000Z'); // 过去的时间
 
       const makeContext = (time: Date) => ({
-        securityId: 1,
         securityCode: '000001',
         timestamp: time,
         period: 30,
@@ -268,7 +266,6 @@ describe('Strategy Dual-Timestamp & Frontier Parity Boundary Guard (架构红线
         const registry = new InMemoryFactorPluginRegistry();
         registry.register(plugin);
         const config: KernelConfig = {
-          securityId: 1,
           securityCode: '000001',
           publicFrom: bars[0].timestamp,
           registry,

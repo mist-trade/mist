@@ -92,7 +92,7 @@ describe('Strategy domain boundary', () => {
 
   it('keeps canonical quantity and completeness facts in StrategyBar', () => {
     const bar: StrategyBar = {
-      securityId: 1,
+      securityCode: '000001',
       source: 'tdx',
       period: 1,
       timestamp: new Date('2026-08-03T01:30:00.000Z'),
