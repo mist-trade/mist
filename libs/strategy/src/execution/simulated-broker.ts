@@ -35,7 +35,7 @@ import {
   applySlippage,
   calculateExecutionFees,
 } from './slippage-fee-calculator';
-import { liToYuan, yuanToLi, type Li } from '../trading/money';
+import { liToYuan, yuanToLi, type Li } from '../trading-shared/money';
 
 interface MutablePositionSlot {
   totalQuantity: number;

@@ -4,10 +4,10 @@
  */
 import type { StrategyBar } from '@app/market-data';
 import { formatShanghaiDateString } from '@app/timezone';
-import type { DecisionFlowNode } from '../decision-flow/decision-flow.types';
-import type { FactorOpinion, FactorPlugin } from '../factor/factor.types';
-import { InMemoryFactorPluginRegistry } from '../factor/factor-plugin-registry';
-import type { KernelPlan } from '../kernel/kernel.types';
+import type { DecisionFlowNode } from '../../decision-flow/decision-flow.types';
+import type { FactorOpinion, FactorPlugin } from '../../factor/factor.types';
+import { InMemoryFactorPluginRegistry } from '../../factor/factor-plugin-registry';
+import type { KernelPlan } from '../../kernel/kernel.types';
 import { runTradingPipeline, type PipelineInput } from './run-trading-pipeline';
 
 /** 恒真测试插件：每根 Bar 都 BUY。 */
@@ -163,7 +163,7 @@ describe('runTradingPipeline（REQ-FACADE-01..05）', () => {
 
   it('交易手册展示决策流 traceChain 与虚拟出场细分原因', async () => {
     const { PriceLevelExitPolicy } = await import(
-      '../virtual-exit/price-level-exit.policy'
+      '../../virtual-exit/price-level-exit.policy'
     );
 
     class BuyWithStopPlugin implements FactorPlugin {
@@ -386,7 +386,7 @@ describe('runTradingPipeline（REQ-FACADE-01..05）', () => {
 
   it('next_bar_open + 5m 监控：15:00 尾盘 5m 击穿顺延至次交易日首根 5m 开盘成交', async () => {
     const { PriceLevelExitPolicy } = await import(
-      '../virtual-exit/price-level-exit.policy'
+      '../../virtual-exit/price-level-exit.policy'
     );
     class Day1BuyStopPlugin implements FactorPlugin {
       public readonly id = 'plugin.test.d1-buy-5m-stop';
@@ -402,7 +402,7 @@ describe('runTradingPipeline（REQ-FACADE-01..05）', () => {
       }
     }
 
-    const custom5mExitPolicy: import('../virtual-exit/virtual-exit.port').VirtualExitPolicyPort =
+    const custom5mExitPolicy: import('../../virtual-exit/virtual-exit.port').VirtualExitPolicyPort =
       {
         configure: () => {},
         onSignal: () => {},
@@ -542,7 +542,7 @@ describe('runTradingPipeline（REQ-FACADE-01..05）', () => {
       }
     }
 
-    const midday5mStopPolicy: import('../virtual-exit/virtual-exit.port').VirtualExitPolicyPort =
+    const midday5mStopPolicy: import('../../virtual-exit/virtual-exit.port').VirtualExitPolicyPort =
       {
         configure: () => {},
         onSignal: () => {},
@@ -803,7 +803,7 @@ describe('runTradingPipeline（REQ-FACADE-01..05）', () => {
       },
     });
 
-    const virtualExitPolicy: import('../virtual-exit/virtual-exit.port').VirtualExitPolicyPort =
+    const virtualExitPolicy: import('../../virtual-exit/virtual-exit.port').VirtualExitPolicyPort =
       {
         configure: () => {},
         onSignal: () => {},
@@ -961,7 +961,7 @@ describe('runTradingPipeline（REQ-FACADE-01..05）', () => {
 
     // 2. ELEVATED_RISK + 次根高开：信号价 10.00 预算减半（47,500 股），次根高开至 12.34
     //    必须延续 ELEVATED_RISK 减半口径（38,400 股），绝不能无视 regime 弹回 76,900 股
-    const { MarketRiskRegime } = await import('../trading');
+    const { MarketRiskRegime } = await import('../../trading-shared');
     const elevatedRes = await runTradingPipeline({
       barsByPeriod: new Map([
         [

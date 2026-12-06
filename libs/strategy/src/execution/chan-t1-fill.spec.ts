@@ -8,7 +8,7 @@ import {
   type SignalGroupInput,
   type AccountSnapshot,
   type TradingPositionState,
-} from '../trading';
+} from '../trading-legacy';
 import type { KernelSignal } from '../kernel/kernel.types';
 import { applySlippage } from './slippage-fee-calculator';
 import { ORDER_SIDES } from '../strategy.constants';

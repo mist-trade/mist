@@ -1,6 +1,6 @@
 import type { StrategyBar } from '@app/market-data';
-import type { OrderFilledEvent } from '../execution/execution.types';
-import { ORDER_SIDES, POSITION_STATUSES } from '../strategy.constants';
+import type { OrderFilledEvent } from '../../execution/execution.types';
+import { ORDER_SIDES, POSITION_STATUSES } from '../../strategy.constants';
 import { PositionStateMachine } from './position-state-machine';
 
 function createBar(

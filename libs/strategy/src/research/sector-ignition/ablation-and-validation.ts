@@ -3,8 +3,8 @@ import {
   computeOverfittingRatio,
   type BatchDualPortfolioRiskResult,
 } from '@app/indicators';
-import type { FeeConfigLi } from '../../trading/fees';
-import { liToYuan, type Li } from '../../trading/money';
+import type { FeeConfigLi } from '../../trading-shared/fees';
+import { liToYuan, type Li } from '../../trading-shared/money';
 import { partitionTrackGroups } from './panel-series-builder';
 import {
   GATE_G1_MIN_IS_CLOSED_TRADES,

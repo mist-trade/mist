@@ -17,7 +17,7 @@ import {
 import {
   consolidateGroupByDirection,
   toSignalContributor,
-} from './consolidation';
+} from '../trading-shared/consolidation';
 import type {
   AccountSnapshot,
   AttributedSignal,
@@ -30,9 +30,12 @@ import type {
   TradeRejection,
   TradingDecision,
   TradingPositionState,
-} from './domain.types';
-import { calculateExecutionFeesLi, type FeeConfigLi } from './fees';
-import { yuanToLi, type Li } from './money';
+} from '../trading-shared/domain.types';
+import {
+  calculateExecutionFeesLi,
+  type FeeConfigLi,
+} from '../trading-shared/fees';
+import { yuanToLi, type Li } from '../trading-shared/money';
 import {
   createDefaultEntryRules,
   createDefaultExitRules,
@@ -41,7 +44,7 @@ import {
   firstVerdict,
   type RiskRule,
 } from './rules';
-import { createAllInWithBuffer } from './sizing';
+import { createAllInWithBuffer } from '../trading-shared/sizing';
 
 const INTENT_ENTRY = 'ENTRY' as const;
 const INTENT_EXIT = 'EXIT' as const;

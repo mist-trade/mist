@@ -6,7 +6,7 @@
  * 同一告警事件至多产生一条 fill。
  */
 import { ORDER_SIDES } from '../strategy.constants';
-import type { Li } from './money';
+import type { Li } from '../trading-shared/money';
 
 export type VirtualFillSide = (typeof ORDER_SIDES)[keyof typeof ORDER_SIDES];
 

@@ -1,4 +1,4 @@
-import { MarketRiskRegime } from '../trading/domain.types';
+import { MarketRiskRegime } from '../trading-shared/domain.types';
 
 export type StressScenarioId =
   | 'CRASH_2015'

@@ -10,41 +10,43 @@
  */
 import type { StrategyBar } from '@app/market-data';
 import { formatShanghaiDateString } from '@app/timezone';
-import { availabilityKey } from '../kernel/availability';
-import { StrategyEvaluationKernel } from '../kernel/strategy-evaluation-kernel';
-import type { KernelPlan, KernelSignal } from '../kernel/kernel.types';
-import type { FactorPluginRegistry } from '../factor/factor-plugin-registry';
-import type { VirtualExitPolicyPort } from '../virtual-exit/virtual-exit.port';
-import type { BrokerFeeConfig } from '../execution/execution.types';
-import { SimulatedBroker } from '../execution/simulated-broker';
+import { availabilityKey } from '../../kernel/availability';
+import { StrategyEvaluationKernel } from '../../kernel/strategy-evaluation-kernel';
+import type { KernelPlan, KernelSignal } from '../../kernel/kernel.types';
+import type { FactorPluginRegistry } from '../../factor/factor-plugin-registry';
+import type { VirtualExitPolicyPort } from '../../virtual-exit/virtual-exit.port';
+import type { BrokerFeeConfig } from '../../execution/execution.types';
+import { SimulatedBroker } from '../../execution/simulated-broker';
 import {
   buildOfflineSignalIdempotencyKey,
   createAllInWithBuffer,
-  createDefaultRiskRules,
-  createVirtualFillAccumulator,
-  groupSignals,
   recomputeNextBarOpenBuyQuantity,
-  buildTradingManual,
-  renderTraceChainOf,
-  TradingEngine,
   applySlippageLi,
+  calculateExecutionFeesLi,
   liToYuan,
   yuanToLi,
   type FeeConfigLi,
   type MacroRegimeSnapshot,
-  type RiskRule,
-  type SignalGroup,
   type SignalGroupInput,
   type TradingDecision,
+} from '../../trading-shared';
+import {
+  createDefaultRiskRules,
+  createVirtualFillAccumulator,
+  groupSignals,
+  buildTradingManual,
+  renderTraceChainOf,
+  TradingEngine,
+  type RiskRule,
+  type SignalGroup,
   type VirtualFillEvent,
-} from '../trading';
-import { calculateExecutionFeesLi } from '../trading/fees';
+} from '..';
 import {
   ORDER_SIDES,
   ORDER_STATUSES,
   ORDER_TYPES,
   TRADING_LAYER_DEFAULTS,
-} from '../strategy.constants';
+} from '../../strategy.constants';
 
 export type PipelineExecutionMode = 'assumed_close' | 'next_bar_open';
 

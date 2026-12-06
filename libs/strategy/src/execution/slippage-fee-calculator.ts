@@ -6,10 +6,13 @@
  * 旧路径按「分」取整、本路径按「厘」取整：差异属厘级舍入，由黄金回放
  * diff 归类标注（REQ-ISO-04）。
  */
-import { calculateExecutionFeesLi, type FeeConfigLi } from '../trading/fees';
+import {
+  calculateExecutionFeesLi,
+  type FeeConfigLi,
+} from '../trading-shared/fees';
 import { EXECUTION_RULES, ORDER_SIDES } from '../strategy.constants';
 import type { BrokerFeeConfig, FeeDetails, OrderSide } from './execution.types';
-import { applyRatioLi, liToYuan, yuanToLi } from '../trading/money';
+import { applyRatioLi, liToYuan, yuanToLi } from '../trading-shared/money';
 
 /**
  * 双向滑点计算

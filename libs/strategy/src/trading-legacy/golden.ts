@@ -17,7 +17,7 @@ import type {
   TradeRejection,
   TradingDecision,
   TradingPositionState,
-} from './domain.types';
+} from '../trading-shared/domain.types';
 import { TradingEngine } from './engine';
 
 /* ───────────────────────── 场景 DSL ───────────────────────── */

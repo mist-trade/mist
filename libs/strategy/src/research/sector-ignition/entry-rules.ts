@@ -1,4 +1,4 @@
-import { applyRatioLi, yuanToLi, type Li } from '../../trading/money';
+import { applyRatioLi, yuanToLi, type Li } from '../../trading-shared/money';
 import {
   ENTRY_ABSORPTION_ENGULF_OPEN_ATR,
   ENTRY_ABSORPTION_MA10_BUFFER,

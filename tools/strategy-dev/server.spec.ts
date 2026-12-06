@@ -18,10 +18,10 @@ import {
   recomputeNextBarOpenBuyQuantity,
   SimulatedBroker,
   StrategyEvaluationKernel,
-  TradingEngine,
   TRADING_LAYER_DEFAULTS,
   yuanToLi,
 } from '@app/strategy';
+import { TradingEngine } from '@app/strategy/trading-legacy';
 import { formatShanghaiDateString } from '@app/timezone';
 import * as provider from './provider';
 import * as constants from './strategy-dev.constants';

@@ -1,6 +1,6 @@
 import { computeBatchDualPortfolioRiskMetrics } from '@app/indicators';
-import type { FeeConfigLi } from '../../trading/fees';
-import { liToYuan, type Li } from '../../trading/money';
+import type { FeeConfigLi } from '../../trading-shared/fees';
+import { liToYuan, type Li } from '../../trading-shared/money';
 import {
   buildPartitionCalendarIndex,
   buildPortfolioNavAndReturnSeries,

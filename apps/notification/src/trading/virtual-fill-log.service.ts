@@ -2,7 +2,10 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { VirtualFillEventEntity } from '@app/shared-data';
-import type { VirtualFillEvent, VirtualFillLogPort } from '@app/strategy';
+import type {
+  VirtualFillEvent,
+  VirtualFillLogPort,
+} from '@app/strategy/trading-legacy';
 import { liToYuan, yuanToLi } from '@app/strategy';
 
 /**

@@ -10,12 +10,12 @@
  */
 import type { StrategyBar } from '@app/market-data';
 import { formatShanghaiDateString } from '@app/timezone';
-import type { OrderFilledEvent } from '../execution/execution.types';
+import type { OrderFilledEvent } from '../../execution/execution.types';
 import {
   DEFAULT_BROKER_INITIAL_CASH,
   POSITION_DECIMAL_PLACES,
-} from '../strategy.constants';
-import { liToYuan, yuanToLi, type Li } from '../trading/money';
+} from '../../strategy.constants';
+import { liToYuan, yuanToLi, type Li } from '../../trading-shared/money';
 import type { DailyNavSnapshot, PositionSnapshot } from './position.types';
 
 export interface CapitalLedgerOptions {

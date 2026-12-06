@@ -10,8 +10,11 @@ import {
 } from '@app/timezone';
 import { PERIOD_MINUTES } from '@app/constants';
 import { ORDER_SIDES } from '../strategy.constants';
-import { liToYuan } from './money';
-import type { SignalContributor, TradingDecision } from './domain.types';
+import { liToYuan } from '../trading-shared/money';
+import type {
+  SignalContributor,
+  TradingDecision,
+} from '../trading-shared/domain.types';
 import { resolveIntent } from './rules';
 
 const RESONANCE_SEPARATOR = ' + ';

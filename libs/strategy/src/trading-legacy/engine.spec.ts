@@ -3,16 +3,16 @@
  */
 import { TradingEngine } from './engine';
 import { buildTradingManual } from './manual';
-import { createAllInWithBuffer } from './sizing';
-import { MarketRiskRegime } from './domain.types';
+import { createAllInWithBuffer } from '../trading-shared/sizing';
+import { MarketRiskRegime } from '../trading-shared/domain.types';
 import type {
   AccountSnapshot,
   AttributedSignal,
   SignalGroupInput,
   TradingPositionState,
-} from './domain.types';
+} from '../trading-shared/domain.types';
 import type { KernelSignal } from '../kernel/kernel.types';
-import { yuanToLi } from './money';
+import { yuanToLi } from '../trading-shared/money';
 
 const SEED_LI = 1_000_000_000n; // 100 万元
 const TRADING_DAY = '2026-01-15';

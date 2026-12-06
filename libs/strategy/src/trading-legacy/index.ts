@@ -1,47 +1,12 @@
-export {
-  LI_PER_YUAN,
-  divHalfUp,
-  liToYuan,
-  applyRatioLi,
-  yuanToLi,
-} from './money';
-export type { Li } from './money';
-export { applySlippageLi, calculateExecutionFeesLi } from './fees';
-export { MarketRiskRegime } from './domain.types';
-export type { FeeConfigLi, FeeDetailsLi } from './fees';
-export type {
-  AccountSnapshot,
-  AttributedSignal,
-  MacroRegimeSnapshot,
-  Rule,
-  RuleContext,
-  SignalAttribution,
-  SignalContributor,
-  SizingContext,
-  SizingResult,
-  SizingStrategy,
-  SignalGroupInput,
-  TradeAction,
-  TradeInstruction,
-  TradeRejection,
-  TradeRejectionReason,
-  TradingDecision,
-  TradingPositionState,
-  Verdict,
-} from './domain.types';
-export {
-  buildOfflineSignalIdempotencyKey,
-  compareContributorOrder,
-  consolidateGroupByDirection,
-  isPositiveBase10IntegerKey,
-  toSignalContributor,
-} from './consolidation';
-export type { ConsolidatedDirectionBuckets } from './consolidation';
-export {
-  createAllInWithBuffer,
-  recomputeNextBarOpenBuyQuantity,
-} from './sizing';
-export type { RecomputeNextBarBuyParams } from './sizing';
+/**
+ * 旧单标的交易/撮合/账本/流水线显式隔离入口 (@app/strategy/trading-legacy)。
+ *
+ * 供过渡期主仓 app（backtest / notification / strategy-dev）与私仓离线回归脚本
+ * 显式引用；新模块（含 PortfolioEngine）禁止通过 @app/strategy 顶层入口依赖此处。
+ */
+export * from '../trading-shared';
+export * from './position';
+export * from './pipeline';
 export {
   createDefaultEntryRules,
   createDefaultExitRules,

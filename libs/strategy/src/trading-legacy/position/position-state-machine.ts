@@ -11,15 +11,15 @@ import type { StrategyBar } from '@app/market-data';
 import type {
   CreateOrderDto,
   OrderFilledEvent,
-} from '../execution/execution.types';
+} from '../../execution/execution.types';
 
-import { liToYuan, yuanToLi, type Li } from '../trading/money';
+import { liToYuan, yuanToLi, type Li } from '../../trading-shared/money';
 import {
   ORDER_SIDES,
   POSITION_DECIMAL_PLACES,
   POSITION_EXIT_REASONS,
   POSITION_STATUSES,
-} from '../strategy.constants';
+} from '../../strategy.constants';
 import type {
   PositionClosedRecord,
   PositionSnapshot,

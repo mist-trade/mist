@@ -5,10 +5,10 @@ import {
   TradingEngine,
   yuanToLi,
   type RiskRule,
-} from '../trading';
+} from '../trading-legacy';
 import { SimulatedBroker } from '../execution/simulated-broker';
-import { PositionStateMachine } from '../position/position-state-machine';
-import { CapitalLedger } from '../position/capital-ledger';
+import { PositionStateMachine } from '../trading-legacy/position/position-state-machine';
+import { CapitalLedger } from '../trading-legacy/position/capital-ledger';
 import {
   ORDER_SIDES,
   ORDER_STATUSES,

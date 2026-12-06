@@ -1,4 +1,4 @@
-import { yuanToLi } from '../../trading/money';
+import { yuanToLi } from '../../trading-shared/money';
 import {
   PORTFOLIO_REFERENCE_SLOTS,
   runPhase3ExitAblation,

@@ -1,4 +1,4 @@
-import type { TradingDecision } from './domain.types';
+import type { TradingDecision } from '../trading-shared/domain.types';
 import { buildTradingManual } from './manual';
 
 function makeEmptyDecision(): TradingDecision {

@@ -1,6 +1,6 @@
 import type { StrategyBar } from '@app/market-data';
-import { ORDER_SIDES } from '../strategy.constants';
-import type { OrderFilledEvent } from '../execution/execution.types';
+import { ORDER_SIDES } from '../../strategy.constants';
+import type { OrderFilledEvent } from '../../execution/execution.types';
 import { CapitalLedger } from './capital-ledger';
 import { PositionStateMachine } from './position-state-machine';
 

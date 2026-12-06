@@ -1,4 +1,4 @@
-import type { Li } from '../../trading/money';
+import type { Li } from '../../trading-shared/money';
 
 export type NumericSeriesView = readonly number[] | Float64Array;
 export type NullableNumericSeriesView =

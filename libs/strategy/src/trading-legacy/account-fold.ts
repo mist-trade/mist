@@ -8,9 +8,12 @@
  */
 import { formatShanghaiDateString } from '@app/timezone';
 import { ORDER_SIDES } from '../strategy.constants';
-import type { AccountSnapshot, TradingPositionState } from './domain.types';
+import type {
+  AccountSnapshot,
+  TradingPositionState,
+} from '../trading-shared/domain.types';
 import type { VirtualFillEvent } from './fill-log.port';
-import type { Li } from './money';
+import type { Li } from '../trading-shared/money';
 
 /** 上海日界的交易日至 → Date（供 entryTime/isEnteredToday 比较）。 */
 function tradingDayToDate(tradingDay: string | Date): Date {

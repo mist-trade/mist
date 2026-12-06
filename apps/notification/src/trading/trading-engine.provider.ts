@@ -1,5 +1,9 @@
 import { ConfigService } from '@nestjs/config';
-import { createDefaultRiskRules, TradingEngine, yuanToLi } from '@app/strategy';
+import { yuanToLi } from '@app/strategy';
+import {
+  createDefaultRiskRules,
+  TradingEngine,
+} from '@app/strategy/trading-legacy';
 
 /**
  * 交易层引擎单例装配（design 5.2）：

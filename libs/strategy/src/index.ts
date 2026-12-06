@@ -56,8 +56,7 @@ export * from './decision-flow';
 export * from './simulation';
 export * from './kernel';
 export * from './execution';
-export * from './position';
-export * from './trading';
+export * from './trading-shared';
 export * from './virtual-exit';
 export * from './stress-testing';
 export * from './wfa';
@@ -65,4 +64,3 @@ export * from './strategy.constants';
 export * from './strategy.errors';
 
 export * from './market-data/canonical-policy.loader';
-export * from './pipeline';

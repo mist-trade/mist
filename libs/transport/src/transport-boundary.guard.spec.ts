@@ -32,7 +32,7 @@ const ownedLibraries: readonly OwnedLibrary[] = [
   {
     alias: '@app/strategy',
     sourceRoot: join(root, 'libs', 'strategy', 'src'),
-    publicAliases: new Set(['@app/strategy']),
+    publicAliases: new Set(['@app/strategy', '@app/strategy/trading-legacy']),
   },
   {
     alias: '@app/chancore',
@@ -65,6 +65,9 @@ describe('service boundary import graph', () => {
     expect(paths['@app/contracts']).toEqual(['libs/contracts/src/index.ts']);
     expect(paths['@app/signal']).toEqual(['libs/signal/src/index.ts']);
     expect(paths['@app/strategy']).toEqual(['libs/strategy/src/index.ts']);
+    expect(paths['@app/strategy/trading-legacy']).toEqual([
+      'libs/strategy/src/trading-legacy/index.ts',
+    ]);
     expect(paths['@app/chancore']).toEqual(['libs/chancore/src/index.ts']);
     expect(paths['@app/contracts/*']).toBeUndefined();
     expect(paths['@app/signal/*']).toBeUndefined();

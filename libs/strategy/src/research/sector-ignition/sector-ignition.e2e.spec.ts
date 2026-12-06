@@ -7,7 +7,7 @@ import {
   type PanelSecurityMetadata,
 } from '@app/market-data/panel';
 import { formatShanghaiDateString } from '@app/timezone';
-import { yuanToLi } from '../../trading/money';
+import { yuanToLi } from '../../trading-shared/money';
 import {
   buildDailySecuritySeries,
   evaluateEntryAtBar,

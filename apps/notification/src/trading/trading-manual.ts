@@ -7,8 +7,8 @@ export {
   formatPeriod,
   formatYuan,
   renderTraceChainOf,
-} from '@app/strategy';
-import { renderTraceChainOf } from '@app/strategy';
+} from '@app/strategy/trading-legacy';
+import { renderTraceChainOf } from '@app/strategy/trading-legacy';
 import type { StrategySignal } from '@app/shared-data';
 
 /** 实体桥：StrategySignal.decisionTrace → 紧凑 trace 链。 */

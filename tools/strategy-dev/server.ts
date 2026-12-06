@@ -24,9 +24,11 @@ import {
   ORDER_SIDES,
   recomputeNextBarOpenBuyQuantity,
   TRADING_LAYER_DEFAULTS,
+  type AccountSnapshot,
   type HistoricalReplaySummary,
   type MacroRegimeSnapshot,
-  type PositionClosedRecord,
+  type SignalGroupInput,
+  type TradingPositionState,
 } from '@app/strategy';
 import {
   StrategySimulationSession,
@@ -39,20 +41,18 @@ import {
   type KernelSignal,
 } from '../../libs/strategy/src/kernel';
 import { SimulatedBroker } from '../../libs/strategy/src/execution/simulated-broker';
-import { PositionStateMachine } from '../../libs/strategy/src/position/position-state-machine';
-import { CapitalLedger } from '../../libs/strategy/src/position/capital-ledger';
+import { PositionStateMachine } from '../../libs/strategy/src/trading-legacy/position/position-state-machine';
+import { CapitalLedger } from '../../libs/strategy/src/trading-legacy/position/capital-ledger';
+import type { PositionClosedRecord } from '../../libs/strategy/src/trading-legacy/position/position.types';
 import {
-  buildOfflineSignalIdempotencyKey,
   TradingEngine,
   createDefaultRiskRules,
   renderTraceChainOf,
+} from '../../libs/strategy/src/trading-legacy';
+import {
+  buildOfflineSignalIdempotencyKey,
   yuanToLi,
-} from '../../libs/strategy/src/trading';
-import type {
-  AccountSnapshot,
-  SignalGroupInput,
-  TradingPositionState,
-} from '../../libs/strategy/src/trading';
+} from '../../libs/strategy/src/trading-shared';
 import { formatShanghaiDateString } from '@app/timezone';
 import {
   computePerformanceSummary,

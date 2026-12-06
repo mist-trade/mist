@@ -17,12 +17,12 @@ import {
   applySlippageLi,
   calculateExecutionFeesLi,
   type FeeConfigLi,
-} from '../../trading/fees';
-import { liToYuan, yuanToLi, type Li } from '../../trading/money';
+} from '../../trading-shared/fees';
+import { liToYuan, yuanToLi, type Li } from '../../trading-shared/money';
 import {
   createAllInWithBuffer,
   recomputeNextBarOpenBuyQuantity,
-} from '../../trading/sizing';
+} from '../../trading-shared/sizing';
 import { evaluateEntryAtBar } from './entry-rules';
 import {
   createInitialExitStateFromSignal,

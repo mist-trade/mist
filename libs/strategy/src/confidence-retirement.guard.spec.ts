@@ -33,7 +33,9 @@ describe('Confidence Subsystem Physical Retirement Guard', () => {
       existsSync(join(REPO_ROOT, 'libs/strategy/src/trading/ordering.ts')),
     ).toBe(false);
     expect(
-      existsSync(join(REPO_ROOT, 'libs/strategy/src/trading/consolidation.ts')),
+      existsSync(
+        join(REPO_ROOT, 'libs/strategy/src/trading-shared/consolidation.ts'),
+      ),
     ).toBe(true);
   });
 

@@ -15,11 +15,13 @@ import {
   ORDER_SIDES,
   shanghaiMidnight,
   SimulatedBroker,
-  TradingEngine,
   TRADING_LAYER_DEFAULTS,
   yuanToLi,
-  type DailyNavSnapshot,
 } from '@app/strategy';
+import {
+  TradingEngine,
+  type DailyNavSnapshot,
+} from '@app/strategy/trading-legacy';
 import { formatShanghaiDateString } from '@app/timezone';
 import type { StrategyBar } from '@app/market-data';
 import { computeUnderwaterDuration } from '@app/indicators';

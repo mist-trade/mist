@@ -1,4 +1,4 @@
-import { POSITION_STATUSES } from '../strategy.constants';
+import { POSITION_STATUSES } from '../../strategy.constants';
 
 export type PositionStatus =
   (typeof POSITION_STATUSES)[keyof typeof POSITION_STATUSES];

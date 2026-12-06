@@ -19,16 +19,18 @@ import type {
 } from '@app/contracts';
 import {
   calculateExecutionFeesLi,
-  foldVirtualFills,
   yuanToLi,
   type AttributedSignal,
   type KernelSignal,
   type SignalContributor,
   type SignalGroupInput,
   type TradeInstruction,
-  type VirtualFillEvent,
-  TradingEngine,
 } from '@app/strategy';
+import {
+  foldVirtualFills,
+  TradingEngine,
+  type VirtualFillEvent,
+} from '@app/strategy/trading-legacy';
 import { formatShanghaiDateString } from '@app/timezone';
 
 import {

@@ -8,7 +8,7 @@
  *
  * 裁决语义移植自已退役的 `ExecutionRiskArbiter`（if 树 → 规则序列，组 9 清理已删除）。
  */
-import { MarketRiskRegime } from './domain.types';
+import { MarketRiskRegime } from '../trading-shared/domain.types';
 import type {
   MacroRegimeSnapshot,
   Rule,
@@ -16,9 +16,8 @@ import type {
   SizingStrategy,
   TradingPositionState,
   Verdict,
-} from './domain.types';
-import type { KernelSignal } from '../kernel/kernel.types';
-import { SIGNAL_KINDS } from '../strategy.constants';
+} from '../trading-shared/domain.types';
+import { resolveIntent } from '../trading-shared/intent';
 
 function isHolding(position: TradingPositionState | null): boolean {
   return position !== null && position.holdingQuantity > 0;
@@ -28,13 +27,7 @@ function intentOf(ctx: RuleContext): 'ENTRY' | 'EXIT' {
   return resolveIntent(ctx.signal.signal);
 }
 
-/** 信号意图归一：RISK_CUT 视作出场；无 intent 时按 signalKind 推导。 */
-export function resolveIntent(signal: KernelSignal): 'ENTRY' | 'EXIT' {
-  const raw = signal.intent;
-  if (raw === 'EXIT' || raw === 'RISK_CUT') return 'EXIT';
-  if (raw === 'ENTRY') return 'ENTRY';
-  return signal.signalKind === SIGNAL_KINDS.EXIT ? 'EXIT' : 'ENTRY';
-}
+export { resolveIntent };
 
 /* ───────────────────────── entry 管线 ───────────────────────── */
 

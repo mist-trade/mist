@@ -10,10 +10,8 @@ import {
   isUniqueConstraintViolation,
 } from '@app/shared-data';
 import type { ShadowStrategyCandidate } from '@app/signal';
-import {
-  groupSignals,
-  mapKernelSignalToPersistencePayload,
-} from '@app/strategy';
+import { mapKernelSignalToPersistencePayload } from '@app/strategy';
+import { groupSignals } from '@app/strategy/trading-legacy';
 import { DataSource as TypeOrmDataSource, type EntityManager } from 'typeorm';
 import {
   STRATEGY_ALERT_DELIVERY_HANDOFF_PORT,

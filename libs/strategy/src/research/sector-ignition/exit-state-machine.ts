@@ -1,7 +1,7 @@
 import { getShanghaiHourAndMinute } from '@app/timezone';
 import { ORDER_SIDES } from '../../strategy.constants';
-import { applySlippageLi } from '../../trading/fees';
-import { applyRatioLi, yuanToLi, type Li } from '../../trading/money';
+import { applySlippageLi } from '../../trading-shared/fees';
+import { applyRatioLi, yuanToLi, type Li } from '../../trading-shared/money';
 import { buildInitialDefensePriceLi } from './entry-rules';
 import {
   BINARY_MARKET_REGIMES,

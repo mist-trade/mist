@@ -75,6 +75,9 @@
       "@app/strategy": [
         "libs/strategy/src/index.ts"
       ],
+      "@app/strategy/trading-legacy": [
+        "libs/strategy/src/trading-legacy/index.ts"
+      ],
       "@app/chancore": [
         "libs/chancore/src/index.ts"
       ],

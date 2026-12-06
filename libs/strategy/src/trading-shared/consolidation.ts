@@ -9,7 +9,7 @@
 import type { KernelSignal } from '../kernel/kernel.types';
 import type { AttributedSignal, SignalContributor } from './domain.types';
 import { yuanToLi } from './money';
-import { resolveIntent } from './rules';
+import { resolveIntent } from './intent';
 
 const POSITIVE_BASE10_INT_PATTERN = /^[1-9]\d*$/;
 const INTENT_EXIT = 'EXIT';

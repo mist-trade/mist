@@ -1,5 +1,5 @@
 import type { KernelSignal } from '../kernel/kernel.types';
-import { resolveIntent } from '../trading/rules';
+import { resolveIntent } from '../trading-shared/intent';
 import type { SimulationSignal } from './strategy-simulation.types';
 
 const EXIT_INTENT = 'EXIT';

@@ -190,6 +190,7 @@
       "^@app/contracts/(.*)$": "<rootDir>/libs/contracts/src/$1",
       "^@app/signal$": "<rootDir>/libs/signal/src/index.ts",
       "^@app/strategy$": "<rootDir>/libs/strategy/src/index.ts",
+      "^@app/strategy/trading-legacy$": "<rootDir>/libs/strategy/src/trading-legacy/index.ts",
       "^@app/chancore$": "<rootDir>/libs/chancore/src/index.ts",
       "^@app/pacore$": "<rootDir>/libs/pacore/src/index.ts",
       "^@app/decimal$": "<rootDir>/libs/decimal/src/index.ts",

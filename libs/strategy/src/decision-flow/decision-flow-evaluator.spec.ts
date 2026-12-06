@@ -4,7 +4,7 @@ import type { FactorContext } from '../factor/factor.types';
 import { contextSeriesKey } from '../kernel/availability';
 import { DecisionFlowEvaluator } from './decision-flow-evaluator';
 import { extractPivotEvidence } from './decision-pivot-evidence';
-import { renderTraceChainOf } from '../trading/manual';
+import { renderTraceChainOf } from '../trading-legacy/manual';
 import type { DecisionFlowNode } from './decision-flow.types';
 import { DecisionExecutionTraceBuilder } from './decision-trace-builder';
 import { LegacyStrategyCompiler } from './legacy-strategy-compiler';

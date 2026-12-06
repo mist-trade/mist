@@ -4,7 +4,7 @@ import {
   StrategyAlertDeliveryStatus,
   StrategyAlertStatus,
 } from '@app/shared-data';
-import { TradingEngine } from '@app/strategy';
+import { TradingEngine } from '@app/strategy/trading-legacy';
 import type { ChannelAdapter } from '../channels/channel-adapter.port';
 import { AlertChannelDeliveryService } from './alert-channel-delivery.service';
 import { NotificationDeliveryCounters } from './notification-delivery-counters';
