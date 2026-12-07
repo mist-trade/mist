@@ -44,6 +44,8 @@ import type { InMemoryRiskLockoutRegistry } from '../lockout/risk-lockout-regist
  */
 export interface ContextBlackboardEvaluator {
   readonly id: string;
+  /** 可选：声明该求值器仅在指定 tickKind 触发（省略时每次非快进切片均触发）。 */
+  readonly subscribedTicks?: readonly EngineTickKind[];
   evaluate(blackboard: TickBlackboard, slice: PanelSlice): void | Promise<void>;
 }
 
@@ -96,6 +98,16 @@ export interface PortfolioEngineOptions {
   readonly brokerOptions?: MultiAssetBrokerOptions;
   /** 覆盖撮合口径（默认取 `broker.executionMode` 或 `'same_bar_close'`）。 */
   readonly executionMode?: BrokerExecutionMode;
+  /**
+   * 5m 等高频无订阅空仓切片快进开关（默认 `true`；单测可显式置 `false` 做双跑 0 厘等价对照）。
+   * 当且仅当无策略订阅该 `tickKind` 的 `decisionTicks`、账本空仓、无挂起顺延单、无待执行 `next_bar_open` 挂单且非交易日切换/日终结算时触发。
+   */
+  readonly enableSkipTickFastPath?: boolean;
+  /**
+   * 批跑回测性能模式（默认 `false`）：显式关闭高频步进结果的冗余 `Object.freeze` 与平仓空切片全量快照克隆；
+   * 单元测试及默认调用始终保持全量深冻结与完整只读隔离。
+   */
+  readonly batchFastMode?: boolean;
 }
 
 /**

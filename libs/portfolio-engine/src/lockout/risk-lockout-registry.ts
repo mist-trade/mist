@@ -123,6 +123,10 @@ function mergeLockEntry(
  * - `UNTIL_SIGNAL_RESETS`：锁定后必须至少在 `onTick` 中观察到一次 `(strategyId, securityCode)` 跌出
  *   `activeAlphaKeys` 后才解锁。
  */
+const EMPTY_ACTIVE_LOCKS: readonly RiskLockoutEntrySnapshot[] = Object.freeze(
+  [],
+);
+
 export class InMemoryRiskLockoutRegistry implements RiskLockoutRegistry {
   private readonly locksByEncodedKey = new Map<string, MutableLockEntry[]>();
 
@@ -170,6 +174,10 @@ export class InMemoryRiskLockoutRegistry implements RiskLockoutRegistry {
       throw new InvalidRiskLockoutRuleError(
         'isNewTradingDay must be a boolean',
       );
+    }
+
+    if (this.locksByEncodedKey.size === 0) {
+      return;
     }
 
     for (const [encodedKey, entries] of this.locksByEncodedKey) {
@@ -235,7 +243,10 @@ export class InMemoryRiskLockoutRegistry implements RiskLockoutRegistry {
   ): readonly RiskLockoutEntrySnapshot[] {
     if (key !== undefined) {
       const encoded = encodeStrategySecurityKey(key);
-      const entries = this.locksByEncodedKey.get(encoded) ?? [];
+      const entries = this.locksByEncodedKey.get(encoded);
+      if (!entries || entries.length === 0) {
+        return EMPTY_ACTIVE_LOCKS;
+      }
       return Object.freeze(
         entries.map((entry) =>
           Object.freeze({
@@ -246,6 +257,10 @@ export class InMemoryRiskLockoutRegistry implements RiskLockoutRegistry {
           }),
         ),
       );
+    }
+
+    if (this.locksByEncodedKey.size === 0) {
+      return EMPTY_ACTIVE_LOCKS;
     }
 
     const result: RiskLockoutEntrySnapshot[] = [];

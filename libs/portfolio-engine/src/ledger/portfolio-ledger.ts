@@ -389,6 +389,11 @@ function validateConservationInvariants(params: {
   }
 }
 
+const EMPTY_PHYSICAL_POSITIONS: ReadonlyMap<
+  SecurityCode,
+  PhysicalPositionState
+> = new Map<SecurityCode, PhysicalPositionState>();
+
 /**
  * 双层整数厘组合账本（`PortfolioLedger`）：
  *
@@ -609,6 +614,40 @@ export class PortfolioLedger {
       total += pos.realizedPnlLi;
     }
     return total;
+  }
+
+  /**
+   * O(1) 判定当前账本是否存在任意活跃持仓（零快照克隆分配）。
+   */
+  hasOpenPositions(): boolean {
+    for (const pos of this.physicalPositions.values()) {
+      if (pos.totalShares > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 批跑平仓快进路径专用轻量视图（仅在 `PortfolioEngine.batchFastMode` 且空仓时调用；
+   * 存在任意活跃持仓时自动回退完整深隔离 `snapshot()`）。
+   */
+  getLightweightFlatSnapshot(effectiveTime?: Date): PortfolioLedgerSnapshot {
+    if (effectiveTime !== undefined) {
+      assertValidDate(effectiveTime, 'effectiveTime');
+    }
+    if (this.hasOpenPositions()) {
+      return this.snapshot(effectiveTime);
+    }
+    return {
+      effectiveTime: new Date(
+        (effectiveTime ?? this.lastEffectiveTime).getTime(),
+      ),
+      totalPhysicalCashLi: this.totalPhysicalCashLi,
+      availableCashByStrategyLi: this.availableCashByStrategyLi,
+      logicalPositions: this.logicalPositions,
+      physicalPositions: EMPTY_PHYSICAL_POSITIONS,
+    };
   }
 
   /**

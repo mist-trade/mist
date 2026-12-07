@@ -36,16 +36,32 @@ export const DEFAULT_REBALANCER_LOT_SIZE =
   TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE;
 
 const SHANGHAI_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
+const MS_PER_DAY = 86_400_000;
+const SHANGHAI_DAY_CACHE_LIMIT = 4096;
+const SHANGHAI_DAY_BY_INDEX = new Map<number, string>();
 
 /**
- * 将时间戳格式化为上海交易日 `YYYY-MM-DD`（UTC+8 固定偏移，零外部时区依赖）。
+ * 将时间戳格式化为上海交易日 `YYYY-MM-DD`（UTC+8 固定偏移，零外部时区依赖，按日序号 O(1) 复用）。
  */
 export function formatShanghaiTradingDay(date: Date): string {
-  const shifted = new Date(date.getTime() + SHANGHAI_UTC_OFFSET_MS);
+  const shiftedMs = date.getTime() + SHANGHAI_UTC_OFFSET_MS;
+  const dayIndex = Math.floor(shiftedMs / MS_PER_DAY);
+  const cached = SHANGHAI_DAY_BY_INDEX.get(dayIndex);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const shifted = new Date(shiftedMs);
   const year = shifted.getUTCFullYear();
   const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
   const day = String(shifted.getUTCDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  const formatted = `${year}-${month}-${day}`;
+  if (Number.isFinite(dayIndex)) {
+    if (SHANGHAI_DAY_BY_INDEX.size >= SHANGHAI_DAY_CACHE_LIMIT) {
+      SHANGHAI_DAY_BY_INDEX.clear();
+    }
+    SHANGHAI_DAY_BY_INDEX.set(dayIndex, formatted);
+  }
+  return formatted;
 }
 
 export type EquityWeightBase = 'AUTO' | 'PORTFOLIO_EQUITY' | 'STRATEGY_EQUITY';

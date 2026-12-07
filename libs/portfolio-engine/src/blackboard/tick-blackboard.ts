@@ -5,6 +5,11 @@ import {
 } from '../portfolio-engine.errors';
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+const BLACKBOARD_CACHE_LIMIT = 4096;
+const VALIDATED_KEY_IDS = new Set<string>();
+const VALIDATED_SCOPE_CODES = new Set<string>();
+const FROZEN_CONTEXT_KEYS = new Map<string, ContextKey<unknown>>();
+const EMPTY_STRING_ARRAY: readonly string[] = Object.freeze([]);
 
 /**
  * 编译期类型安全黑板键 Token（升级自 `context-prefetch.ts`）。
@@ -34,6 +39,9 @@ interface BlackboardStorage {
 const STORAGE_BY_INSTANCE = new WeakMap<TickBlackboard, BlackboardStorage>();
 
 function assertValidKeyId(id: string, label = 'ContextKey.id'): void {
+  if (typeof id === 'string' && VALIDATED_KEY_IDS.has(id)) {
+    return;
+  }
   if (
     typeof id !== 'string' ||
     id.length === 0 ||
@@ -44,9 +52,19 @@ function assertValidKeyId(id: string, label = 'ContextKey.id'): void {
       `${label} must be a non-empty trimmed string without control characters, got ${JSON.stringify(id)}`,
     );
   }
+  if (VALIDATED_KEY_IDS.size >= BLACKBOARD_CACHE_LIMIT) {
+    VALIDATED_KEY_IDS.clear();
+  }
+  VALIDATED_KEY_IDS.add(id);
 }
 
 function assertValidScopeCode(securityCode: string): void {
+  if (
+    typeof securityCode === 'string' &&
+    VALIDATED_SCOPE_CODES.has(securityCode)
+  ) {
+    return;
+  }
   if (
     typeof securityCode !== 'string' ||
     securityCode.length === 0 ||
@@ -57,6 +75,10 @@ function assertValidScopeCode(securityCode: string): void {
       `Blackboard securityCode scope must be a non-empty trimmed string without control characters, got ${JSON.stringify(securityCode)}`,
     );
   }
+  if (VALIDATED_SCOPE_CODES.size >= BLACKBOARD_CACHE_LIMIT) {
+    VALIDATED_SCOPE_CODES.clear();
+  }
+  VALIDATED_SCOPE_CODES.add(securityCode);
 }
 
 function assertValidContextKey(key: ContextKey<unknown>): void {
@@ -80,8 +102,18 @@ function getStorage(instance: TickBlackboard): BlackboardStorage {
  * 创建编译期类型安全黑板键 Token。
  */
 export function createContextKey<T>(id: string): ContextKey<T> {
+  const cached =
+    typeof id === 'string' ? FROZEN_CONTEXT_KEYS.get(id) : undefined;
+  if (cached !== undefined) {
+    return cached as ContextKey<T>;
+  }
   assertValidKeyId(id);
-  return Object.freeze({ id }) as ContextKey<T>;
+  const frozen = Object.freeze({ id }) as ContextKey<unknown>;
+  if (FROZEN_CONTEXT_KEYS.size >= BLACKBOARD_CACHE_LIMIT) {
+    FROZEN_CONTEXT_KEYS.clear();
+  }
+  FROZEN_CONTEXT_KEYS.set(id, frozen);
+  return frozen as ContextKey<T>;
 }
 
 /**
@@ -206,15 +238,24 @@ export class TickBlackboard implements ReadonlyTickBlackboard {
   keys(securityCode?: string): readonly string[] {
     const storage = getStorage(this);
     if (securityCode === undefined) {
+      if (storage.globalEntries.size === 0) {
+        return EMPTY_STRING_ARRAY;
+      }
       return Object.freeze([...storage.globalEntries.keys()]);
     }
     assertValidScopeCode(securityCode);
     const bucket = storage.scopedEntries.get(securityCode);
-    return Object.freeze(bucket ? [...bucket.keys()] : []);
+    if (!bucket || bucket.size === 0) {
+      return EMPTY_STRING_ARRAY;
+    }
+    return Object.freeze([...bucket.keys()]);
   }
 
   scopedSecurities(): readonly string[] {
     const storage = getStorage(this);
+    if (storage.scopedEntries.size === 0) {
+      return EMPTY_STRING_ARRAY;
+    }
     return Object.freeze([...storage.scopedEntries.keys()]);
   }
 

@@ -22,6 +22,7 @@ import {
   assertValidStrategyId,
   decodeStrategySecurityKey,
   encodeStrategySecurityKey,
+  type EngineTickKind,
   type EntryAnchorEnvelope,
   type OrderRequest,
   type PanelSlice,
@@ -29,6 +30,7 @@ import {
   type PortfolioRebalancer,
   type SecurityCode,
   type StrategyBudgetArbiter,
+  type StrategyBudgetDirective,
   type StrategyId,
   type TargetAllocation,
   type TargetIntent,
@@ -78,6 +80,22 @@ interface ExecutionRoundOutput {
   readonly deferredSells: readonly DeferredSellOrder[];
 }
 
+const EMPTY_STRATEGY_IDS: readonly StrategyId[] = Object.freeze([]);
+const EMPTY_INTENTS: readonly TargetIntent[] = Object.freeze([]);
+const EMPTY_ORDERS: readonly OrderRequest[] = Object.freeze([]);
+const EMPTY_NETTING_FILLS: readonly InternalNettingReceipt[] = Object.freeze(
+  [],
+);
+const EMPTY_FILLS: readonly BrokerFillRecord[] = Object.freeze([]);
+const EMPTY_REJECTIONS: readonly BrokerRejectionRecord[] = Object.freeze([]);
+const EMPTY_DIRECTIVES: ReadonlyMap<StrategyId, StrategyBudgetDirective> =
+  new Map<StrategyId, StrategyBudgetDirective>();
+const EMPTY_SECURITY_SET: ReadonlySet<SecurityCode> = new Set<SecurityCode>();
+const EMPTY_LOCKED_MIN_WEIGHTS: ReadonlyMap<SecurityCode, number> = new Map<
+  SecurityCode,
+  number
+>();
+
 function isPositiveAlphaIntent(intent: TargetIntent): boolean {
   if (intent.source !== 'ALPHA' || intent.urgentRiskCut === true) {
     return false;
@@ -119,6 +137,8 @@ export class PortfolioEngine {
   readonly exitStateStore: InMemoryExitStateStore;
   readonly broker: MultiAssetBroker;
   readonly executionMode: BrokerExecutionMode;
+  readonly enableSkipTickFastPath: boolean;
+  readonly batchFastMode: boolean;
 
   private readonly strategies: readonly RegisteredStrategyConfig[];
   private readonly strategyById = new Map<
@@ -135,11 +155,17 @@ export class PortfolioEngine {
   >();
   private readonly defaultRebalancer: PortfolioRebalancer;
   private readonly contextEvaluators: readonly ContextBlackboardEvaluator[];
+  private readonly decisionTickSet: ReadonlySet<EngineTickKind>;
+  private readonly exitStrategiesByTick = new Map<
+    EngineTickKind,
+    readonly StrategyId[]
+  >();
 
   private currentTradingDay: string | null = null;
   private lastSettledTradingDay: string | null = null;
   private sawIntradayTickOnCurrentDay = false;
   private pendingNextBarBatch: PendingNextBarBatch | null = null;
+  private skippedTickCount = 0;
 
   private readonly allFills: BrokerFillRecord[] = [];
   private readonly allNettingFills: InternalNettingReceipt[] = [];
@@ -233,7 +259,11 @@ export class PortfolioEngine {
     }
 
     this.executionMode = options.executionMode ?? this.broker.executionMode;
+    this.enableSkipTickFastPath = options.enableSkipTickFastPath !== false;
+    this.batchFastMode = options.batchFastMode === true;
 
+    const decisionTickSet = new Set<EngineTickKind>();
+    const exitMap = new Map<EngineTickKind, StrategyId[]>();
     for (const cfg of this.strategies) {
       this.adapterByStrategy.set(
         cfg.strategyId,
@@ -243,7 +273,28 @@ export class PortfolioEngine {
         cfg.strategyId,
         cfg.rebalancer ?? this.defaultRebalancer,
       );
+      for (const tick of cfg.schedule.decisionTicks) {
+        decisionTickSet.add(tick);
+      }
+      if (cfg.exitPlugins && cfg.exitPlugins.length > 0) {
+        for (const tick of cfg.schedule.exitTicks) {
+          let list = exitMap.get(tick);
+          if (!list) {
+            list = [];
+            exitMap.set(tick, list);
+          }
+          list.push(cfg.strategyId);
+        }
+      }
     }
+    this.decisionTickSet = decisionTickSet;
+    for (const [tick, ids] of exitMap) {
+      this.exitStrategiesByTick.set(tick, Object.freeze(ids));
+    }
+  }
+
+  getSkippedTickCount(): number {
+    return this.skippedTickCount;
   }
 
   getFills(): readonly BrokerFillRecord[] {
@@ -304,8 +355,80 @@ export class PortfolioEngine {
     }
 
     const tradingDay = formatShanghaiTradingDay(slice.effectiveTime);
+    const isFirstTick = this.currentTradingDay === null;
     const isNewTradingDay =
-      this.currentTradingDay !== null && tradingDay !== this.currentTradingDay;
+      !isFirstTick && tradingDay !== this.currentTradingDay;
+
+    // 5m 级空仓快进（Skip-Tick Fast Path）：
+    // 严格仅当 (a) 无任何策略订阅该 tickKind 的 decisionTicks，(b) 账本无持仓且无挂起顺延单，
+    // (c) 无待执行 next_bar_open 挂单且非首个切片/交易日切换/日终结算节点时触发；
+    // 仍同步调用 broker.observeSliceBars 以保障跨日涨跌停基准价 100% 精确，且维持 sawIntradayTickOnCurrentDay 与逐日 NAV。
+    if (
+      this.enableSkipTickFastPath &&
+      !isFirstTick &&
+      !isNewTradingDay &&
+      slice.tickKind !== 'MARKET_CLOSE_1500' &&
+      !this.decisionTickSet.has(slice.tickKind) &&
+      this.pendingNextBarBatch === null &&
+      !this.broker.hasDeferredSellOrders() &&
+      !this.ledger.hasOpenPositions()
+    ) {
+      this.skippedTickCount += 1;
+      this.broker.observeSliceBars(slice, tradingDay);
+      if (
+        slice.tickKind === 'BAR_CLOSE_5M' ||
+        slice.tickKind === 'BAR_CLOSE_30M'
+      ) {
+        this.sawIntradayTickOnCurrentDay = true;
+      }
+      if (
+        !this.batchFastMode &&
+        slice.blackboard instanceof TickBlackboard &&
+        !slice.blackboard.isFrozen()
+      ) {
+        slice.blackboard.freeze();
+      }
+
+      const cashLi = this.ledger.getTotalPhysicalCashLi();
+      const rawNavPoint: DailyNavPointLi = {
+        tradingDay,
+        effectiveTime: new Date(slice.effectiveTime.getTime()),
+        cashLi,
+        marketValueLi: 0n,
+        totalEquityLi: cashLi,
+        realizedPnlLi: this.ledger.getTotalRealizedPnlLi(),
+      };
+      const navPoint = this.batchFastMode
+        ? rawNavPoint
+        : Object.freeze(rawNavPoint);
+      this.dailyNavByDay.set(tradingDay, navPoint);
+
+      const postLedgerSnapshot = this.batchFastMode
+        ? this.ledger.getLightweightFlatSnapshot(slice.effectiveTime)
+        : this.ledger.snapshot(slice.effectiveTime);
+
+      const fastResult: PortfolioStepResult = {
+        effectiveTime: new Date(slice.effectiveTime.getTime()),
+        tickKind: slice.tickKind,
+        tradingDay,
+        awakenedDecisionStrategies: EMPTY_STRATEGY_IDS,
+        awakenedExitStrategies:
+          this.exitStrategiesByTick.get(slice.tickKind) ?? EMPTY_STRATEGY_IDS,
+        directives: EMPTY_DIRECTIVES,
+        finalIntents: EMPTY_INTENTS,
+        sellOrders: EMPTY_ORDERS,
+        buyOrders: EMPTY_ORDERS,
+        nettingFills: EMPTY_NETTING_FILLS,
+        sellFills: EMPTY_FILLS,
+        buyFills: EMPTY_FILLS,
+        fills: EMPTY_FILLS,
+        rejections: EMPTY_REJECTIONS,
+        deferredSells: this.broker.getDeferredSellOrders(),
+        ledgerSnapshot: postLedgerSnapshot,
+        navPoint,
+      };
+      return this.batchFastMode ? fastResult : Object.freeze(fastResult);
+    }
 
     // 交易日切换时若上一交易日尚未执行日终解锁，则先行结算 T+1 与昨日收盘价
     if (
@@ -324,7 +447,7 @@ export class PortfolioEngine {
 
     // [0] 预求值 context 插件写入 TickBlackboard 并强制 freeze()
     const frozenSlice = await this.prepareFrozenSlice(slice);
-    this.broker.observeSliceBars(frozenSlice);
+    this.broker.observeSliceBars(frozenSlice, tradingDay);
 
     const stepSellOrders: OrderRequest[] = [];
     const stepBuyOrders: OrderRequest[] = [];
@@ -345,8 +468,7 @@ export class PortfolioEngine {
     if (
       this.executionMode === 'next_bar_open' &&
       !isSameDayDailyCloseAfterIntraday &&
-      (this.pendingNextBarBatch !== null ||
-        this.broker.getDeferredSellOrders().length > 0)
+      (this.pendingNextBarBatch !== null || this.broker.hasDeferredSellOrders())
     ) {
       const pending = this.pendingNextBarBatch;
       this.pendingNextBarBatch = null;
@@ -413,19 +535,22 @@ export class PortfolioEngine {
 
     // [3B] 策略内组合优化（注入 T+1/停牌不可卖底仓下界 lockedMinWeights）
     const finalIntentsByKey = new Map<string, TargetIntent>();
+    const ledgerHasOpen = ledgerBeforeSells.physicalPositions.size > 0;
 
     for (const cfg of this.strategies) {
       const directive = directives.get(cfg.strategyId);
       const isAwakened = awakenedDecisionStrategies.includes(cfg.strategyId);
-      const currentHeldCodes = this.getHeldCodesForStrategy(
-        cfg.strategyId,
-        ledgerBeforeSells,
-      );
-      const lockedMinWeights = computeStrategyLockedMinWeights(
-        cfg.strategyId,
-        frozenSlice,
-        ledgerBeforeSells,
-      );
+      const currentHeldCodes = ledgerHasOpen
+        ? this.getHeldCodesForStrategy(cfg.strategyId, ledgerBeforeSells)
+        : EMPTY_SECURITY_SET;
+      const lockedMinWeights =
+        currentHeldCodes.size > 0
+          ? computeStrategyLockedMinWeights(
+              cfg.strategyId,
+              frozenSlice,
+              ledgerBeforeSells,
+            )
+          : EMPTY_LOCKED_MIN_WEIGHTS;
 
       // PREEMPT_LIQUIDATE：高优策略抢占清仓低优策略非锁定老持仓
       if (directive?.forceLiquidateNonLocked === true) {
@@ -558,7 +683,10 @@ export class PortfolioEngine {
       }
     }
 
-    const finalIntents = Object.freeze([...finalIntentsByKey.values()]);
+    const finalIntents =
+      finalIntentsByKey.size === 0
+        ? EMPTY_INTENTS
+        : Object.freeze([...finalIntentsByKey.values()]);
 
     // [5] -> [6] -> [7]：按撮合口径立即执行（same_bar_close）或挂起至下一根 Bar 开盘（next_bar_open）
     if (this.executionMode === 'same_bar_close') {
@@ -642,10 +770,19 @@ export class PortfolioEngine {
       this.sawIntradayTickOnCurrentDay = true;
     }
 
-    const allStepFills = Object.freeze([...stepSellFills, ...stepBuyFills]);
-    this.allFills.push(...allStepFills);
-    this.allNettingFills.push(...stepNettingFills);
-    this.allRejections.push(...stepRejections);
+    const allStepFills =
+      stepSellFills.length === 0 && stepBuyFills.length === 0
+        ? EMPTY_FILLS
+        : Object.freeze([...stepSellFills, ...stepBuyFills]);
+    if (allStepFills.length > 0) {
+      this.allFills.push(...allStepFills);
+    }
+    if (stepNettingFills.length > 0) {
+      this.allNettingFills.push(...stepNettingFills);
+    }
+    if (stepRejections.length > 0) {
+      this.allRejections.push(...stepRejections);
+    }
 
     // 收盘时触发日终结算（物理与逻辑 T+1 解冻 + 滚存昨日收盘价）
     if (frozenSlice.tickKind === 'MARKET_CLOSE_1500') {
@@ -654,7 +791,10 @@ export class PortfolioEngine {
       this.lastSettledTradingDay = tradingDay;
     }
 
-    const postLedgerSnapshot = this.ledger.snapshot(frozenSlice.effectiveTime);
+    const postLedgerSnapshot =
+      this.batchFastMode && !this.ledger.hasOpenPositions()
+        ? this.ledger.getLightweightFlatSnapshot(frozenSlice.effectiveTime)
+        : this.ledger.snapshot(frozenSlice.effectiveTime);
     const navPoint = this.computeDailyNavPoint(
       tradingDay,
       frozenSlice,
@@ -662,25 +802,46 @@ export class PortfolioEngine {
     );
     this.dailyNavByDay.set(tradingDay, navPoint);
 
-    return Object.freeze({
+    const stepResult: PortfolioStepResult = {
       effectiveTime: new Date(frozenSlice.effectiveTime.getTime()),
       tickKind: frozenSlice.tickKind,
       tradingDay,
-      awakenedDecisionStrategies: Object.freeze(awakenedDecisionStrategies),
-      awakenedExitStrategies: Object.freeze(awakenedExitStrategies),
+      awakenedDecisionStrategies:
+        awakenedDecisionStrategies.length === 0
+          ? EMPTY_STRATEGY_IDS
+          : Object.freeze(awakenedDecisionStrategies),
+      awakenedExitStrategies:
+        awakenedExitStrategies.length === 0
+          ? EMPTY_STRATEGY_IDS
+          : Object.freeze(awakenedExitStrategies),
       directives,
       finalIntents,
-      sellOrders: Object.freeze(stepSellOrders),
-      buyOrders: Object.freeze(stepBuyOrders),
-      nettingFills: Object.freeze(stepNettingFills),
-      sellFills: Object.freeze(stepSellFills),
-      buyFills: Object.freeze(stepBuyFills),
+      sellOrders:
+        stepSellOrders.length === 0
+          ? EMPTY_ORDERS
+          : Object.freeze(stepSellOrders),
+      buyOrders:
+        stepBuyOrders.length === 0
+          ? EMPTY_ORDERS
+          : Object.freeze(stepBuyOrders),
+      nettingFills:
+        stepNettingFills.length === 0
+          ? EMPTY_NETTING_FILLS
+          : Object.freeze(stepNettingFills),
+      sellFills:
+        stepSellFills.length === 0 ? EMPTY_FILLS : Object.freeze(stepSellFills),
+      buyFills:
+        stepBuyFills.length === 0 ? EMPTY_FILLS : Object.freeze(stepBuyFills),
       fills: allStepFills,
-      rejections: Object.freeze(stepRejections),
+      rejections:
+        stepRejections.length === 0
+          ? EMPTY_REJECTIONS
+          : Object.freeze(stepRejections),
       deferredSells: this.broker.getDeferredSellOrders(),
       ledgerSnapshot: postLedgerSnapshot,
       navPoint,
-    });
+    };
+    return this.batchFastMode ? stepResult : Object.freeze(stepResult);
   }
 
   private async prepareFrozenSlice(slice: PanelSlice): Promise<PanelSlice> {
@@ -689,29 +850,57 @@ export class PortfolioEngine {
       !slice.blackboard.isFrozen()
     ) {
       for (const evaluator of this.contextEvaluators) {
+        if (
+          evaluator.subscribedTicks !== undefined &&
+          !evaluator.subscribedTicks.includes(slice.tickKind)
+        ) {
+          continue;
+        }
         await evaluator.evaluate(slice.blackboard, slice);
       }
       const frozenBoard = slice.blackboard.freeze();
-      return Object.freeze({
+      const nextSlice: PanelSlice = {
         ...slice,
         blackboard: frozenBoard,
-      });
+      };
+      return this.batchFastMode ? nextSlice : Object.freeze(nextSlice);
     }
 
     if (this.contextEvaluators.length === 0) {
-      return Object.freeze({ ...slice });
+      return this.batchFastMode ? slice : Object.freeze({ ...slice });
+    }
+
+    let hasActiveEvaluator = false;
+    for (const evaluator of this.contextEvaluators) {
+      if (
+        evaluator.subscribedTicks === undefined ||
+        evaluator.subscribedTicks.includes(slice.tickKind)
+      ) {
+        hasActiveEvaluator = true;
+        break;
+      }
+    }
+    if (!hasActiveEvaluator) {
+      return this.batchFastMode ? slice : Object.freeze({ ...slice });
     }
 
     const writable = new TickBlackboard();
     this.copyReadonlyBlackboardEntries(slice.blackboard, writable, slice);
     for (const evaluator of this.contextEvaluators) {
+      if (
+        evaluator.subscribedTicks !== undefined &&
+        !evaluator.subscribedTicks.includes(slice.tickKind)
+      ) {
+        continue;
+      }
       await evaluator.evaluate(writable, slice);
     }
     const frozenBoard = writable.freeze();
-    return Object.freeze({
+    const nextSlice: PanelSlice = {
       ...slice,
       blackboard: frozenBoard,
-    });
+    };
+    return this.batchFastMode ? nextSlice : Object.freeze(nextSlice);
   }
 
   private copyReadonlyBlackboardEntries(

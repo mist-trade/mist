@@ -59,6 +59,7 @@ const ZERO_FEES_LI: FeeDetailsLi = Object.freeze({
   stampDutyLi: 0n,
   totalFeesLi: 0n,
 });
+const EMPTY_DEFERRED_SELLS: readonly DeferredSellOrder[] = Object.freeze([]);
 
 function assertValidSlice(slice: PanelSlice): void {
   if (!slice || typeof slice !== 'object') {
@@ -231,9 +232,10 @@ export class MultiAssetBroker {
   /**
    * 同步观察当前切片行情，用于跨交易日滚动 `dailyPreClose`（涨跌停判定基准）。
    */
-  observeSliceBars(slice: PanelSlice): void {
+  observeSliceBars(slice: PanelSlice, preformattedTradingDay?: string): void {
     assertValidSlice(slice);
-    const currentDay = formatShanghaiTradingDay(slice.effectiveTime);
+    const currentDay =
+      preformattedTradingDay ?? formatShanghaiTradingDay(slice.effectiveTime);
 
     for (const [securityCode, bar] of slice.barsBySecurity) {
       assertValidSecurityCode(securityCode);
@@ -285,7 +287,17 @@ export class MultiAssetBroker {
     }
   }
 
+  /**
+   * O(1) 判定是否存在挂起顺延卖单（零数组拷贝与排序分配）。
+   */
+  hasDeferredSellOrders(): boolean {
+    return this.deferredSellByKey.size > 0;
+  }
+
   getDeferredSellOrders(): readonly DeferredSellOrder[] {
+    if (this.deferredSellByKey.size === 0) {
+      return EMPTY_DEFERRED_SELLS;
+    }
     const list = [...this.deferredSellByKey.values()];
     list.sort((a, b) => compareOrderRequestsDeterministic(a.order, b.order));
     return Object.freeze(list);

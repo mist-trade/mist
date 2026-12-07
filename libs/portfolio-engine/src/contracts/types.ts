@@ -46,6 +46,16 @@ export interface StrategySecurityKey {
 export const STRATEGY_SECURITY_KEY_SEPARATOR = '::' as const;
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+const VALIDATION_CACHE_LIMIT = 4096;
+const VALIDATED_STRATEGY_IDS = new Set<string>();
+const VALIDATED_SECURITY_CODES = new Set<string>();
+
+function rememberValidated(cache: Set<string>, value: string): void {
+  if (cache.size >= VALIDATION_CACHE_LIMIT) {
+    cache.clear();
+  }
+  cache.add(value);
+}
 
 /**
  * 校验策略 ID 合法性（fail-closed：拒绝空串、首尾空白、控制字符、分隔符 `::` 及尾随 `:`）。
@@ -53,6 +63,12 @@ const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 export function assertValidStrategyId(
   strategyId: string,
 ): asserts strategyId is StrategyId {
+  if (
+    typeof strategyId === 'string' &&
+    VALIDATED_STRATEGY_IDS.has(strategyId)
+  ) {
+    return;
+  }
   if (
     typeof strategyId !== 'string' ||
     strategyId.length === 0 ||
@@ -65,6 +81,7 @@ export function assertValidStrategyId(
       `Invalid strategyId: ${JSON.stringify(strategyId)}`,
     );
   }
+  rememberValidated(VALIDATED_STRATEGY_IDS, strategyId);
 }
 
 /**
@@ -73,6 +90,12 @@ export function assertValidStrategyId(
 export function assertValidSecurityCode(
   securityCode: string,
 ): asserts securityCode is SecurityCode {
+  if (
+    typeof securityCode === 'string' &&
+    VALIDATED_SECURITY_CODES.has(securityCode)
+  ) {
+    return;
+  }
   if (
     typeof securityCode !== 'string' ||
     securityCode.length === 0 ||
@@ -85,6 +108,7 @@ export function assertValidSecurityCode(
       `Invalid securityCode: ${JSON.stringify(securityCode)}`,
     );
   }
+  rememberValidated(VALIDATED_SECURITY_CODES, securityCode);
 }
 
 /**
