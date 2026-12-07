@@ -184,7 +184,3 @@ export function resetLegacyPresetCache(): void {
   presetIndex = null;
   presetMetaIndex = null;
 }
-
-export function legacyPresetDirs(): readonly string[] {
-  return presetDirs();
-}

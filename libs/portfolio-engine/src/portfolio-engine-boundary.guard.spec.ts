@@ -91,7 +91,7 @@ describe('PortfolioEngine architecture & domain boundary guard', () => {
     expect(violations).toEqual([]);
   });
 
-  it('has zero numeric securityId domain references anywhere in libs/portfolio-engine/src runtime sources', () => {
+  it('has zero numeric securityId domain references or .securityId reads anywhere in libs/portfolio-engine/src runtime sources', () => {
     expect(runtimeFiles.length).toBeGreaterThan(0);
 
     const violations: string[] = [];
@@ -103,6 +103,9 @@ describe('PortfolioEngine architecture & domain boundary guard', () => {
         violations.push(
           `${toRel(file)} references forbidden domain identifier securityId`,
         );
+      }
+      for (const access of findSecurityIdReads(file, content)) {
+        violations.push(`${toRel(file)}:${access.line} reads ${access.detail}`);
       }
     }
 
@@ -189,6 +192,55 @@ function typescriptFiles(directory: string): string[] {
         ? [fullPath]
         : [];
   });
+}
+
+function findSecurityIdReads(
+  file: string,
+  content: string,
+): Array<{ readonly line: number; readonly detail: string }> {
+  const sourceFile = ts.createSourceFile(
+    file,
+    content,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  const hits: Array<{ readonly line: number; readonly detail: string }> = [];
+  const record = (node: ts.Node, detail: string): void => {
+    const { line } = sourceFile.getLineAndCharacterOfPosition(
+      node.getStart(sourceFile),
+    );
+    hits.push({ line: line + 1, detail });
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      node.name.text === 'securityId'
+    ) {
+      record(node, `.securityId (${node.getText(sourceFile)})`);
+    } else if (
+      ts.isElementAccessExpression(node) &&
+      ts.isStringLiteralLike(node.argumentExpression) &&
+      node.argumentExpression.text === 'securityId'
+    ) {
+      record(node, `['securityId'] (${node.getText(sourceFile)})`);
+    } else if (
+      ts.isBindingElement(node) &&
+      ((node.propertyName &&
+        ts.isIdentifier(node.propertyName) &&
+        node.propertyName.text === 'securityId') ||
+        (!node.propertyName &&
+          ts.isIdentifier(node.name) &&
+          node.name.text === 'securityId'))
+    ) {
+      record(node, `destructured securityId (${node.getText(sourceFile)})`);
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sourceFile);
+  return hits;
 }
 
 function toRel(file: string): string {

@@ -160,6 +160,66 @@ describe('Strategy domain boundary', () => {
     // 规则自检：命名约定必须真正命中现有加载器，避免正则失效后门禁空转。
     expect(envReaders.length).toBeGreaterThan(0);
   });
+
+  it('forbids reading .securityId inside factor and core kernel modules (persistence/port edges only)', () => {
+    const factorFiles = typescriptFiles(join(sourceRoot, 'factor')).filter(
+      (file) => !file.endsWith('.spec.ts'),
+    );
+    const kernelFiles = typescriptFiles(join(sourceRoot, 'kernel')).filter(
+      (file) => !file.endsWith('.spec.ts'),
+    );
+    expect(factorFiles.length).toBeGreaterThan(0);
+    expect(kernelFiles.length).toBeGreaterThan(0);
+
+    // 仅持久化边缘与行情端口适配器允许桥接数据库/实时触发的 numeric securityId；
+    // 因子插件 (factor/**) 与求值内核核心 (strategy-evaluation-kernel 等) 严禁触碰 .securityId。
+    const allowedKernelEdgePrefix = 'libs/strategy/src/kernel/adapters/';
+    const allowedKernelEdgeFiles = new Set([
+      'libs/strategy/src/kernel/historical-bar-source.ts',
+      'libs/strategy/src/kernel/signal-persistence-mapper.ts',
+    ]);
+
+    const violations: string[] = [];
+
+    for (const file of factorFiles) {
+      const content = readFileSync(file, 'utf8');
+      const rel = relative(repositoryRoot, file).split(sep).join('/');
+      if (/\bsecurityId\b/.test(content)) {
+        violations.push(`${rel} references forbidden identifier securityId`);
+      }
+      for (const hit of findSecurityIdReads(file, content)) {
+        violations.push(`${rel}:${hit.line} reads ${hit.detail}`);
+      }
+    }
+
+    for (const file of kernelFiles) {
+      const rel = relative(repositoryRoot, file).split(sep).join('/');
+      if (
+        rel.startsWith(allowedKernelEdgePrefix) ||
+        allowedKernelEdgeFiles.has(rel)
+      ) {
+        continue;
+      }
+      const content = readFileSync(file, 'utf8');
+      if (/\.securityId\b/.test(content)) {
+        violations.push(`${rel} matches forbidden .securityId read`);
+      }
+      for (const hit of findSecurityIdReads(file, content)) {
+        violations.push(`${rel}:${hit.line} reads ${hit.detail}`);
+      }
+    }
+
+    // 契约自检：FactorContext 绝不允许重新引入 securityId 字段
+    const factorTypesPath = join(sourceRoot, 'factor', 'factor.types.ts');
+    const factorContextFields = interfaceMemberNames(
+      factorTypesPath,
+      'FactorContext',
+    );
+    expect(factorContextFields).not.toContain('securityId');
+    expect(factorContextFields).toContain('securityCode');
+
+    expect(violations).toEqual([]);
+  });
 });
 
 function relativeImportEscapesStrategy(
@@ -194,6 +254,78 @@ function importsOf(file: string): string[] {
 
   visit(sourceFile);
   return imports;
+}
+
+function findSecurityIdReads(
+  file: string,
+  content: string,
+): Array<{ readonly line: number; readonly detail: string }> {
+  const sourceFile = ts.createSourceFile(
+    file,
+    content,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  const hits: Array<{ readonly line: number; readonly detail: string }> = [];
+  const record = (node: ts.Node, detail: string): void => {
+    const { line } = sourceFile.getLineAndCharacterOfPosition(
+      node.getStart(sourceFile),
+    );
+    hits.push({ line: line + 1, detail });
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      node.name.text === 'securityId'
+    ) {
+      record(node, `.securityId (${node.getText(sourceFile)})`);
+    } else if (
+      ts.isElementAccessExpression(node) &&
+      ts.isStringLiteralLike(node.argumentExpression) &&
+      node.argumentExpression.text === 'securityId'
+    ) {
+      record(node, `['securityId'] (${node.getText(sourceFile)})`);
+    } else if (
+      ts.isBindingElement(node) &&
+      ((node.propertyName &&
+        ts.isIdentifier(node.propertyName) &&
+        node.propertyName.text === 'securityId') ||
+        (!node.propertyName &&
+          ts.isIdentifier(node.name) &&
+          node.name.text === 'securityId'))
+    ) {
+      record(node, `destructured securityId (${node.getText(sourceFile)})`);
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sourceFile);
+  return hits;
+}
+
+function interfaceMemberNames(file: string, interfaceName: string): string[] {
+  const sourceFile = ts.createSourceFile(
+    file,
+    readFileSync(file, 'utf8'),
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  const members: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isInterfaceDeclaration(node) && node.name.text === interfaceName) {
+      for (const member of node.members) {
+        if (member.name && ts.isIdentifier(member.name)) {
+          members.push(member.name.text);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return members;
 }
 
 function typescriptFiles(directory: string): string[] {
