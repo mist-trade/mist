@@ -1,3 +1,4 @@
+import type { StrategyBarType, StrategyRealtimeSource } from '@app/market-data';
 import type {
   RealtimeBarStatus,
   RealtimeIngestStatus,
@@ -16,6 +17,29 @@ export const REALTIME_INGEST_STATUS_OUT_OF_ORDER: RealtimeIngestStatus =
 export const REALTIME_INGEST_STATUS_IGNORED: RealtimeIngestStatus = 'ignored';
 
 export const REALTIME_IDEMPOTENCY_SEPARATOR = ':';
+
+/** 1 分钟基础输入周期（分钟表示）。 */
+export const MINUTE_PERIOD_MINUTES = 1 as const;
+
+/** A 股单半场连续交易时长（上午/下午各 120 分钟）。 */
+export const ASHARE_SESSION_LENGTH_MINUTES = 120;
+
+/** 1m 触发结果：正常封存。 */
+export const STRATEGY_TRIGGER_OUTCOME_SEALED = 'sealed' as const;
+/** 1m 触发结果：停牌/丢弃。 */
+export const STRATEGY_TRIGGER_OUTCOME_DISCARDED = 'discarded' as const;
+
+/** Bar 完整性标记：完整。 */
+export const STRATEGY_BAR_TYPE_COMPLETE: StrategyBarType = 'complete';
+/** Bar 完整性标记：不完整（如缺席/停牌占位）。 */
+export const STRATEGY_BAR_TYPE_INCOMPLETE: StrategyBarType = 'incomplete';
+
+/** 缺席/停牌占位默认数据源标记。 */
+export const DEFAULT_REALTIME_BAR_SOURCE: StrategyRealtimeSource = 'tdx';
+/** 缺席/停牌占位零成交量/成交额字符串。 */
+export const ZERO_QUANTITY_CANONICAL = '0';
+/** 1m 时段校验错误主体描述。 */
+export const MINUTE_BAR_VALIDATION_SUBJECT = 'realtime 1m bar';
 
 export const CONFIG_FIELD_TRADABLE_SECURITY_CODES = 'tradableSecurityCodes';
 export const CONFIG_FIELD_CONTEXT_SECURITY_CODES = 'contextSecurityCodes';

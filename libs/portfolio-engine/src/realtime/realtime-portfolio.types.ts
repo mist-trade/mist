@@ -42,6 +42,21 @@ export interface RealtimeBarEvent {
 }
 
 /**
+ * 实时组合运行时单根 `1m` K 线输入事件（全程以 `securityCode` 标识标的）。
+ */
+export interface RealtimeMinuteBarEvent {
+  readonly securityCode: SecurityCode;
+  /** `1m` K 线事实（`status !== 'discarded'` 时必填且 `period === 1`）。 */
+  readonly bar: StrategyBar;
+  /** `1m` 桶规范化左标时间戳（毫秒），用于 `(securityCode, 1, barTimestampMs)` 精确幂等键。 */
+  readonly barTimestampMs: number;
+  /** `1m` 封存可用时刻（毫秒，左标 + 1 分钟，与 `availabilityKey` 口径完全一致）。 */
+  readonly effectiveMs: number;
+  /** 可选：上游显式标记该分钟停牌或丢弃，命中目标周期边界时自动向横截面投递缺席通知。 */
+  readonly status?: RealtimeBarStatus;
+}
+
+/**
  * 细粒度纯上下文标的流声明（仅更新 `TickBlackboard` 全局及标的滑窗，绝不进入 `tradableMask`）。
  */
 export interface RealtimeExternalContextTarget {
@@ -139,8 +154,13 @@ export interface RealtimeFlushResult {
 }
 
 export interface RealtimeHydrationInput {
-  readonly events: Iterable<RealtimeBarEvent>;
-  /** 可选活跃起始可用时刻（毫秒）：严格小于该值的历史事件仅做预热，大于等于该值的历史事件驱动 `engine.step()` 无损重建。 */
+  /** 来自历史持久层的多周期 Bar 事件（向后兼容既有字段；可与 `historicalEvents` 二选一或合并提供）。 */
+  readonly events?: Iterable<RealtimeBarEvent>;
+  /** `events` 的语义别名：来自历史持久层的 `5m / 30m / 1440m` 历史多周期 Bar 事件。 */
+  readonly historicalEvents?: Iterable<RealtimeBarEvent>;
+  /** 可选：来自盘中缓存的当日已封存 `1m` K 线流，按时间升序喂入各标的 `RealtimePeriodBuilder` 重建闭合桶与盘中半截桶。 */
+  readonly intradayMinuteEvents?: Iterable<RealtimeMinuteBarEvent>;
+  /** 可选活跃起始可用时刻（毫秒）：严格小于该值的历史/盘中派生事件仅做预热，大于等于该值的事件驱动 `engine.step()` 无损重建。 */
   readonly activeFromEffectiveMs?: number;
 }
 

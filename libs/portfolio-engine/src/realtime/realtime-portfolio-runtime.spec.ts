@@ -4,6 +4,7 @@ import {
   contextSeriesKey,
   InMemoryFactorPluginRegistry,
   PRICE_LEVEL_RULE_KINDS,
+  RealtimePeriodBuilder,
   yuanToLi,
   type DecisionFlowNode,
   type FactorPlugin,
@@ -29,6 +30,7 @@ import {
   type PositionExitPlugin,
   type RealtimeBarEvent,
   type RealtimeBarStatus,
+  type RealtimeMinuteBarEvent,
   type RegisteredStrategyConfig,
   type RiskLockoutRule,
   type StrategyBudgetArbiter,
@@ -1937,5 +1939,1501 @@ describe('RealtimePortfolioRuntime', () => {
     expect(
       normalizeLedgerForParity(discardedCtx.runtime.getLedgerSnapshot()),
     ).toEqual(normalizeLedgerForParity(hydrateCtx.runtime.getLedgerSnapshot()));
+  });
+
+  /* ───────────────────────── S3-A1b: 1m 纵向聚合测试辅助工具 ───────────────────────── */
+
+  const MINUTE_MS = 60_000;
+  const SESSION_MINUTE_COUNT = 121; // 09:30..11:30 或 13:00..15:00
+
+  function makeMinuteBar(
+    code: string,
+    day: string,
+    hhmm: string,
+    ohlc: {
+      readonly open: number;
+      readonly high?: number;
+      readonly low?: number;
+      readonly close: number;
+    },
+    options?: {
+      readonly volume?: string;
+      readonly amount?: string;
+    },
+  ): StrategyBar {
+    const high = ohlc.high ?? Math.max(ohlc.open, ohlc.close) * 1.001;
+    const low = ohlc.low ?? Math.min(ohlc.open, ohlc.close) * 0.999;
+    const volume = options?.volume ?? '1000';
+    const amount =
+      options?.amount ?? String(Math.round(ohlc.close * Number(volume)));
+    return {
+      securityCode: code,
+      source: 'tdx',
+      period: 1,
+      timestamp: new Date(`${day}T${hhmm}:00.000+08:00`),
+      type: 'complete',
+      open: ohlc.open,
+      high,
+      low,
+      close: ohlc.close,
+      volume,
+      amount,
+    };
+  }
+
+  function toMinuteEvent(
+    bar: StrategyBar,
+    status?: RealtimeBarStatus,
+  ): RealtimeMinuteBarEvent {
+    const barTimestampMs = bar.timestamp.getTime();
+    const effectiveMs = availabilityKey({
+      period: 1,
+      timestamp: bar.timestamp,
+    }).getTime();
+    return {
+      securityCode: bar.securityCode,
+      bar,
+      barTimestampMs,
+      effectiveMs,
+      ...(status !== undefined ? { status } : {}),
+    };
+  }
+
+  function formatMinuteHhmm(
+    session: 'morning' | 'afternoon',
+    offset: number,
+  ): string {
+    const baseMinute = session === 'morning' ? 9 * 60 + 30 : 13 * 60;
+    const total = baseMinute + offset;
+    const hh = String(Math.floor(total / 60)).padStart(2, '0');
+    const mm = String(total % 60).padStart(2, '0');
+    return `${hh}:${mm}`;
+  }
+
+  /**
+   * 生成单标的一整天（242 根：09:30..11:30 + 13:00..15:00）的 `1m` K 线。
+   * 支持按 `HH:mm` 精确覆写关键分钟的 OHLC/成交量，其余分钟保持基准价平滑演进。
+   */
+  function generateFullTradingDay1mBars(params: {
+    readonly code: string;
+    readonly day: string;
+    readonly defaultPrice: number;
+    readonly overrides?: Readonly<
+      Record<
+        string,
+        {
+          readonly open: number;
+          readonly high?: number;
+          readonly low?: number;
+          readonly close: number;
+          readonly volume?: string;
+        }
+      >
+    >;
+    readonly priceByHhmm?: (
+      hhmm: string,
+      minuteIndex: number,
+    ) => {
+      readonly open: number;
+      readonly high?: number;
+      readonly low?: number;
+      readonly close: number;
+      readonly volume?: string;
+    };
+  }): StrategyBar[] {
+    const bars: StrategyBar[] = [];
+    let runningPrice = params.defaultPrice;
+    let minuteIndex = 0;
+
+    for (const session of ['morning', 'afternoon'] as const) {
+      for (let offset = 0; offset < SESSION_MINUTE_COUNT; offset += 1) {
+        const hhmm = formatMinuteHhmm(session, offset);
+        const explicit = params.overrides?.[hhmm];
+        const computed = explicit ??
+          params.priceByHhmm?.(hhmm, minuteIndex) ?? {
+            open: runningPrice,
+            close: runningPrice,
+          };
+        bars.push(
+          makeMinuteBar(params.code, params.day, hhmm, computed, {
+            ...(computed.volume !== undefined
+              ? { volume: computed.volume }
+              : {}),
+          }),
+        );
+        runningPrice = computed.close;
+        minuteIndex += 1;
+      }
+    }
+
+    return bars;
+  }
+
+  /** 使用独立参考 `RealtimePeriodBuilder` 将同一批 `1m` Bar 聚合为离线多周期 Bar 序列。 */
+  function aggregate1mBarsOffline(
+    minuteBars: readonly StrategyBar[],
+    periods: readonly number[],
+  ): ReadonlyMap<number, readonly StrategyBar[]> {
+    const builder = new RealtimePeriodBuilder();
+    const periodSet = new Set(periods);
+    const out = new Map<number, StrategyBar[]>();
+    for (const p of periods) {
+      out.set(p, []);
+    }
+    const sorted = [...minuteBars].sort(
+      (a, b) => a.timestamp.getTime() - b.timestamp.getTime(),
+    );
+    for (const bar of sorted) {
+      const trigger = {
+        source: bar.source,
+        period: 1 as const,
+        timestamp: bar.timestamp,
+        outcome: 'sealed' as const,
+      } as unknown as Parameters<RealtimePeriodBuilder['accept']>[0];
+      const emitted = builder.accept(trigger, bar, periodSet);
+      for (const derived of emitted) {
+        out.get(derived.period)?.push(derived);
+      }
+    }
+    return out;
+  }
+
+  /* ─── 8. 端到端 1m 实时聚合流式 vs 离线多周期回测 0 厘等价测试 ─── */
+  it('8. achieves 0-li parity between end-to-end shuffled 1m ingestMinuteBar streaming and runDecisionFlowPortfolioBacktest across multiple trading days with external context', async () => {
+    const codeA = '600000.SH'; // 30m 决策 + 5m 移动止盈
+    const codeB = '000001.SZ'; // 1440m 决策 + 5m 止损
+    const benchCode = '000300.SH'; // 纯外部上下文 1440m 基准指数
+
+    const initialCashLi = yuanToLi(100_000);
+    const lockoutRule: RiskLockoutRule = {
+      kind: 'SAME_DAY_ONLY',
+      reason: 'same_day_exit_lockout',
+    };
+
+    const days = [
+      '2026-07-06', // Day0 预热
+      '2026-07-07', // Day1 活跃：A 10:00 30m 触发 BUY 并抬高移动止盈峰值；B 1440m 触发 BUY
+      '2026-07-08', // Day2 活跃：B 09:35 5m 成交 BUY；A 10:00 30m 触发移动止盈并在 10:05 成交 SELL
+      '2026-07-09', // Day3 活跃：基准跌破 3500 阻断新开仓；B 1440m 触发 -5% 止损挂起至 Day4
+      '2026-07-10', // Day4 活跃：B 09:35 5m 成交止损 SELL
+    ] as const;
+
+    const bench1m: StrategyBar[] = [
+      ...generateFullTradingDay1mBars({
+        code: benchCode,
+        day: days[0],
+        defaultPrice: 3600,
+      }),
+      ...generateFullTradingDay1mBars({
+        code: benchCode,
+        day: days[1],
+        defaultPrice: 3620,
+      }),
+      ...generateFullTradingDay1mBars({
+        code: benchCode,
+        day: days[2],
+        defaultPrice: 3630,
+      }),
+      ...generateFullTradingDay1mBars({
+        code: benchCode,
+        day: days[3],
+        defaultPrice: 3600,
+        overrides: {
+          '15:00': { open: 3380, close: 3350 },
+        },
+      }),
+      ...generateFullTradingDay1mBars({
+        code: benchCode,
+        day: days[4],
+        defaultPrice: 3360,
+      }),
+    ];
+
+    const codeA1m: StrategyBar[] = [
+      // Day0 预热：高于买入阈值 10.15，预热期严禁开仓
+      ...generateFullTradingDay1mBars({
+        code: codeA,
+        day: days[0],
+        defaultPrice: 10.5,
+      }),
+      // Day1: 09:59 收 10.20（闭合 10:00 30m -> BUY）；10:00 开 10.30（10:05 5m 成交 BUY @ 10.30）；
+      //       13:59 收 11.20（抬升峰值 +8.7%）；15:00 收 10.60（T+1 冻结不出场）
+      ...generateFullTradingDay1mBars({
+        code: codeA,
+        day: days[1],
+        defaultPrice: 10.0,
+        overrides: {
+          '09:59': { open: 10.15, close: 10.2 },
+          '10:00': { open: 10.3, close: 10.35 },
+          '13:59': { open: 11.1, close: 11.2 },
+          '15:00': { open: 10.65, close: 10.6 },
+        },
+      }),
+      // Day2: 09:59 收 10.65（较 11.20 回撤 4.91% > 3% -> 10:00 30m 触发移动止盈）；
+      //       10:00 开 10.60（10:05 5m 成交 SELL @ 10.60），之后维持低于买入阈值
+      ...generateFullTradingDay1mBars({
+        code: codeA,
+        day: days[2],
+        defaultPrice: 10.95,
+        overrides: {
+          '09:59': { open: 10.7, close: 10.65 },
+          '10:00': { open: 10.6, close: 10.05 },
+          '10:05': { open: 10.05, close: 10.0 },
+        },
+      }),
+      // Day3..Day4: 平稳低于阈值
+      ...generateFullTradingDay1mBars({
+        code: codeA,
+        day: days[3],
+        defaultPrice: 10.0,
+      }),
+      ...generateFullTradingDay1mBars({
+        code: codeA,
+        day: days[4],
+        defaultPrice: 10.05,
+      }),
+    ];
+
+    const codeB1m: StrategyBar[] = [
+      // Day0 预热：高于 20.1 阈值，预热期严禁开仓
+      ...generateFullTradingDay1mBars({
+        code: codeB,
+        day: days[0],
+        defaultPrice: 20.6,
+      }),
+      // Day1: 15:00 收 20.30（闭合 1440m -> BUY，挂至 Day2 09:35 5m 成交）
+      ...generateFullTradingDay1mBars({
+        code: codeB,
+        day: days[1],
+        defaultPrice: 20.1,
+        overrides: {
+          '15:00': { open: 20.25, close: 20.3 },
+        },
+      }),
+      // Day2: 09:30 开 20.40（09:35 5m 成交 BUY @ 20.40）；盘中回落但当日 T+1 冻结不出场
+      ...generateFullTradingDay1mBars({
+        code: codeB,
+        day: days[2],
+        defaultPrice: 20.4,
+        overrides: {
+          '09:30': { open: 20.4, close: 20.35 },
+          '14:55': { open: 19.8, close: 19.7 },
+        },
+      }),
+      // Day3: 15:00 收 18.90（较 20.30 跌破 -5% 止损线 -> 1440m 触发止损，挂至 Day4 09:35 5m 成交）
+      ...generateFullTradingDay1mBars({
+        code: codeB,
+        day: days[3],
+        defaultPrice: 19.65,
+        overrides: {
+          '09:59': { open: 19.1, close: 19.0 },
+          '10:00': { open: 18.95, close: 18.9 },
+        },
+      }),
+      // Day4: 09:30 开 18.80（09:35 5m 成交止损 SELL @ 18.80）
+      ...generateFullTradingDay1mBars({
+        code: codeB,
+        day: days[4],
+        defaultPrice: 18.8,
+        overrides: {
+          '09:30': { open: 18.8, close: 18.75 },
+        },
+      }),
+    ];
+
+    // 用同一批 1m 聚合成离线历史多周期数据
+    const benchAgg = aggregate1mBarsOffline(bench1m, [1440]);
+    const codeAAgg = aggregate1mBarsOffline(codeA1m, [5, 30]);
+    const codeBAgg = aggregate1mBarsOffline(codeB1m, [5, 1440]);
+
+    const barsBySecurityAndPeriod = new Map<string, readonly StrategyBar[]>([
+      [seriesLookupKey(benchCode, 1440), benchAgg.get(1440)!],
+      [seriesLookupKey(codeA, 5), codeAAgg.get(5)!],
+      [seriesLookupKey(codeA, 30), codeAAgg.get(30)!],
+      [seriesLookupKey(codeB, 5), codeBAgg.get(5)!],
+      [seriesLookupKey(codeB, 1440), codeBAgg.get(1440)!],
+    ]);
+
+    const registryConfig = {
+      benchmarkCode: benchCode,
+      benchmarkPeriod: 1440,
+      minBenchmarkClose: 3500,
+      buyThresholdsByCode: { [codeA]: 10.15, [codeB]: 20.1 },
+      evalPeriodByCode: { [codeA]: 30, [codeB]: 1440 },
+    };
+
+    const trailingRuleA = {
+      kind: PRICE_LEVEL_RULE_KINDS.TRAILING,
+      activationGain: 0.05,
+      drawdownRatio: 0.03,
+    } as const;
+    const stopRuleB = {
+      kind: PRICE_LEVEL_RULE_KINDS.STOP,
+      lossRatio: -0.05,
+    } as const;
+
+    const publicFrom = new Date('2026-07-07T00:00:00.000+08:00');
+    const offlineRegistry = createBenchmarkGatedRegistry(registryConfig);
+
+    // 8A. 离线权威回测
+    const offlineResult = await runDecisionFlowPortfolioBacktest({
+      plans: [
+        {
+          strategyId: 'strat_1m_a_30m',
+          securityCode: codeA,
+          flow: BENCHMARK_GUARD_FLOW,
+          registry: offlineRegistry,
+          evaluationPeriod: 30,
+          requiredBarCount: 1,
+          surveillancePeriods: [5],
+          externalContextRequirements: [
+            { securityCode: benchCode, period: 1440, minBars: 1 },
+          ],
+          exitRules: [trailingRuleA],
+          enableExternalExit: false,
+        },
+        {
+          strategyId: 'strat_1m_b_1d',
+          securityCode: codeB,
+          flow: BENCHMARK_GUARD_FLOW,
+          registry: offlineRegistry,
+          evaluationPeriod: 1440,
+          requiredBarCount: 1,
+          surveillancePeriods: [5],
+          externalContextRequirements: [
+            { securityCode: benchCode, period: 1440, minBars: 1 },
+          ],
+          exitRules: [stopRuleB],
+          enableExternalExit: false,
+        },
+      ],
+      barsBySecurityAndPeriod,
+      publicFrom,
+      executionMode: 'next_bar_open',
+      initialCashPerStrategyLi: initialCashLi,
+      cashPoolMode: 'ISOLATED',
+      slippageRatio: 0.0005,
+      feeEnabled: true,
+      lockoutRule,
+      enableExternalContext: false,
+    });
+
+    expect(offlineResult.fills).toHaveLength(4);
+
+    // 8B. 实时 1m 纵向聚合流式运行时
+    const rtRegistry = createBenchmarkGatedRegistry(registryConfig);
+    const alphaA = new DecisionFlowAlphaPlugin({
+      strategyId: 'strat_1m_a_30m',
+      flow: BENCHMARK_GUARD_FLOW,
+      registry: rtRegistry,
+      evaluationPeriod: 30,
+      requiredBarCount: 1,
+      externalContextRequirements: [
+        { securityCode: benchCode, period: 1440, minBars: 1 },
+      ],
+    });
+    const alphaB = new DecisionFlowAlphaPlugin({
+      strategyId: 'strat_1m_b_1d',
+      flow: BENCHMARK_GUARD_FLOW,
+      registry: rtRegistry,
+      evaluationPeriod: 1440,
+      requiredBarCount: 1,
+      externalContextRequirements: [
+        { securityCode: benchCode, period: 1440, minBars: 1 },
+      ],
+    });
+    const exitA = new PriceLevelPositionExitPlugin({
+      rules: [trailingRuleA],
+      executionMode: 'next_bar_open',
+      enforceT1: true,
+      lockoutRule,
+      evaluationPeriod: 30,
+    });
+    const exitB = new PriceLevelPositionExitPlugin({
+      rules: [stopRuleB],
+      executionMode: 'next_bar_open',
+      enforceT1: true,
+      lockoutRule,
+      evaluationPeriod: 1440,
+    });
+
+    const runtime = new RealtimePortfolioRuntime({
+      tradableSecurityCodes: [codeA, codeB],
+      externalContextTargets: [
+        { securityCode: benchCode, period: 1440, windowBudget: 120 },
+      ],
+      decisionPeriods: [30, 1440],
+      exitSurveillancePeriods: [5],
+      strategies: [
+        {
+          strategyId: 'strat_1m_a_30m',
+          schedule: {
+            strategyId: 'strat_1m_a_30m',
+            decisionTicks: ['BAR_CLOSE_30M'],
+            exitTicks: ['BAR_CLOSE_30M', 'BAR_CLOSE_5M'],
+          },
+          universeCodes: [codeA],
+          timeSeriesPlugins: [{ plugin: alphaA }],
+          optimizer: new PassThroughEventOptimizer(),
+          exitPlugins: [exitA],
+          exitLockoutRule: lockoutRule,
+        },
+        {
+          strategyId: 'strat_1m_b_1d',
+          schedule: {
+            strategyId: 'strat_1m_b_1d',
+            decisionTicks: ['MARKET_CLOSE_1500'],
+            exitTicks: ['MARKET_CLOSE_1500', 'BAR_CLOSE_5M'],
+          },
+          universeCodes: [codeB],
+          timeSeriesPlugins: [{ plugin: alphaB }],
+          optimizer: new PassThroughEventOptimizer(),
+          exitPlugins: [exitB],
+          exitLockoutRule: lockoutRule,
+        },
+      ],
+      ledgerOptions: {
+        cashPoolMode: 'ISOLATED',
+        initialCashByStrategyLi: new Map<StrategyId, Li>([
+          ['strat_1m_a_30m', initialCashLi],
+          ['strat_1m_b_1d', initialCashLi],
+        ]),
+      },
+      arbiter: createIsolatedArbiter(),
+      rebalancer: new AllInSingleAssetSizer({
+        bufferRatio: 0.95,
+        lotSize: 100,
+        allowPyramiding: false,
+      }),
+      broker: new MultiAssetBroker({
+        executionMode: 'next_bar_open',
+        slippageRatio: 0.0005,
+        lotSize: 100,
+        feeEnabled: true,
+      }),
+      executionMode: 'next_bar_open',
+    });
+
+    expect(runtime.aggregationPeriods).toEqual([5, 30, 1440]);
+
+    const activeFromEffectiveMs = publicFrom.getTime();
+    const allMinuteEvents = [...bench1m, ...codeA1m, ...codeB1m].map((bar) =>
+      toMinuteEvent(bar),
+    );
+    const prewarmMinuteEvents = allMinuteEvents.filter(
+      (ev) => ev.effectiveMs < activeFromEffectiveMs,
+    );
+    const activeMinuteEvents = allMinuteEvents.filter(
+      (ev) => ev.effectiveMs >= activeFromEffectiveMs,
+    );
+
+    // Day0 通过 intradayMinuteEvents 预热（严禁产生交易）
+    const prewarmSummary = await runtime.hydrate({
+      intradayMinuteEvents: prewarmMinuteEvents,
+      activeFromEffectiveMs,
+    });
+    expect(prewarmSummary.fillCount).toBe(0);
+    expect(prewarmSummary.activeEventCount).toBe(0);
+    expect(prewarmSummary.prewarmEventCount).toBeGreaterThan(0);
+
+    // 将 Day1..Day3 的 1m 按分钟分组，并在每分钟及相邻分钟内打乱跨标的到达顺序
+    const byMinuteMs = new Map<number, RealtimeMinuteBarEvent[]>();
+    for (const ev of activeMinuteEvents) {
+      const list = byMinuteMs.get(ev.barTimestampMs) ?? [];
+      list.push(ev);
+      byMinuteMs.set(ev.barTimestampMs, list);
+    }
+    const sortedMinuteMs = [...byMinuteMs.keys()].sort((a, b) => a - b);
+
+    for (let idx = 0; idx < sortedMinuteMs.length; idx += 1) {
+      const batch = [...byMinuteMs.get(sortedMinuteMs[idx])!];
+      // 确定性旋转打乱跨标的到达次序（使 bench / codeA / codeB 交替最先或最后到达）
+      const shift = idx % batch.length;
+      const shuffled = [...batch.slice(shift), ...batch.slice(0, shift)];
+      for (const ev of shuffled) {
+        const res = await runtime.ingestMinuteBar(ev);
+        expect(res.status).not.toBe('out_of_order');
+        expect(res.status).not.toBe('duplicate');
+        expect(res.status).not.toBe('ignored');
+      }
+    }
+
+    expect(runtime.getRuntimeStats().pendingBucketCount).toBe(0);
+    expect(runtime.getRuntimeStats().ignoredCount).toBe(0);
+
+    const rtFills = runtime.getAllFills();
+    const rtRejections = runtime.getAllRejections();
+    const rtLedger = runtime.getLedgerSnapshot();
+    expect(rtFills.some((f) => f.securityCode === benchCode)).toBe(false);
+    expect(rtRejections.some((r) => r.order.securityCode === benchCode)).toBe(
+      false,
+    );
+    expect(rtLedger.physicalPositions.has(benchCode)).toBe(false);
+
+    // 核心断言：全量成交、拒单、逐日 NAV、最终双层账本 100% 0 厘等价
+    expect(normalizeFillsForParity(rtFills)).toEqual(
+      normalizeFillsForParity(offlineResult.fills),
+    );
+    expect(normalizeRejectionsForParity(rtRejections)).toEqual(
+      normalizeRejectionsForParity(offlineResult.rejections),
+    );
+    expect(normalizeDailyNavForParity(runtime.getDailyNav())).toEqual(
+      normalizeDailyNavForParity(offlineResult.dailyNav),
+    );
+    expect(normalizeLedgerForParity(rtLedger)).toEqual(
+      normalizeLedgerForParity(offlineResult.finalLedgerSnapshot),
+    );
+  });
+
+  /* ─── 9. 「连续跑 vs 盘中半截 5m 桶（10:03）销毁重建水合」双跑 0 厘等价测试 ─── */
+  it('9. achieves 0-li parity between continuous 1m run and crash-destroy-hydrate rebuild mid-5m-bucket at 10:03 with raised trailing peak, pendingNextBarBatch, and active lockout', async () => {
+    const codeTrail = '600000.SH'; // 活跃持仓 + 移动止损高水位已抬升至 12.00
+    const codeLock = '000001.SZ'; // 触发止损并持有 COOLDOWN_TRADING_DAYS(2) 活跃冷却锁
+    const codePending = '600519.SH'; // 10:00 30m 触发 BUY 落入 pendingNextBarBatch，10:05 按 10:00 1m open 成交
+
+    const allCodes = [codeTrail, codeLock, codePending] as const;
+    const day0 = '2026-08-03'; // 预热日
+    const day1 = '2026-08-04'; // 建仓日
+    const day2 = '2026-08-05'; // 盘中 10:03 崩毁切点日
+    const day3 = '2026-08-06'; // 冷却日 1
+    const day4 = '2026-08-07'; // 冷却日 2
+    const day5 = '2026-08-10'; // 冷却满期解锁日
+
+    const activeFromEffectiveMs = new Date(
+      `${day1}T00:00:00.000+08:00`,
+    ).getTime();
+    // 切点：Day2 10:03（已完成 10:00、10:01、10:02 三根 1m，[10:00, 10:05) 5m 桶与 [10:00, 10:30) 30m 桶均在半截形成中）
+    const cutpointLastMinuteMs = new Date(
+      `${day2}T10:02:00.000+08:00`,
+    ).getTime();
+
+    const buildRuntime = (): RealtimePortfolioRuntime => {
+      const makeEntryPlugin = (
+        id: string,
+        predicate: (close: number) => boolean,
+      ): FactorPlugin => ({
+        id,
+        name: id,
+        category: 'TECHNICAL',
+        version: '1.0.0',
+        description:
+          'Deterministic 30m entry trigger for mid-bucket restart test',
+        evaluate: async (ctx) => {
+          const series = ctx.attributes.get(
+            contextSeriesKey(ctx.securityCode, 30),
+          ) as readonly ProjectedStrategyBar[] | undefined;
+          const close = series?.[series.length - 1]?.ohlc.effective?.close ?? 0;
+          return predicate(close)
+            ? { action: 'BUY', reason: 'mid_bucket_entry' }
+            : { action: 'NEUTRAL', reason: 'hold' };
+        },
+      });
+
+      const trailingExitA = createTrailing5mExitPlugin({
+        id: 'test.s3a1b.trail_5m_a',
+        activationGain: 0.1,
+        drawdownRatio: 0.03,
+      });
+      const stopExitB = createTrailing5mExitPlugin({
+        id: 'test.s3a1b.lock_5m_b',
+        activationGain: 0.01,
+        drawdownRatio: 0.02,
+        lockoutRule: {
+          kind: 'COOLDOWN_TRADING_DAYS',
+          tradingDays: 2,
+          reason: 'post_exit_2d_cooldown',
+        },
+      });
+
+      const initialCash = yuanToLi(100_000);
+      return new RealtimePortfolioRuntime({
+        tradableSecurityCodes: allCodes,
+        decisionPeriods: [30],
+        exitSurveillancePeriods: [5],
+        strategies: [
+          {
+            strategyId: 'strat_mb_trail',
+            schedule: {
+              strategyId: 'strat_mb_trail',
+              decisionTicks: ['BAR_CLOSE_30M'],
+              exitTicks: ['BAR_CLOSE_5M'],
+            },
+            universeCodes: [codeTrail],
+            timeSeriesPlugins: [
+              {
+                plugin: makeEntryPlugin(
+                  'p_mb_trail',
+                  (close) => close >= 10.0 && close <= 10.2,
+                ),
+              },
+            ],
+            optimizer: new PassThroughEventOptimizer(),
+            exitPlugins: [trailingExitA],
+          },
+          {
+            strategyId: 'strat_mb_lock',
+            schedule: {
+              strategyId: 'strat_mb_lock',
+              decisionTicks: ['BAR_CLOSE_30M'],
+              exitTicks: ['BAR_CLOSE_5M'],
+            },
+            universeCodes: [codeLock],
+            timeSeriesPlugins: [
+              {
+                // 持续高于 19.0：检验重启后冷却锁在 Day2..Day4 严格拦截，Day5 解锁后重新成交
+                plugin: makeEntryPlugin('p_mb_lock', (close) => close >= 19.0),
+              },
+            ],
+            optimizer: new PassThroughEventOptimizer(),
+            exitPlugins: [stopExitB],
+            exitLockoutRule: {
+              kind: 'COOLDOWN_TRADING_DAYS',
+              tradingDays: 2,
+              reason: 'post_exit_2d_cooldown',
+            },
+          },
+          {
+            strategyId: 'strat_mb_pending',
+            schedule: {
+              strategyId: 'strat_mb_pending',
+              decisionTicks: ['BAR_CLOSE_30M'],
+              exitTicks: ['BAR_CLOSE_5M'],
+            },
+            universeCodes: [codePending],
+            timeSeriesPlugins: [
+              {
+                // 仅在 Day2 10:00 30m close=50.50 触发 BUY，挂入 pendingNextBarBatch
+                plugin: makeEntryPlugin(
+                  'p_mb_pending',
+                  (close) => close >= 50.4 && close <= 50.6,
+                ),
+              },
+            ],
+            optimizer: new PassThroughEventOptimizer(),
+          },
+        ],
+        ledgerOptions: {
+          cashPoolMode: 'ISOLATED',
+          initialCashByStrategyLi: new Map<StrategyId, Li>([
+            ['strat_mb_trail', initialCash],
+            ['strat_mb_lock', initialCash],
+            ['strat_mb_pending', initialCash],
+          ]),
+        },
+        arbiter: createIsolatedArbiter(),
+        rebalancer: new AllInSingleAssetSizer({
+          bufferRatio: 0.95,
+          lotSize: 100,
+          allowPyramiding: false,
+        }),
+        broker: new MultiAssetBroker({
+          executionMode: 'next_bar_open',
+          slippageRatio: 0.0005,
+          lotSize: 100,
+          feeEnabled: true,
+        }),
+        executionMode: 'next_bar_open',
+      });
+    };
+
+    // 构造全 6 个交易日完整 1m 数据流
+    const day0BarsByCode: Record<(typeof allCodes)[number], StrategyBar[]> = {
+      [codeTrail]: generateFullTradingDay1mBars({
+        code: codeTrail,
+        day: day0,
+        defaultPrice: 10.1,
+      }),
+      [codeLock]: generateFullTradingDay1mBars({
+        code: codeLock,
+        day: day0,
+        defaultPrice: 20.0,
+      }),
+      [codePending]: generateFullTradingDay1mBars({
+        code: codePending,
+        day: day0,
+        defaultPrice: 50.5,
+      }),
+    };
+
+    const day1BarsByCode: Record<(typeof allCodes)[number], StrategyBar[]> = {
+      // Day1: 10:00 30m 触发 trail / lock 买入，10:05 5m 成交；尾盘抬高 lock 峰值至 21.0
+      [codeTrail]: generateFullTradingDay1mBars({
+        code: codeTrail,
+        day: day1,
+        defaultPrice: 10.1,
+        overrides: {
+          '10:00': { open: 10.0, close: 10.15 },
+          '10:05': { open: 10.2, close: 10.4 },
+        },
+      }),
+      [codeLock]: generateFullTradingDay1mBars({
+        code: codeLock,
+        day: day1,
+        defaultPrice: 20.0,
+        overrides: {
+          '10:00': { open: 20.0, close: 20.5 },
+          '10:04': { open: 20.8, close: 21.0 },
+        },
+      }),
+      [codePending]: generateFullTradingDay1mBars({
+        code: codePending,
+        day: day1,
+        defaultPrice: 49.0,
+      }),
+    };
+
+    const day2BarsByCode: Record<(typeof allCodes)[number], StrategyBar[]> = {
+      // Day2:
+      // - 09:34 收 12.00 -> 09:35 5m 将 trail 移动止损高水位抬升至 12.00（+20%）！
+      // - 10:00..10:02 维持 11.85（切点 10:03 尚未回撤超 3%）；
+      // - 10:03..10:04 跌至 11.50（回撤 4.17% > 3%，依赖重启前 12.00 高水位在 10:05 5m 触发移动止损！）
+      // - 10:05 开 11.45 -> 10:10 5m 卖出成交 @ 11.45
+      [codeTrail]: generateFullTradingDay1mBars({
+        code: codeTrail,
+        day: day2,
+        defaultPrice: 11.85,
+        overrides: {
+          '09:34': { open: 11.9, close: 12.0 },
+          '09:35': { open: 11.9, close: 11.85 },
+          '10:00': {
+            open: 11.85,
+            high: 11.92,
+            low: 11.82,
+            close: 11.86,
+            volume: '2500',
+          },
+          '10:01': {
+            open: 11.86,
+            high: 11.95,
+            low: 11.83,
+            close: 11.84,
+            volume: '2600',
+          },
+          '10:02': {
+            open: 11.84,
+            high: 11.88,
+            low: 11.8,
+            close: 11.82,
+            volume: '2700',
+          },
+          '10:03': {
+            open: 11.7,
+            high: 11.75,
+            low: 11.58,
+            close: 11.6,
+            volume: '3000',
+          },
+          '10:04': {
+            open: 11.6,
+            high: 11.62,
+            low: 11.48,
+            close: 11.5,
+            volume: '3200',
+          },
+          '10:05': { open: 11.45, close: 11.42 },
+        },
+      }),
+      // Day2:
+      // - 09:34 收 20.10 -> 09:35 5m 回撤 (21.0-20.1)/21.0 = 4.28% 触发止损 + 2 日冷却锁
+      // - 09:35 开 20.00 -> 09:40 5m 卖出成交 @ 20.00
+      // - 10:00 30m 及之后持续 20.20（若冷却锁有效，Day2 买入必被阻断）
+      [codeLock]: generateFullTradingDay1mBars({
+        code: codeLock,
+        day: day2,
+        defaultPrice: 20.2,
+        overrides: {
+          '09:34': { open: 20.2, close: 20.1 },
+          '09:35': { open: 20.0, close: 20.1 },
+          '09:40': { open: 20.15, close: 20.2 },
+        },
+      }),
+      // Day2:
+      // - 09:59 收 50.50 -> 10:00 30m 触发 BUY 落入 pendingNextBarBatch！
+      // - 10:00 开 50.60（重启前已喂入半截 5m 桶！），10:03 故意跳价开 51.30（若半截桶丢失将错按 51.30 成交！）
+      // - 10:04 闭合 [10:00, 10:05) 5m，必须严格按重启前 10:00 的 open=50.60 成交 BUY！
+      [codePending]: generateFullTradingDay1mBars({
+        code: codePending,
+        day: day2,
+        defaultPrice: 49.5,
+        overrides: {
+          '09:59': { open: 50.4, close: 50.5 },
+          '10:00': { open: 50.6, close: 50.7, volume: '1500' },
+          '10:01': { open: 50.7, close: 50.8, volume: '1600' },
+          '10:02': { open: 50.8, close: 50.9, volume: '1700' },
+          '10:03': { open: 51.3, close: 51.35, volume: '1800' },
+          '10:04': { open: 51.35, close: 51.4, volume: '1900' },
+          '10:05': { open: 51.4, close: 51.5 },
+        },
+      }),
+    };
+
+    const makeLaterDayBars = (day: string, lockPrice: number) => ({
+      [codeTrail]: generateFullTradingDay1mBars({
+        code: codeTrail,
+        day,
+        defaultPrice: 11.4,
+      }),
+      [codeLock]: generateFullTradingDay1mBars({
+        code: codeLock,
+        day,
+        defaultPrice: lockPrice,
+      }),
+      [codePending]: generateFullTradingDay1mBars({
+        code: codePending,
+        day,
+        defaultPrice: 51.5,
+      }),
+    });
+
+    const day3BarsByCode = makeLaterDayBars(day3, 20.5);
+    const day4BarsByCode = makeLaterDayBars(day4, 20.6);
+    const day5BarsByCode = makeLaterDayBars(day5, 20.8);
+
+    const mergeChronological1m = (
+      groups: readonly Record<(typeof allCodes)[number], StrategyBar[]>[],
+    ): RealtimeMinuteBarEvent[] => {
+      const events: RealtimeMinuteBarEvent[] = [];
+      for (const group of groups) {
+        for (const code of allCodes) {
+          for (const bar of group[code]) {
+            events.push(toMinuteEvent(bar));
+          }
+        }
+      }
+      events.sort((a, b) =>
+        a.barTimestampMs !== b.barTimestampMs
+          ? a.barTimestampMs - b.barTimestampMs
+          : a.securityCode.localeCompare(b.securityCode),
+      );
+      return events;
+    };
+
+    const day0MinuteEvents = mergeChronological1m([day0BarsByCode]);
+    const day1MinuteEvents = mergeChronological1m([day1BarsByCode]);
+    const day2MinuteEvents = mergeChronological1m([day2BarsByCode]);
+    const day3To5MinuteEvents = mergeChronological1m([
+      day3BarsByCode,
+      day4BarsByCode,
+      day5BarsByCode,
+    ]);
+
+    const day2UpTo1003 = day2MinuteEvents.filter(
+      (ev) => ev.barTimestampMs <= cutpointLastMinuteMs,
+    );
+    const day2After1003 = day2MinuteEvents.filter(
+      (ev) => ev.barTimestampMs > cutpointLastMinuteMs,
+    );
+
+    // 9A. 跑法 A：单实例从头连续喂 1m 跑到尾
+    const runA = buildRuntime();
+    const prewarmA = await runA.hydrate({
+      intradayMinuteEvents: day0MinuteEvents,
+      activeFromEffectiveMs,
+    });
+    expect(prewarmA.fillCount).toBe(0);
+
+    for (const ev of [
+      ...day1MinuteEvents,
+      ...day2MinuteEvents,
+      ...day3To5MinuteEvents,
+    ]) {
+      const res = await runA.ingestMinuteBar(ev);
+      expect(res.status).not.toBe('out_of_order');
+      expect(res.status).not.toBe('duplicate');
+    }
+
+    // 9B. 跑法 B：实例 1 跑到 Day2 10:03（半截 5m 桶）验证活跃态后销毁 -> 实例 2 混合水合（历史多周期 + 当日 09:30..10:02 1m）-> 边界重放 2 条重复 1m -> 继续跑到尾
+    const runB1 = buildRuntime();
+    await runB1.hydrate({
+      intradayMinuteEvents: day0MinuteEvents,
+      activeFromEffectiveMs,
+    });
+    for (const ev of [...day1MinuteEvents, ...day2UpTo1003]) {
+      await runB1.ingestMinuteBar(ev);
+    }
+
+    // 验证切点 10:03 当下全部复杂盘中状态同时活跃
+    const cutpointStats = runB1.getRuntimeStats();
+    expect(cutpointStats.hasPendingNextBarBatch).toBe(true);
+    expect(cutpointStats.activeLockoutCount).toBeGreaterThanOrEqual(1);
+    expect(
+      runB1.getLedgerSnapshot().physicalPositions.get(codeTrail)?.totalShares,
+    ).toBeGreaterThan(0);
+    // 10:00..10:02 尚未闭合 10:05，因此已提交高水位仍停留在 10:00
+    expect(cutpointStats.lastCommittedEffectiveMs).toBe(
+      new Date(`${day2}T10:00:00.000+08:00`).getTime(),
+    );
+
+    // 构造前序历史多周期事件（Day0 + Day1 的 5m 与 30m，模拟来自 MySQL 历史持久层）
+    const historicalEvents: RealtimeBarEvent[] = [];
+    for (const code of allCodes) {
+      const hist1m = [...day0BarsByCode[code], ...day1BarsByCode[code]];
+      const agg = aggregate1mBarsOffline(hist1m, [5, 30]);
+      for (const bar of [...agg.get(5)!, ...agg.get(30)!]) {
+        historicalEvents.push(toEvent(bar));
+      }
+    }
+
+    // 销毁实例 1，重建全新实例 2 执行「历史多周期 + 当日截至 10:03 的 1m」混合水合
+    const runB2 = buildRuntime();
+    const hydrateB2 = await runB2.hydrate({
+      historicalEvents,
+      intradayMinuteEvents: day2UpTo1003,
+      activeFromEffectiveMs,
+    });
+    expect(hydrateB2.lastCommittedEffectiveMs).toBe(
+      new Date(`${day2}T10:00:00.000+08:00`).getTime(),
+    );
+    expect(hydrateB2.hasPendingNextBarBatch).toBe(true);
+    expect(hydrateB2.activeLockoutCount).toBeGreaterThanOrEqual(1);
+    expect(
+      hydrateB2.ledgerSnapshot.physicalPositions.get(codeTrail)?.totalShares,
+    ).toBe(
+      runB1.getLedgerSnapshot().physicalPositions.get(codeTrail)?.totalShares,
+    );
+
+    // 边界刻意重放 2 条已水合的 1m（10:01 与 10:02）验证幂等去重且绝不污染半截桶
+    const boundaryDup1 = day2UpTo1003[day2UpTo1003.length - 1];
+    const boundaryDup2 = day2UpTo1003[day2UpTo1003.length - 4];
+    const dupRes1 = await runB2.ingestMinuteBar(boundaryDup1);
+    const dupRes2 = await runB2.ingestMinuteBar(boundaryDup2);
+    expect(dupRes1.status).toBe('duplicate');
+    expect(dupRes1.steps).toHaveLength(0);
+    expect(dupRes2.status).toBe('duplicate');
+    expect(dupRes2.steps).toHaveLength(0);
+    expect(runB2.getRuntimeStats().duplicateCount).toBe(2);
+
+    // 无缝接续喂入 Day2 10:03、10:04 及之后全部 1m Bar
+    for (const ev of [...day2After1003, ...day3To5MinuteEvents]) {
+      const res = await runB2.ingestMinuteBar(ev);
+      expect(res.status).not.toBe('out_of_order');
+      expect(res.status).not.toBe('duplicate');
+    }
+
+    const fillsA = runA.getAllFills();
+    const fillsB = runB2.getAllFills();
+
+    // 验证切点后关键成交全部真实发生且半截桶开盘价 50.60（含 0.05% 滑点）精确保真：
+    const pendingFillB = fillsB.find(
+      (f) => f.securityCode === codePending && f.side === 'BUY',
+    );
+    expect(pendingFillB).toBeDefined();
+    expect(pendingFillB!.effectiveTime.getTime()).toBe(
+      new Date(`${day2}T10:05:00.000+08:00`).getTime(),
+    );
+    // 若半截桶丢失则会误用 10:03 open=51.30；精确衔接后价格必接近 50.60*(1+0.0005)=50.6253
+    expect(pendingFillB!.priceLi).toBeLessThan(yuanToLi(51.0));
+
+    // trail 依赖重建的高水位 12.00 在 10:05 触发移动止损并在 10:10 成交 SELL
+    expect(
+      fillsB.some((f) => f.securityCode === codeTrail && f.side === 'SELL'),
+    ).toBe(true);
+    // lock 冷却锁在 Day2..Day4 阻断，Day5 解锁后重新买入（2 次 BUY + 1 次 SELL）
+    expect(
+      fillsB.filter((f) => f.securityCode === codeLock && f.side === 'BUY'),
+    ).toHaveLength(2);
+
+    // 终极 0 厘等价断言（含切点后每一笔成交、拒单、逐日 NAV 与最终双层账本）
+    expect(normalizeFillsForParity(fillsB)).toEqual(
+      normalizeFillsForParity(fillsA),
+    );
+    expect(normalizeRejectionsForParity(runB2.getAllRejections())).toEqual(
+      normalizeRejectionsForParity(runA.getAllRejections()),
+    );
+    expect(normalizeDailyNavForParity(runB2.getDailyNav())).toEqual(
+      normalizeDailyNavForParity(runA.getDailyNav()),
+    );
+    expect(normalizeLedgerForParity(runB2.getLedgerSnapshot())).toEqual(
+      normalizeLedgerForParity(runA.getLedgerSnapshot()),
+    );
+  });
+
+  /* ─── 10. 1m 层幂等去重、乱序拦截与 discarded 1m 停牌推进测试 ─── */
+  it('10. enforces 1m idempotency without polluting open buckets, blocks out-of-order 1m bars, and advances cross-section on discarded boundary 1m events', async () => {
+    const codeA = '600000.SH';
+    const codeB = '000001.SZ';
+    const day = '2026-09-01';
+    const captured5mBars: StrategyBar[] = [];
+
+    const barRecorder: ContextBlackboardEvaluator = {
+      id: 'test.s3a1b.bar_recorder',
+      evaluate(_bb, slice) {
+        for (const bar of slice.barsBySecurity.values()) {
+          if (bar.period === 5) {
+            captured5mBars.push(bar);
+          }
+        }
+      },
+    };
+
+    const runtime = new RealtimePortfolioRuntime({
+      tradableSecurityCodes: [codeA, codeB],
+      decisionPeriods: [5],
+      contextEvaluators: [barRecorder],
+      strategies: [
+        {
+          strategyId: 's_1m_guard',
+          schedule: {
+            strategyId: 's_1m_guard',
+            decisionTicks: ['BAR_CLOSE_5M'],
+            exitTicks: [],
+          },
+          universeCodes: [codeA, codeB],
+          optimizer: new PassThroughEventOptimizer(),
+        },
+      ],
+      ledgerOptions: {
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(100_000),
+      },
+      enableSkipTickFastPath: false,
+    });
+
+    // 10A. 未闭合 [09:30, 09:35) 桶内重复喂入同一 1m（带极端高价 999 与巨量 999999）不得污染高低点与成交量
+    const a0930 = toMinuteEvent(
+      makeMinuteBar(
+        codeA,
+        day,
+        '09:30',
+        { open: 10, high: 10.2, low: 9.9, close: 10.1 },
+        { volume: '100', amount: '1010' },
+      ),
+    );
+    const a0931 = toMinuteEvent(
+      makeMinuteBar(
+        codeA,
+        day,
+        '09:31',
+        { open: 10.1, high: 10.3, low: 10.0, close: 10.2 },
+        { volume: '200', amount: '2040' },
+      ),
+    );
+    const a0931PollutedDup = toMinuteEvent(
+      makeMinuteBar(
+        codeA,
+        day,
+        '09:31',
+        { open: 990, high: 999, low: 1, close: 995 },
+        { volume: '999999', amount: '9999999' },
+      ),
+    );
+    const a0932 = toMinuteEvent(
+      makeMinuteBar(
+        codeA,
+        day,
+        '09:32',
+        { open: 10.2, high: 10.4, low: 10.1, close: 10.3 },
+        { volume: '300', amount: '3090' },
+      ),
+    );
+    const a0933 = toMinuteEvent(
+      makeMinuteBar(
+        codeA,
+        day,
+        '09:33',
+        { open: 10.3, high: 10.5, low: 10.2, close: 10.4 },
+        { volume: '400', amount: '4160' },
+      ),
+    );
+    const a0934 = toMinuteEvent(
+      makeMinuteBar(
+        codeA,
+        day,
+        '09:34',
+        { open: 10.4, high: 10.6, low: 10.3, close: 10.5 },
+        { volume: '500', amount: '5250' },
+      ),
+    );
+
+    expect((await runtime.ingestMinuteBar(a0930)).status).toBe('buffered');
+    expect((await runtime.ingestMinuteBar(a0931)).status).toBe('buffered');
+
+    const dupInSlot = await runtime.ingestMinuteBar(a0931PollutedDup);
+    expect(dupInSlot.status).toBe('duplicate');
+    expect(dupInSlot.steps).toHaveLength(0);
+    expect(runtime.getRuntimeStats().duplicateCount).toBe(1);
+
+    // 跳过 09:32 先喂 09:33，再喂迟到的 09:32 -> 触发标的 1m 高水位乱序拦截
+    expect((await runtime.ingestMinuteBar(a0933)).status).toBe('buffered');
+    const oooWithinSlot = await runtime.ingestMinuteBar(a0932);
+    expect(oooWithinSlot.status).toBe('out_of_order');
+    expect(oooWithinSlot.steps).toHaveLength(0);
+    expect(oooWithinSlot.reason).toBeDefined();
+    expect(runtime.getRuntimeStats().outOfOrderCount).toBe(1);
+
+    // 喂入 codeA 09:34 闭合 [09:30, 09:35)（应仅含 09:30/09:31/09:33/09:34 四根，未被重复 09:31 或乱序 09:32 污染）
+    expect((await runtime.ingestMinuteBar(a0934)).status).toBe('buffered');
+
+    // codeB 正常喂入 09:30..09:34，促成 09:35 横截面提交
+    for (const hhmm of ['09:30', '09:31', '09:32', '09:33', '09:34']) {
+      await runtime.ingestMinuteBar(
+        toMinuteEvent(
+          makeMinuteBar(
+            codeB,
+            day,
+            hhmm,
+            { open: 20, high: 20.2, low: 19.9, close: 20.1 },
+            { volume: '100' },
+          ),
+        ),
+      );
+    }
+
+    const barA0935 = captured5mBars.find(
+      (b) =>
+        b.securityCode === codeA &&
+        b.timestamp.getTime() ===
+          new Date(`${day}T09:35:00.000+08:00`).getTime(),
+    );
+    expect(barA0935).toBeDefined();
+    expect(barA0935!.open).toBe(10);
+    expect(barA0935!.high).toBe(10.6); // 未被 999 污染
+    expect(barA0935!.low).toBe(9.9); // 未被 1 污染
+    expect(barA0935!.close).toBe(10.5);
+    expect(barA0935!.volume).toBe('1200'); // 100 + 200 + 400 + 500（不含重复 999999 与乱序 300）
+    expect(barA0935!.type).toBe('incomplete');
+
+    // 10B. 引擎高水位已提交至 09:35，喂入早于已提交高水位的过期 1m Bar（如前一日 14:55）-> out_of_order
+    const stalePrevDay = toMinuteEvent(
+      makeMinuteBar(codeB, '2026-08-31', '14:55', { open: 99, close: 99 }),
+    );
+    const oooCommitted = await runtime.ingestMinuteBar(stalePrevDay);
+    expect(oooCommitted.status).toBe('out_of_order');
+    expect(oooCommitted.steps).toHaveLength(0);
+    expect(runtime.getRuntimeStats().outOfOrderCount).toBe(2);
+
+    // 10C. 停牌 discarded 1m 推进：在 [09:35, 09:40) 期间 codeA 正常成交，codeB 全程 discarded
+    for (const hhmm of ['09:35', '09:36', '09:37', '09:38', '09:39']) {
+      await runtime.ingestMinuteBar(
+        toMinuteEvent(
+          makeMinuteBar(
+            codeA,
+            day,
+            hhmm,
+            { open: 10.5, close: 10.6 },
+            { volume: '100' },
+          ),
+        ),
+      );
+    }
+    // 此时 codeA 09:40 5m 已挂起等待 codeB
+    expect(runtime.getRuntimeStats().pendingBucketCount).toBe(1);
+
+    // codeB 在非边界分钟（09:35..09:38）收到 discarded -> 不提前释放横截面
+    for (const hhmm of ['09:35', '09:36', '09:37', '09:38']) {
+      const midDiscarded = await runtime.ingestMinuteBar(
+        toMinuteEvent(
+          makeMinuteBar(
+            codeB,
+            day,
+            hhmm,
+            { open: 20, close: 20 },
+            { volume: '0' },
+          ),
+          'discarded',
+        ),
+      );
+      expect(midDiscarded.status).toBe('buffered');
+      expect(midDiscarded.steps).toHaveLength(0);
+    }
+    expect(runtime.getRuntimeStats().pendingBucketCount).toBe(1);
+
+    // codeB 在 5m 闭合边界分钟 09:39 收到 discarded -> 自动转投 09:40 5m 缺席通知，横截面立即推进！
+    const boundaryDiscarded = await runtime.ingestMinuteBar(
+      toMinuteEvent(
+        makeMinuteBar(
+          codeB,
+          day,
+          '09:39',
+          { open: 20, close: 20 },
+          { volume: '0' },
+        ),
+        'discarded',
+      ),
+    );
+    expect(boundaryDiscarded.status).toBe('committed');
+    expect(boundaryDiscarded.steps).toHaveLength(1);
+    expect(boundaryDiscarded.steps[0].effectiveTime.getTime()).toBe(
+      new Date(`${day}T09:40:00.000+08:00`).getTime(),
+    );
+    expect(runtime.getRuntimeStats().pendingBucketCount).toBe(0);
+    // 仅 codeA 出现于 09:40 切片，停牌的 codeB 缺席
+    expect(
+      captured5mBars
+        .filter(
+          (b) =>
+            b.timestamp.getTime() ===
+            new Date(`${day}T09:40:00.000+08:00`).getTime(),
+        )
+        .map((b) => b.securityCode),
+    ).toEqual([codeA]);
+
+    // 10D. 仅配置 1m 周期时自动安全旁路 RealtimePeriodBuilder（aggregationPeriods 为空）
+    const minuteOnlyRuntime = new RealtimePortfolioRuntime({
+      tradableSecurityCodes: [codeA],
+      decisionPeriods: [1],
+      strategies: [
+        {
+          strategyId: 's_1m_only',
+          schedule: {
+            strategyId: 's_1m_only',
+            decisionTicks: ['BAR_CLOSE_30M'],
+            exitTicks: [],
+          },
+          universeCodes: [codeA],
+          optimizer: new PassThroughEventOptimizer(),
+        },
+      ],
+      ledgerOptions: {
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(50_000),
+      },
+      enableSkipTickFastPath: false,
+    });
+    expect(minuteOnlyRuntime.aggregationPeriods).toEqual([]);
+    const directRes = await minuteOnlyRuntime.ingestMinuteBar(a0930);
+    expect(directRes.status).toBe('committed');
+    expect(directRes.steps).toHaveLength(1);
+  });
+
+  /* ─── 11. RealtimePeriodBuilder 终端桶（11:30 / 15:00）与外部上下文标的协同闭合测试 ─── */
+  it('11. coordinates 11:30 and 15:00 terminal bucket closures with external context security in strict priority order', async () => {
+    const codeA = '600000.SH';
+    const codeB = '000001.SZ';
+    const benchCode = '000300.SH';
+    const day = '2026-10-12';
+
+    const tickTrace: Array<{
+      readonly effectiveMs: number;
+      readonly tickKind: string;
+      readonly benchDailyClose: number | undefined;
+      readonly barClosesByCode: Readonly<Record<string, number>>;
+      readonly barTypesByCode: Readonly<Record<string, string>>;
+      readonly barVolumesByCode: Readonly<Record<string, string | null>>;
+    }> = [];
+
+    const traceEvaluator: ContextBlackboardEvaluator = {
+      id: 'test.s3a1b.terminal_trace',
+      evaluate(blackboard, slice) {
+        const benchSeries = blackboard.get(
+          createContextKey<readonly ProjectedStrategyBar[]>(
+            contextSeriesKey(benchCode, 1440),
+          ),
+        );
+        const benchDailyClose =
+          benchSeries?.[benchSeries.length - 1]?.ohlc.effective?.close;
+        const barClosesByCode: Record<string, number> = {};
+        const barTypesByCode: Record<string, string> = {};
+        const barVolumesByCode: Record<string, string | null> = {};
+        for (const [code, bar] of slice.barsBySecurity) {
+          barClosesByCode[code] = bar.close;
+          barTypesByCode[code] = bar.type;
+          barVolumesByCode[code] = bar.volume;
+        }
+        tickTrace.push({
+          effectiveMs: slice.effectiveTime.getTime(),
+          tickKind: slice.tickKind,
+          benchDailyClose,
+          barClosesByCode,
+          barTypesByCode,
+          barVolumesByCode,
+        });
+      },
+    };
+
+    const runtime = new RealtimePortfolioRuntime({
+      tradableSecurityCodes: [codeA, codeB],
+      externalContextTargets: [
+        { securityCode: benchCode, period: 1440, windowBudget: 60 },
+      ],
+      decisionPeriods: [30, 1440],
+      exitSurveillancePeriods: [5],
+      contextEvaluators: [traceEvaluator],
+      strategies: [
+        {
+          strategyId: 's_terminal',
+          schedule: {
+            strategyId: 's_terminal',
+            decisionTicks: ['BAR_CLOSE_30M', 'MARKET_CLOSE_1500'],
+            exitTicks: ['BAR_CLOSE_5M'],
+          },
+          universeCodes: [codeA, codeB],
+          optimizer: new PassThroughEventOptimizer(),
+        },
+      ],
+      ledgerOptions: {
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(100_000),
+      },
+      enableSkipTickFastPath: false,
+    });
+
+    const morningA = generateFullTradingDay1mBars({
+      code: codeA,
+      day,
+      defaultPrice: 10.0,
+      overrides: {
+        '11:30': {
+          open: 10.4,
+          high: 10.5,
+          low: 10.3,
+          close: 10.45,
+          volume: '5000',
+        },
+        '15:00': {
+          open: 10.8,
+          high: 10.9,
+          low: 10.75,
+          close: 10.88,
+          volume: '8000',
+        },
+      },
+    });
+    const morningB = generateFullTradingDay1mBars({
+      code: codeB,
+      day,
+      defaultPrice: 20.0,
+      overrides: {
+        '15:00': {
+          open: 20.6,
+          high: 20.7,
+          low: 20.5,
+          close: 20.66,
+          volume: '6000',
+        },
+      },
+    });
+    const fullBench = generateFullTradingDay1mBars({
+      code: benchCode,
+      day,
+      defaultPrice: 3600,
+      overrides: {
+        '15:00': {
+          open: 3650,
+          high: 3660,
+          low: 3640,
+          close: 3655,
+          volume: '9000',
+        },
+      },
+    });
+
+    const morning1130Ms = new Date(`${day}T11:30:00.000+08:00`).getTime();
+    const morning1131Ms = morning1130Ms + MINUTE_MS;
+    const afternoon1500Ms = new Date(`${day}T15:00:00.000+08:00`).getTime();
+    const afternoon1501Ms = afternoon1500Ms + MINUTE_MS;
+
+    // 11A. 喂入早盘 09:30..11:29（全部常规 120 分钟），验证 11:29 绝不提前闭合 11:30 末根 5m/30m
+    for (let i = 0; i < 120; i += 1) {
+      await runtime.ingestMinuteBar(toMinuteEvent(morningA[i]));
+      await runtime.ingestMinuteBar(toMinuteEvent(morningB[i]));
+      await runtime.ingestMinuteBar(toMinuteEvent(fullBench[i]));
+    }
+    expect(
+      tickTrace.some(
+        (t) =>
+          t.effectiveMs === morning1130Ms || t.effectiveMs === morning1131Ms,
+      ),
+    ).toBe(false);
+    expect(runtime.getRuntimeStats().pendingBucketCount).toBe(0);
+
+    // 11B. 喂入 11:30 早盘终端桶：
+    // - codeA 正常封存（竞价 close=10.45，volume=5000 被吸收进 11:30 5m & 30m）
+    // - codeB 终端桶 discarded（模拟午休无竞价打印，但 11:25..11:29 常规成分齐，仍须闭合出 complete 的 11:30 5m & 30m！）
+    const a1130Res = await runtime.ingestMinuteBar(
+      toMinuteEvent(morningA[120]),
+    );
+    expect(a1130Res.status).toBe('buffered');
+    expect(a1130Res.steps).toHaveLength(0);
+
+    await runtime.ingestMinuteBar(toMinuteEvent(fullBench[120]));
+
+    const b1130Res = await runtime.ingestMinuteBar(
+      toMinuteEvent(morningB[120], 'discarded'),
+    );
+    expect(b1130Res.status).toBe('committed');
+    expect(b1130Res.steps.map((s) => s.tickKind)).toEqual([
+      'BAR_CLOSE_5M',
+      'BAR_CLOSE_30M',
+    ]);
+
+    const morningTerminalTicks = tickTrace.filter(
+      (t) => t.effectiveMs === morning1131Ms,
+    );
+    expect(morningTerminalTicks.map((t) => t.tickKind)).toEqual([
+      'BAR_CLOSE_5M',
+      'BAR_CLOSE_30M',
+    ]);
+    // codeA 吸收 11:30 终端价 10.45 与成交量（5 常规*1000 + 终端 5000 = 10000）
+    expect(morningTerminalTicks[0].barClosesByCode[codeA]).toBe(10.45);
+    expect(morningTerminalTicks[0].barVolumesByCode[codeA]).toBe('10000');
+    expect(morningTerminalTicks[0].barTypesByCode[codeA]).toBe('complete');
+    // codeB 11:30 discarded 仍闭合为 complete（常规 5 根齐全，volume=5000）
+    expect(morningTerminalTicks[0].barTypesByCode[codeB]).toBe('complete');
+    expect(morningTerminalTicks[0].barVolumesByCode[codeB]).toBe('5000');
+    // 早盘收盘严禁闭合日线 1440m
+    expect(morningTerminalTicks[0].benchDailyClose).toBeUndefined();
+
+    // 11C. 喂入午盘 13:00..14:59（120 分钟），验证 14:59 不提前闭合 15:00 5m/30m/1440m
+    for (let i = 121; i < 241; i += 1) {
+      await runtime.ingestMinuteBar(toMinuteEvent(morningA[i]));
+      await runtime.ingestMinuteBar(toMinuteEvent(morningB[i]));
+      await runtime.ingestMinuteBar(toMinuteEvent(fullBench[i]));
+    }
+    expect(
+      tickTrace.some(
+        (t) =>
+          t.effectiveMs === afternoon1500Ms ||
+          t.effectiveMs === afternoon1501Ms,
+      ),
+    ).toBe(false);
+
+    // 11D. 15:00 尾盘终端桶：刻意先喂 codeA 与 codeB，最后喂外部上下文标的 benchCode！
+    // 由于 benchCode 1440m 属同刻 15:01 背景板（优先级 0），在 benchCode 到达前 5m/30m/1440m 必须严格挂起等待！
+    const a1500Res = await runtime.ingestMinuteBar(
+      toMinuteEvent(morningA[241]),
+    );
+    expect(a1500Res.status).toBe('buffered');
+    expect(a1500Res.steps).toHaveLength(0);
+
+    const b1500Res = await runtime.ingestMinuteBar(
+      toMinuteEvent(morningB[241]),
+    );
+    expect(b1500Res.status).toBe('buffered');
+    expect(b1500Res.steps).toHaveLength(0);
+    expect(tickTrace.some((t) => t.effectiveMs === afternoon1501Ms)).toBe(
+      false,
+    );
+
+    // 外部上下文标的 benchCode 到达 15:00 -> 瞬间按 背景板(bench 1440m) -> 5m -> 30m -> 1440m 严格顺序协同闭合！
+    const bench1500Res = await runtime.ingestMinuteBar(
+      toMinuteEvent(fullBench[241]),
+    );
+    expect(bench1500Res.status).toBe('committed');
+    expect(bench1500Res.steps.map((s) => s.tickKind)).toEqual([
+      'BAR_CLOSE_5M',
+      'BAR_CLOSE_30M',
+      'MARKET_CLOSE_1500',
+    ]);
+    expect(runtime.getRuntimeStats().pendingBucketCount).toBe(0);
+
+    const closeTicks = tickTrace.filter(
+      (t) => t.effectiveMs === afternoon1501Ms,
+    );
+    expect(closeTicks.map((t) => t.tickKind)).toEqual([
+      'BAR_CLOSE_5M',
+      'BAR_CLOSE_30M',
+      'MARKET_CLOSE_1500',
+    ]);
+    // 在最早释放的 BAR_CLOSE_5M 时，外部基准 benchCode 的 1440m（含 15:00 收盘价 3655）已写入黑板！
+    expect(closeTicks[0].benchDailyClose).toBe(3655);
+    expect(closeTicks[1].benchDailyClose).toBe(3655);
+    expect(closeTicks[2].benchDailyClose).toBe(3655);
+    // 1440m 日线（MARKET_CLOSE_1500）吸收 15:00 尾盘价与全部 242 桶成交量
+    expect(closeTicks[2].barClosesByCode[codeA]).toBe(10.88);
+    expect(closeTicks[2].barTypesByCode[codeA]).toBe('complete');
+    expect(closeTicks[2].barClosesByCode[codeB]).toBe(20.66);
+    // codeB 因 11:30 终端桶 discarded 少 1 桶（241/242），日线精确标记 incomplete
+    expect(closeTicks[2].barTypesByCode[codeB]).toBe('incomplete');
   });
 });

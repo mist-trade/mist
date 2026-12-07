@@ -1,5 +1,11 @@
-import type { StrategyBar } from '@app/market-data';
-import { availabilityKey } from '@app/strategy';
+import type { StrategyBar, StrategyTrigger } from '@app/market-data';
+import {
+  availabilityKey,
+  REALTIME_STRATEGY_PERIODS,
+  RealtimePeriodBuilder,
+  resolveSessionPosition,
+  shanghaiMidnightOf,
+} from '@app/strategy';
 import { DecisionFlowAlphaPlugin } from '../adapter/decision-flow-alpha.plugin';
 import { TickBlackboard } from '../blackboard/tick-blackboard';
 import type {
@@ -42,11 +48,15 @@ import {
   ASHARE_MORNING_AVAILABILITY_MINUTE,
   ASHARE_MORNING_CLOSE_MINUTE,
   ASHARE_MORNING_OPEN_MINUTE,
+  ASHARE_SESSION_LENGTH_MINUTES,
   CONFIG_FIELD_CONTEXT_PERIODS,
   CONFIG_FIELD_CONTEXT_SECURITY_CODES,
   CONFIG_FIELD_DECISION_PERIODS,
   CONFIG_FIELD_EXIT_SURVEILLANCE_PERIODS,
   CONFIG_FIELD_TRADABLE_SECURITY_CODES,
+  DEFAULT_REALTIME_BAR_SOURCE,
+  MINUTE_BAR_VALIDATION_SUBJECT,
+  MINUTE_PERIOD_MINUTES,
   MINUTES_PER_DAY,
   MS_PER_MINUTE,
   REALTIME_BAR_STATUS_CLOSED,
@@ -58,6 +68,11 @@ import {
   REALTIME_INGEST_STATUS_IGNORED,
   REALTIME_INGEST_STATUS_OUT_OF_ORDER,
   SHANGHAI_UTC_OFFSET_MS,
+  STRATEGY_BAR_TYPE_COMPLETE,
+  STRATEGY_BAR_TYPE_INCOMPLETE,
+  STRATEGY_TRIGGER_OUTCOME_DISCARDED,
+  STRATEGY_TRIGGER_OUTCOME_SEALED,
+  ZERO_QUANTITY_CANONICAL,
 } from './realtime-portfolio.constants';
 import type {
   RealtimeBarEvent,
@@ -66,12 +81,16 @@ import type {
   RealtimeHydrationInput,
   RealtimeHydrationSummary,
   RealtimeIngestResult,
+  RealtimeMinuteBarEvent,
   RealtimePortfolioRuntimeOptions,
   RealtimeRuntimeStats,
 } from './realtime-portfolio.types';
 
 const EMPTY_STEPS: readonly PortfolioStepResult[] = Object.freeze([]);
 const EMPTY_FROZEN_BLACKBOARD = new TickBlackboard().freeze();
+const SUPPORTED_AGGREGATION_PERIOD_SET: ReadonlySet<number> = new Set<number>(
+  REALTIME_STRATEGY_PERIODS.filter((period) => period > MINUTE_PERIOD_MINUTES),
+);
 
 interface EngineStreamSpec {
   readonly lookupKey: string;
@@ -115,6 +134,195 @@ interface PendingTimeSlot {
   readonly effectiveMs: number;
   readonly backgroundEvents: Map<string, ClassifiedRealtimeBarEvent>;
   readonly engineBuckets: Map<EngineTickKind, PendingEngineBucket>;
+}
+
+interface SecurityMinuteAggregationSpec {
+  readonly securityCode: SecurityCode;
+  readonly hasDirectMinuteStream: boolean;
+  readonly aggregationPeriodSet: ReadonlySet<number>;
+  readonly sortedAggregationPeriods: readonly number[];
+  readonly streamPrioritiesByPeriod: ReadonlyMap<number, number>;
+  readonly builder: RealtimePeriodBuilder | null;
+  lastSource: StrategyBar['source'];
+}
+
+interface ClosingPeriodSpec {
+  readonly period: number;
+  readonly barTimestampMs: number;
+  readonly effectiveMs: number;
+}
+
+interface ValidatedMinuteBarEvent {
+  readonly rawEvent: RealtimeMinuteBarEvent;
+  readonly idempotencyKey: string;
+  readonly securityCode: SecurityCode;
+  readonly barTimestampMs: number;
+  readonly effectiveMs: number;
+  readonly status: RealtimeBarStatus;
+  readonly normalizedBar: StrategyBar | null;
+  readonly rawSource: StrategyBar['source'] | undefined;
+}
+
+function toCanonicalStrategyBar(bar: StrategyBar): StrategyBar {
+  return {
+    securityCode: bar.securityCode,
+    source: bar.source,
+    period: bar.period,
+    timestamp: bar.timestamp,
+    open: bar.open,
+    high: bar.high,
+    low: bar.low,
+    close: bar.close,
+    volume: bar.volume,
+    amount: bar.amount,
+    type: bar.type,
+    ...(bar.isSuspended !== undefined ? { isSuspended: bar.isSuspended } : {}),
+  };
+}
+
+function createDiscardedPlaceholderBar(
+  securityCode: SecurityCode,
+  period: number,
+  barTimestampMs: number,
+  source: StrategyBar['source'],
+): StrategyBar {
+  return Object.freeze({
+    securityCode,
+    source,
+    period,
+    timestamp: new Date(barTimestampMs),
+    open: 0,
+    high: 0,
+    low: 0,
+    close: 0,
+    volume: ZERO_QUANTITY_CANONICAL,
+    amount: ZERO_QUANTITY_CANONICAL,
+    type: STRATEGY_BAR_TYPE_INCOMPLETE,
+    isSuspended: true,
+  });
+}
+
+function createRealtimeMinuteTrigger(
+  source: StrategyBar['source'],
+  timestamp: Date,
+  outcome:
+    | typeof STRATEGY_TRIGGER_OUTCOME_SEALED
+    | typeof STRATEGY_TRIGGER_OUTCOME_DISCARDED,
+): StrategyTrigger {
+  return {
+    source,
+    period: MINUTE_PERIOD_MINUTES,
+    timestamp,
+    outcome,
+  } as unknown as StrategyTrigger;
+}
+
+/**
+ * 按 `RealtimePeriodBuilder` 同源收盘口径，计算指定左标 `1m` 桶触发闭合的目标周期及其右标时间戳/可用时刻。
+ */
+function resolveClosingPeriodsForMinute(
+  barTimestampMs: number,
+  sortedAggregationPeriods: readonly number[],
+): readonly ClosingPeriodSpec[] {
+  if (sortedAggregationPeriods.length === 0) {
+    return [];
+  }
+
+  const barDate = new Date(barTimestampMs);
+  const position = resolveSessionPosition(
+    barDate,
+    MINUTE_BAR_VALIDATION_SUBJECT,
+  );
+  const wallMinute = getShanghaiWallMinute(barTimestampMs);
+  const isMorningTerminal = wallMinute === ASHARE_MORNING_CLOSE_MINUTE;
+  const isAfternoonTerminal = wallMinute === ASHARE_AFTERNOON_CLOSE_MINUTE;
+  const isTerminal = isMorningTerminal || isAfternoonTerminal;
+
+  const closing: ClosingPeriodSpec[] = [];
+  for (const period of sortedAggregationPeriods) {
+    if (period === DAILY_PERIOD_MINUTES) {
+      if (isAfternoonTerminal) {
+        const dailyTimestamp = shanghaiMidnightOf(barDate);
+        closing.push({
+          period: DAILY_PERIOD_MINUTES,
+          barTimestampMs: dailyTimestamp.getTime(),
+          effectiveMs: availabilityKey({
+            period: DAILY_PERIOD_MINUTES,
+            timestamp: dailyTimestamp,
+          }).getTime(),
+        });
+      }
+      continue;
+    }
+
+    let slotOffset: number;
+    let closesNow: boolean;
+    if (isTerminal) {
+      slotOffset = ASHARE_SESSION_LENGTH_MINUTES - period;
+      closesNow = true;
+    } else {
+      slotOffset = Math.floor(position.minuteOffset / period) * period;
+      const isLastRegularSlot =
+        slotOffset + period >= ASHARE_SESSION_LENGTH_MINUTES;
+      closesNow =
+        position.minuteOffset - slotOffset === period - 1 && !isLastRegularSlot;
+    }
+
+    if (closesNow) {
+      const slotEndMs =
+        position.sessionStartMs + (slotOffset + period) * MS_PER_MINUTE;
+      closing.push({
+        period,
+        barTimestampMs: slotEndMs,
+        effectiveMs: availabilityKey({
+          period,
+          timestamp: new Date(slotEndMs),
+        }).getTime(),
+      });
+    }
+  }
+
+  return closing;
+}
+
+/**
+ * 计算左标 `1m` 桶在指定目标周期 `period` 下所属槽最终闭合时的 `effectiveMs`（与 `availabilityKey` 对齐）。
+ */
+function resolveContainingSlotEffectiveMs(
+  barTimestampMs: number,
+  period: number,
+  minuteEffectiveMs: number,
+): number {
+  if (period === MINUTE_PERIOD_MINUTES) {
+    return minuteEffectiveMs;
+  }
+
+  const barDate = new Date(barTimestampMs);
+  if (period === DAILY_PERIOD_MINUTES) {
+    const dailyTimestamp = shanghaiMidnightOf(barDate);
+    return availabilityKey({
+      period: DAILY_PERIOD_MINUTES,
+      timestamp: dailyTimestamp,
+    }).getTime();
+  }
+
+  const position = resolveSessionPosition(
+    barDate,
+    MINUTE_BAR_VALIDATION_SUBJECT,
+  );
+  const wallMinute = getShanghaiWallMinute(barTimestampMs);
+  const isTerminal =
+    wallMinute === ASHARE_MORNING_CLOSE_MINUTE ||
+    wallMinute === ASHARE_AFTERNOON_CLOSE_MINUTE;
+  const slotOffset = isTerminal
+    ? ASHARE_SESSION_LENGTH_MINUTES - period
+    : Math.floor(position.minuteOffset / period) * period;
+  const slotEndMs =
+    position.sessionStartMs + (slotOffset + period) * MS_PER_MINUTE;
+  return availabilityKey({
+    period,
+    timestamp: new Date(slotEndMs),
+  }).getTime();
 }
 
 /**
@@ -247,6 +455,8 @@ export class RealtimePortfolioRuntime {
   readonly decisionPeriods: readonly number[];
   readonly exitSurveillancePeriods: readonly number[];
   readonly contextPeriods: readonly number[];
+  /** 由 `decisionPeriods ∪ exitSurveillancePeriods ∪ contextPeriods ∪ externalContextTargets` 自动推导的目标聚合周期（不含 `1m`）。 */
+  readonly aggregationPeriods: readonly number[];
 
   private readonly engine: PortfolioEngine;
   private readonly strategies: readonly RegisteredStrategyConfig[];
@@ -271,8 +481,17 @@ export class RealtimePortfolioRuntime {
     number,
     readonly BackgroundStreamSpec[]
   >();
+  private readonly minuteSpecBySecurity = new Map<
+    SecurityCode,
+    SecurityMinuteAggregationSpec
+  >();
 
   private readonly processedIdempotencyKeys = new Set<string>();
+  private readonly processedMinuteIdempotencyKeys = new Set<string>();
+  private readonly lastMinuteBarTimestampMsBySecurity = new Map<
+    SecurityCode,
+    number
+  >();
   private readonly pendingByEffectiveMs = new Map<number, PendingTimeSlot>();
 
   private hydrated = false;
@@ -577,13 +796,97 @@ export class RealtimePortfolioRuntime {
     for (const [period, list] of bgByPeriodBuilder) {
       this.backgroundStreamsByPeriod.set(period, Object.freeze(list));
     }
+
+    // 3. 为全池标的（交易标的 + 外部上下文标的）注册独立 RealtimePeriodBuilder 纵向周期聚合器
+    const registeredStreamsBySecurity = new Map<
+      SecurityCode,
+      Map<number, number>
+    >();
+    const recordSecurityPeriodPriority = (
+      code: SecurityCode,
+      period: number,
+      priority: number,
+    ): void => {
+      let periodMap = registeredStreamsBySecurity.get(code);
+      if (!periodMap) {
+        periodMap = new Map<number, number>();
+        registeredStreamsBySecurity.set(code, periodMap);
+      }
+      const prev = periodMap.get(period);
+      if (prev === undefined || priority < prev) {
+        periodMap.set(period, priority);
+      }
+    };
+
+    for (const spec of this.engineStreamByKey.values()) {
+      recordSecurityPeriodPriority(
+        spec.securityCode,
+        spec.period,
+        spec.tickPriority,
+      );
+    }
+    for (const spec of this.backgroundStreamByKey.values()) {
+      recordSecurityPeriodPriority(
+        spec.securityCode,
+        spec.period,
+        BACKGROUND_TICK_PRIORITY,
+      );
+    }
+
+    const globalAggregationPeriods = new Set<number>();
+    for (const [
+      securityCode,
+      periodPriorityMap,
+    ] of registeredStreamsBySecurity) {
+      const hasDirectMinuteStream = periodPriorityMap.has(
+        MINUTE_PERIOD_MINUTES,
+      );
+      const sortedAggregationPeriods: number[] = [];
+      for (const period of periodPriorityMap.keys()) {
+        if (SUPPORTED_AGGREGATION_PERIOD_SET.has(period)) {
+          sortedAggregationPeriods.push(period);
+          globalAggregationPeriods.add(period);
+        }
+      }
+      sortedAggregationPeriods.sort((a, b) => a - b);
+
+      const relevantPriorities = new Map<number, number>();
+      if (hasDirectMinuteStream) {
+        relevantPriorities.set(
+          MINUTE_PERIOD_MINUTES,
+          periodPriorityMap.get(MINUTE_PERIOD_MINUTES)!,
+        );
+      }
+      for (const period of sortedAggregationPeriods) {
+        relevantPriorities.set(period, periodPriorityMap.get(period)!);
+      }
+
+      this.minuteSpecBySecurity.set(securityCode, {
+        securityCode,
+        hasDirectMinuteStream,
+        aggregationPeriodSet: new Set(sortedAggregationPeriods),
+        sortedAggregationPeriods: Object.freeze(sortedAggregationPeriods),
+        streamPrioritiesByPeriod: relevantPriorities,
+        builder:
+          sortedAggregationPeriods.length > 0
+            ? new RealtimePeriodBuilder()
+            : null,
+        lastSource: DEFAULT_REALTIME_BAR_SOURCE,
+      });
+    }
+
+    this.aggregationPeriods = Object.freeze(
+      [...globalAggregationPeriods].sort((a, b) => a - b),
+    );
   }
 
   /**
-   * 两段式无损重放水合：
+   * 两段式无损重放水合（支持「历史多周期 + 当日已封存 `1m`」混合水合）：
    * - 仅允许在首次实时事件消费前调用一次（重复调用或实时消费后调用显式抛错）；
+   * - `events` / `historicalEvents`（来自历史持久层的 `5m / 30m / 1440m`）与 `intradayMinuteEvents`（来自盘中缓存的当日已封存 `1m`）统一按同源时序重建；
    * - `effectiveMs < activeFromEffectiveMs`：仅填充有界滑窗、同步券商前收基准、触发 `onPrewarmBar` 与有状态 Alpha 静默预热，严禁 `engine.step()`；
-   * - `effectiveMs >= activeFromEffectiveMs`（省略时全量活跃）：严格按同源顺序驱动 `engine.step()` 完整重建账本、止损、冷却锁与挂单状态。
+   * - `effectiveMs >= activeFromEffectiveMs`（省略时全量活跃）：严格按同源顺序驱动 `engine.step()` 完整重建账本、止损、冷却锁与挂单状态；
+   * - 当日尚未闭合的半截 `5m / 30m / 1440m` 桶自然滞留在各标的 `RealtimePeriodBuilder` 内存中，水合完成后 `1m` 幂等集与高水位即刻生效。
    */
   async hydrate(
     input: RealtimeHydrationInput,
@@ -598,13 +901,42 @@ export class RealtimePortfolioRuntime {
         'RealtimePortfolioRuntime.hydrate() cannot be called after realtime ingestion has started',
       );
     }
+    if (!input || typeof input !== 'object') {
+      throw new InvalidPortfolioEngineConfigError(
+        'RealtimeHydrationInput must be a non-null object',
+      );
+    }
     if (
-      !input ||
-      typeof input !== 'object' ||
+      input.events !== undefined &&
       typeof input.events?.[Symbol.iterator] !== 'function'
     ) {
       throw new InvalidPortfolioEngineConfigError(
         'RealtimeHydrationInput.events must be an Iterable<RealtimeBarEvent>',
+      );
+    }
+    if (
+      input.historicalEvents !== undefined &&
+      typeof input.historicalEvents?.[Symbol.iterator] !== 'function'
+    ) {
+      throw new InvalidPortfolioEngineConfigError(
+        'RealtimeHydrationInput.historicalEvents must be an Iterable<RealtimeBarEvent>',
+      );
+    }
+    if (
+      input.intradayMinuteEvents !== undefined &&
+      typeof input.intradayMinuteEvents?.[Symbol.iterator] !== 'function'
+    ) {
+      throw new InvalidPortfolioEngineConfigError(
+        'RealtimeHydrationInput.intradayMinuteEvents must be an Iterable<RealtimeMinuteBarEvent>',
+      );
+    }
+    if (
+      input.events === undefined &&
+      input.historicalEvents === undefined &&
+      input.intradayMinuteEvents === undefined
+    ) {
+      throw new InvalidPortfolioEngineConfigError(
+        'RealtimeHydrationInput must provide events, historicalEvents, or intradayMinuteEvents',
       );
     }
     if (
@@ -620,20 +952,86 @@ export class RealtimePortfolioRuntime {
     this.hydrating = true;
     try {
       const classifiedEvents: ClassifiedRealtimeBarEvent[] = [];
+      const intradayDerivedKeys = new Set<string>();
       const seenInHydration = new Set<string>();
 
-      for (const rawEvent of input.events) {
-        const classified = this.validateAndClassifyEvent(rawEvent);
-        if (classified === null) {
-          this.ignoredCount += 1;
-          continue;
+      const collectHistoricalIterable = (
+        iterable: Iterable<RealtimeBarEvent> | undefined,
+      ): void => {
+        if (iterable === undefined) {
+          return;
         }
-        if (seenInHydration.has(classified.idempotencyKey)) {
+        for (const rawEvent of iterable) {
+          const classified = this.validateAndClassifyEvent(rawEvent);
+          if (classified === null) {
+            this.ignoredCount += 1;
+            continue;
+          }
+          if (seenInHydration.has(classified.idempotencyKey)) {
+            this.duplicateCount += 1;
+            continue;
+          }
+          seenInHydration.add(classified.idempotencyKey);
+          classifiedEvents.push(classified);
+        }
+      };
+
+      collectHistoricalIterable(input.events);
+      collectHistoricalIterable(input.historicalEvents);
+
+      // 预先校验全部盘中 1m 事件，确保非法输入 fail-fast 不污染 builder
+      const validatedMinuteEvents: ValidatedMinuteBarEvent[] = [];
+      if (input.intradayMinuteEvents !== undefined) {
+        for (const rawMinuteEvent of input.intradayMinuteEvents) {
+          const validated = this.validateMinuteBarEvent(rawMinuteEvent);
+          if (!this.minuteSpecBySecurity.has(validated.securityCode)) {
+            this.ignoredCount += 1;
+            continue;
+          }
+          validatedMinuteEvents.push(validated);
+        }
+      }
+
+      validatedMinuteEvents.sort((a, b) => {
+        if (a.barTimestampMs !== b.barTimestampMs) {
+          return a.barTimestampMs - b.barTimestampMs;
+        }
+        return a.securityCode < b.securityCode
+          ? -1
+          : a.securityCode > b.securityCode
+            ? 1
+            : 0;
+      });
+
+      const seenMinuteKeysInHydration = new Set<string>();
+      for (const minuteEv of validatedMinuteEvents) {
+        if (seenMinuteKeysInHydration.has(minuteEv.idempotencyKey)) {
           this.duplicateCount += 1;
           continue;
         }
-        seenInHydration.add(classified.idempotencyKey);
-        classifiedEvents.push(classified);
+        seenMinuteKeysInHydration.add(minuteEv.idempotencyKey);
+
+        const spec = this.minuteSpecBySecurity.get(minuteEv.securityCode)!;
+        const derivedEvents = this.deriveEventsFromMinuteBar(minuteEv, spec);
+        this.processedMinuteIdempotencyKeys.add(minuteEv.idempotencyKey);
+        this.lastMinuteBarTimestampMsBySecurity.set(
+          minuteEv.securityCode,
+          minuteEv.barTimestampMs,
+        );
+
+        for (const derivedEvent of derivedEvents) {
+          const classified = this.validateAndClassifyEvent(derivedEvent);
+          if (classified === null) {
+            continue;
+          }
+          if (seenInHydration.has(classified.idempotencyKey)) {
+            this.duplicateCount += 1;
+            continue;
+          }
+          seenInHydration.add(classified.idempotencyKey);
+          intradayDerivedKeys.add(classified.idempotencyKey);
+          classifiedEvents.push(classified);
+        }
       }
 
       classifiedEvents.sort(comparePanelBarEvents);
@@ -689,20 +1087,25 @@ export class RealtimePortfolioRuntime {
         );
       }
 
+      // 识别因跨标的水合快照微秒级偏移导致的「部分标的已闭合、另一些标的仍在半截桶内」尾槽，
+      // 将其留存在 pendingByEffectiveMs 等待实时补齐，避免过早缺席提交。
+      const { readyActiveEvents, deferredTailEvents } =
+        this.partitionInFlightIntradayTail(activeEvents, intradayDerivedKeys);
+
       let activeCount = 0;
       let hydrationSteps = 0;
       let cursor = 0;
 
-      while (cursor < activeEvents.length) {
-        const cur = activeEvents[cursor];
+      while (cursor < readyActiveEvents.length) {
+        const cur = readyActiveEvents[cursor];
         if (!cur.isEngineTick) {
           const bgEffectiveMs = cur.effectiveMs;
           while (
-            cursor < activeEvents.length &&
-            activeEvents[cursor].effectiveMs === bgEffectiveMs &&
-            !activeEvents[cursor].isEngineTick
+            cursor < readyActiveEvents.length &&
+            readyActiveEvents[cursor].effectiveMs === bgEffectiveMs &&
+            !readyActiveEvents[cursor].isEngineTick
           ) {
-            const item = activeEvents[cursor];
+            const item = readyActiveEvents[cursor];
             cursor += 1;
             this.processedIdempotencyKeys.add(item.idempotencyKey);
             activeCount += 1;
@@ -722,11 +1125,11 @@ export class RealtimePortfolioRuntime {
         const tickBars = new Map<SecurityCode, StrategyBar>();
 
         while (
-          cursor < activeEvents.length &&
-          activeEvents[cursor].effectiveMs === tickEffectiveMs &&
-          activeEvents[cursor].tickKind === tickKind
+          cursor < readyActiveEvents.length &&
+          readyActiveEvents[cursor].effectiveMs === tickEffectiveMs &&
+          readyActiveEvents[cursor].tickKind === tickKind
         ) {
-          const item = activeEvents[cursor];
+          const item = readyActiveEvents[cursor];
           cursor += 1;
           this.processedIdempotencyKeys.add(item.idempotencyKey);
           activeCount += 1;
@@ -753,6 +1156,11 @@ export class RealtimePortfolioRuntime {
         this.advanceWatermark(tickEffectiveMs, tickPriority);
       }
 
+      for (const deferredEv of deferredTailEvents) {
+        this.processedIdempotencyKeys.add(deferredEv.idempotencyKey);
+        this.bufferClassifiedEvent(deferredEv);
+      }
+
       this.hydrated = true;
 
       return Object.freeze({
@@ -765,9 +1173,112 @@ export class RealtimePortfolioRuntime {
         activeLockoutCount: this.engine.lockoutRegistry.getActiveLocks().length,
         hasPendingNextBarBatch: this.engine.hasPendingNextBarBatch(),
       });
+    } catch (error) {
+      if (!this.hydrated) {
+        this.processedMinuteIdempotencyKeys.clear();
+        this.lastMinuteBarTimestampMsBySecurity.clear();
+        for (const spec of this.minuteSpecBySecurity.values()) {
+          spec.builder?.reset();
+        }
+      }
+      throw error;
     } finally {
       this.hydrating = false;
     }
+  }
+
+  /**
+   * 增量喂入单根 `1m` 实时 Bar 事件：
+   * 1. 先检查 `1m` 层精确幂等键 `${securityCode}:1:${barTimestampMs}`（防重复累加或提前闭合桶）；
+   * 2. 再检查该标的 `1m` 高水位与引擎已提交高水位乱序守卫；
+   * 3. 正常封存喂入该标的独立 `RealtimePeriodBuilder`，将本次新闭合的目标周期 Bar（按周期升序）无缝转入 `ingestBar()`；
+   * 4. `status === 'discarded'` 时，若命中目标周期边界且槽内无封存成分，自动向 `ingestBar()` 投递对应目标周期的 `discarded` 缺席通知。
+   */
+  async ingestMinuteBar(
+    event: RealtimeMinuteBarEvent,
+  ): Promise<RealtimeIngestResult> {
+    this.hasConsumedRealtimeEvent = true;
+
+    const validated = this.validateMinuteBarEvent(event);
+    const spec = this.minuteSpecBySecurity.get(validated.securityCode);
+    if (spec === undefined) {
+      this.ignoredCount += 1;
+      return Object.freeze({
+        status: REALTIME_INGEST_STATUS_IGNORED,
+        idempotencyKey: validated.idempotencyKey,
+        steps: EMPTY_STEPS,
+        reason: `Unregistered security for 1m stream (${validated.securityCode})`,
+      });
+    }
+
+    if (
+      this.processedMinuteIdempotencyKeys.has(validated.idempotencyKey) ||
+      this.processedIdempotencyKeys.has(validated.idempotencyKey)
+    ) {
+      this.duplicateCount += 1;
+      return Object.freeze({
+        status: REALTIME_INGEST_STATUS_DUPLICATE,
+        idempotencyKey: validated.idempotencyKey,
+        steps: EMPTY_STEPS,
+      });
+    }
+
+    const outOfOrderReason = this.checkMinuteOutOfOrderReason(validated, spec);
+    if (outOfOrderReason !== null) {
+      this.outOfOrderCount += 1;
+      return Object.freeze({
+        status: REALTIME_INGEST_STATUS_OUT_OF_ORDER,
+        idempotencyKey: validated.idempotencyKey,
+        steps: EMPTY_STEPS,
+        reason: outOfOrderReason,
+      });
+    }
+
+    const derivedEvents = this.deriveEventsFromMinuteBar(validated, spec);
+    this.processedMinuteIdempotencyKeys.add(validated.idempotencyKey);
+    this.lastMinuteBarTimestampMsBySecurity.set(
+      validated.securityCode,
+      validated.barTimestampMs,
+    );
+
+    if (derivedEvents.length === 0) {
+      return Object.freeze({
+        status: REALTIME_INGEST_STATUS_BUFFERED,
+        idempotencyKey: validated.idempotencyKey,
+        steps: EMPTY_STEPS,
+        committedBucketCount: 0,
+      });
+    }
+
+    const aggregatedSteps: PortfolioStepResult[] = [];
+    let totalCommittedBuckets = 0;
+
+    for (const derivedEvent of derivedEvents) {
+      const ingestResult = await this.ingestBar(derivedEvent);
+      if (ingestResult.steps.length > 0) {
+        aggregatedSteps.push(...ingestResult.steps);
+      }
+      totalCommittedBuckets += ingestResult.committedBucketCount ?? 0;
+    }
+
+    if (totalCommittedBuckets > 0) {
+      return Object.freeze({
+        status: REALTIME_INGEST_STATUS_COMMITTED,
+        idempotencyKey: validated.idempotencyKey,
+        steps:
+          aggregatedSteps.length === 0
+            ? EMPTY_STEPS
+            : Object.freeze(aggregatedSteps),
+        committedBucketCount: totalCommittedBuckets,
+      });
+    }
+
+    return Object.freeze({
+      status: REALTIME_INGEST_STATUS_BUFFERED,
+      idempotencyKey: validated.idempotencyKey,
+      steps: EMPTY_STEPS,
+      committedBucketCount: 0,
+    });
   }
 
   /**
@@ -1535,5 +2046,310 @@ export class RealtimePortfolioRuntime {
         }
       }
     }
+  }
+
+  private validateMinuteBarEvent(
+    event: RealtimeMinuteBarEvent,
+  ): ValidatedMinuteBarEvent {
+    if (!event || typeof event !== 'object') {
+      throw new InvalidPortfolioEngineConfigError(
+        'RealtimeMinuteBarEvent must be a non-null object',
+      );
+    }
+    assertValidSecurityCode(event.securityCode);
+    if (
+      typeof event.barTimestampMs !== 'number' ||
+      !Number.isFinite(event.barTimestampMs)
+    ) {
+      throw new InvalidPortfolioEngineConfigError(
+        `RealtimeMinuteBarEvent.barTimestampMs must be a finite number, got ${String(event.barTimestampMs)}`,
+      );
+    }
+    if (
+      typeof event.effectiveMs !== 'number' ||
+      !Number.isFinite(event.effectiveMs)
+    ) {
+      throw new InvalidPortfolioEngineConfigError(
+        `RealtimeMinuteBarEvent.effectiveMs must be a finite number, got ${String(event.effectiveMs)}`,
+      );
+    }
+
+    const status: RealtimeBarStatus =
+      event.status ?? REALTIME_BAR_STATUS_CLOSED;
+    if (
+      status !== REALTIME_BAR_STATUS_CLOSED &&
+      status !== REALTIME_BAR_STATUS_DISCARDED
+    ) {
+      throw new InvalidPortfolioEngineConfigError(
+        `Unsupported RealtimeMinuteBarEvent.status: ${String(status)}`,
+      );
+    }
+
+    let normalizedBar: StrategyBar | null = null;
+    let rawSource: StrategyBar['source'] | undefined;
+
+    if (status === REALTIME_BAR_STATUS_CLOSED) {
+      if (!event.bar || typeof event.bar !== 'object') {
+        throw new InvalidPortfolioEngineConfigError(
+          'RealtimeMinuteBarEvent.bar must be a non-null StrategyBar when status is closed',
+        );
+      }
+      if (event.bar.securityCode !== event.securityCode) {
+        throw new InvalidPortfolioEngineConfigError(
+          `RealtimeMinuteBarEvent.bar.securityCode (${event.bar.securityCode}) must match event.securityCode (${event.securityCode})`,
+        );
+      }
+      if (event.bar.period !== MINUTE_PERIOD_MINUTES) {
+        throw new InvalidPortfolioEngineConfigError(
+          `RealtimeMinuteBarEvent.bar.period must be ${MINUTE_PERIOD_MINUTES}, got ${String(event.bar.period)}`,
+        );
+      }
+      if (
+        !(event.bar.timestamp instanceof Date) ||
+        Number.isNaN(event.bar.timestamp.getTime())
+      ) {
+        throw new InvalidPortfolioEngineConfigError(
+          'RealtimeMinuteBarEvent.bar.timestamp must be a valid Date',
+        );
+      }
+      if (event.bar.timestamp.getTime() !== event.barTimestampMs) {
+        throw new InvalidPortfolioEngineConfigError(
+          `RealtimeMinuteBarEvent.bar.timestamp (${event.bar.timestamp.getTime()}) must match barTimestampMs (${event.barTimestampMs})`,
+        );
+      }
+      if (event.bar.type !== STRATEGY_BAR_TYPE_COMPLETE) {
+        throw new InvalidPortfolioEngineConfigError(
+          `RealtimeMinuteBarEvent.bar.type must be ${STRATEGY_BAR_TYPE_COMPLETE} when status is closed, got ${String(event.bar.type)}`,
+        );
+      }
+      normalizedBar = toCanonicalStrategyBar(event.bar);
+      rawSource = normalizedBar.source;
+    } else {
+      rawSource = event.bar?.source;
+    }
+
+    const idempotencyKey = buildRealtimeBarIdempotencyKey(
+      event.securityCode,
+      MINUTE_PERIOD_MINUTES,
+      event.barTimestampMs,
+    );
+
+    return {
+      rawEvent: event,
+      idempotencyKey,
+      securityCode: event.securityCode,
+      barTimestampMs: event.barTimestampMs,
+      effectiveMs: event.effectiveMs,
+      status,
+      normalizedBar,
+      rawSource,
+    };
+  }
+
+  private checkMinuteOutOfOrderReason(
+    validated: ValidatedMinuteBarEvent,
+    spec: SecurityMinuteAggregationSpec,
+  ): string | null {
+    const lastMinuteMs = this.lastMinuteBarTimestampMsBySecurity.get(
+      validated.securityCode,
+    );
+    if (lastMinuteMs !== undefined && validated.barTimestampMs < lastMinuteMs) {
+      return `1m barTimestampMs (${validated.barTimestampMs}) precedes security 1m watermark (${lastMinuteMs})`;
+    }
+
+    for (const [period, tickPriority] of spec.streamPrioritiesByPeriod) {
+      const slotEffectiveMs = resolveContainingSlotEffectiveMs(
+        validated.barTimestampMs,
+        period,
+        validated.effectiveMs,
+      );
+      const engineOutOfOrderReason = this.checkOutOfOrderReason(
+        slotEffectiveMs,
+        tickPriority,
+      );
+      if (engineOutOfOrderReason !== null) {
+        return engineOutOfOrderReason;
+      }
+    }
+
+    return null;
+  }
+
+  private deriveEventsFromMinuteBar(
+    validated: ValidatedMinuteBarEvent,
+    spec: SecurityMinuteAggregationSpec,
+  ): readonly RealtimeBarEvent[] {
+    const resolvedSource = validated.rawSource ?? spec.lastSource;
+    if (validated.status === REALTIME_BAR_STATUS_CLOSED) {
+      spec.lastSource = resolvedSource;
+    }
+
+    const derivedEvents: RealtimeBarEvent[] = [];
+
+    if (spec.hasDirectMinuteStream) {
+      derivedEvents.push({
+        securityCode: validated.securityCode,
+        period: MINUTE_PERIOD_MINUTES,
+        bar:
+          validated.normalizedBar ??
+          createDiscardedPlaceholderBar(
+            validated.securityCode,
+            MINUTE_PERIOD_MINUTES,
+            validated.barTimestampMs,
+            resolvedSource,
+          ),
+        barTimestampMs: validated.barTimestampMs,
+        effectiveMs: validated.effectiveMs,
+        status: validated.status,
+      });
+    }
+
+    if (spec.builder === null || spec.sortedAggregationPeriods.length === 0) {
+      return derivedEvents;
+    }
+
+    const triggerOutcome =
+      validated.status === REALTIME_BAR_STATUS_DISCARDED
+        ? STRATEGY_TRIGGER_OUTCOME_DISCARDED
+        : STRATEGY_TRIGGER_OUTCOME_SEALED;
+    const trigger = createRealtimeMinuteTrigger(
+      resolvedSource,
+      new Date(validated.barTimestampMs),
+      triggerOutcome,
+    );
+    const emittedBars = spec.builder.accept(
+      trigger,
+      validated.normalizedBar,
+      spec.aggregationPeriodSet,
+    );
+
+    if (validated.status !== REALTIME_BAR_STATUS_DISCARDED) {
+      for (const derivedBar of emittedBars) {
+        const derivedBarTimestampMs = derivedBar.timestamp.getTime();
+        const derivedEffectiveMs = availabilityKey({
+          period: derivedBar.period,
+          timestamp: derivedBar.timestamp,
+        }).getTime();
+        derivedEvents.push({
+          securityCode: validated.securityCode,
+          period: derivedBar.period,
+          bar: derivedBar,
+          barTimestampMs: derivedBarTimestampMs,
+          effectiveMs: derivedEffectiveMs,
+          status: REALTIME_BAR_STATUS_CLOSED,
+        });
+      }
+      return derivedEvents;
+    }
+
+    const emittedByPeriod = new Map<number, StrategyBar>();
+    for (const derivedBar of emittedBars) {
+      emittedByPeriod.set(derivedBar.period, derivedBar);
+    }
+
+    const closingSpecs = resolveClosingPeriodsForMinute(
+      validated.barTimestampMs,
+      spec.sortedAggregationPeriods,
+    );
+    for (const closing of closingSpecs) {
+      const emittedBar = emittedByPeriod.get(closing.period);
+      if (emittedBar !== undefined) {
+        const derivedBarTimestampMs = emittedBar.timestamp.getTime();
+        const derivedEffectiveMs = availabilityKey({
+          period: emittedBar.period,
+          timestamp: emittedBar.timestamp,
+        }).getTime();
+        derivedEvents.push({
+          securityCode: validated.securityCode,
+          period: emittedBar.period,
+          bar: emittedBar,
+          barTimestampMs: derivedBarTimestampMs,
+          effectiveMs: derivedEffectiveMs,
+          status: REALTIME_BAR_STATUS_CLOSED,
+        });
+      } else {
+        derivedEvents.push({
+          securityCode: validated.securityCode,
+          period: closing.period,
+          bar: createDiscardedPlaceholderBar(
+            validated.securityCode,
+            closing.period,
+            closing.barTimestampMs,
+            resolvedSource,
+          ),
+          barTimestampMs: closing.barTimestampMs,
+          effectiveMs: closing.effectiveMs,
+          status: REALTIME_BAR_STATUS_DISCARDED,
+        });
+      }
+    }
+
+    return derivedEvents;
+  }
+
+  private partitionInFlightIntradayTail(
+    activeEvents: readonly ClassifiedRealtimeBarEvent[],
+    intradayDerivedKeys: ReadonlySet<string>,
+  ): {
+    readonly readyActiveEvents: readonly ClassifiedRealtimeBarEvent[];
+    readonly deferredTailEvents: readonly ClassifiedRealtimeBarEvent[];
+  } {
+    if (intradayDerivedKeys.size === 0 || activeEvents.length === 0) {
+      return { readyActiveEvents: activeEvents, deferredTailEvents: [] };
+    }
+
+    const inFlightPeriodSlotKeys = new Set<string>();
+    for (const [securityCode, lastMs] of this
+      .lastMinuteBarTimestampMsBySecurity) {
+      const spec = this.minuteSpecBySecurity.get(securityCode);
+      if (spec === undefined || spec.sortedAggregationPeriods.length === 0) {
+        continue;
+      }
+      const closingPeriodSet = new Set(
+        resolveClosingPeriodsForMinute(
+          lastMs,
+          spec.sortedAggregationPeriods,
+        ).map((c) => c.period),
+      );
+      for (const period of spec.sortedAggregationPeriods) {
+        if (closingPeriodSet.has(period)) {
+          continue;
+        }
+        const slotEffectiveMs = resolveContainingSlotEffectiveMs(
+          lastMs,
+          period,
+          lastMs + MS_PER_MINUTE,
+        );
+        inFlightPeriodSlotKeys.add(
+          `${period}${REALTIME_IDEMPOTENCY_SEPARATOR}${slotEffectiveMs}`,
+        );
+      }
+    }
+
+    if (inFlightPeriodSlotKeys.size === 0) {
+      return { readyActiveEvents: activeEvents, deferredTailEvents: [] };
+    }
+
+    let firstDeferredIndex = -1;
+    for (let i = 0; i < activeEvents.length; i += 1) {
+      const ev = activeEvents[i];
+      if (!intradayDerivedKeys.has(ev.idempotencyKey)) {
+        continue;
+      }
+      const slotKey = `${ev.period}${REALTIME_IDEMPOTENCY_SEPARATOR}${ev.effectiveMs}`;
+      if (inFlightPeriodSlotKeys.has(slotKey)) {
+        firstDeferredIndex = i;
+        break;
+      }
+    }
+
+    if (firstDeferredIndex === -1) {
+      return { readyActiveEvents: activeEvents, deferredTailEvents: [] };
+    }
+
+    return {
+      readyActiveEvents: activeEvents.slice(0, firstDeferredIndex),
+      deferredTailEvents: activeEvents.slice(firstDeferredIndex),
+    };
   }
 }
