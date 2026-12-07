@@ -1,5 +1,6 @@
-import { Module } from '@nestjs/common';
+import { Inject, Module, type OnModuleDestroy } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
+import type { PanelDataPort } from '@app/market-data/panel';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { backtestEnvSchema } from '@app/config';
 import {
@@ -20,6 +21,10 @@ import { BacktestCommandController } from './backtest-command.controller';
 import { HealthController } from './health/health.controller';
 import { HealthStateService } from './health/health-state.service';
 import { BacktestMarketDataAdapter } from './backtest-market-data.adapter';
+import {
+  BACKTEST_PANEL_DATA_PORT,
+  createBacktestPanelDataPort,
+} from './backtest-panel-data.provider';
 import { BacktestAdmissionService } from './backtest-admission.service';
 import { BacktestRunExecutor } from './backtest-run.executor';
 import { BacktestSuiteExecutor } from './suite/backtest-suite.executor';
@@ -72,10 +77,24 @@ import { BacktestStartupService } from './backtest-startup.service';
   providers: [
     HealthStateService,
     BacktestMarketDataAdapter,
+    {
+      provide: BACKTEST_PANEL_DATA_PORT,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService): PanelDataPort =>
+        createBacktestPanelDataPort(config),
+    },
     BacktestRunExecutor,
     BacktestSuiteExecutor,
     BacktestAdmissionService,
     BacktestStartupService,
   ],
 })
-export class BacktestAppModule {}
+export class BacktestAppModule implements OnModuleDestroy {
+  constructor(
+    @Inject(BACKTEST_PANEL_DATA_PORT) private readonly panelPort: PanelDataPort,
+  ) {}
+
+  async onModuleDestroy(): Promise<void> {
+    await this.panelPort.close?.();
+  }
+}

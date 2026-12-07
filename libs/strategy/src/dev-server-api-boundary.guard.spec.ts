@@ -28,11 +28,15 @@ describe('Dev Server API & Confidentiality Boundary Guard (本地开发服务器
     expect(content).toMatch(/req\.method === ['"]POST['"]/);
   });
 
-  it('2. server.ts 回测接口必须接入统一因果撮合 (SimulatedBroker) 与纯数学夏普率算子，禁止手写伪撮合', () => {
+  it('2. server.ts 回测接口必须接入统一组合引擎 (PortfolioEngine) 与纯数学夏普率算子，禁止手写伪撮合或回退 trading-legacy', () => {
     const content = readFileSync(serverPath, 'utf8');
-    // 必须复用生产执行与撮合引擎
-    expect(content).toMatch(/SimulatedBroker/);
-    expect(content).toMatch(/PositionStateMachine/);
+    // 必须复用组合回测统一执行入口 (@app/portfolio-engine) 与 LocalFixturePanelDataAdapter 装载器
+    expect(content).toMatch(/runDecisionFlowPortfolioBacktest/);
+    expect(content).toMatch(/loadDevPanelData/);
+    // 严禁继续直接导入 @app/strategy/trading-legacy 或 legacy 单标的撮合状态机
+    expect(content).not.toMatch(/trading-legacy/);
+    expect(content).not.toMatch(/\bSimulatedBroker\b/);
+    expect(content).not.toMatch(/\bPositionStateMachine\b/);
     // 必须复用纯数学 Rust Polars 绩效算子
     expect(content).toMatch(
       /computeComprehensiveRiskPerformance|computePerformanceSummary/,
@@ -43,8 +47,9 @@ describe('Dev Server API & Confidentiality Boundary Guard (本地开发服务器
 
   it('3. 严禁外部评估直接调用底层未暴露函数，必须严格走开发服务器接口或统一内核', () => {
     const content = readFileSync(serverPath, 'utf8');
-    // 网关必须通过统一求值内核驱动
-    expect(content).toMatch(/StrategyEvaluationKernel/);
+    // 网关必须通过统一组合引擎 / 会话引擎驱动
+    expect(content).toMatch(/runDecisionFlowPortfolioBacktest/);
+    expect(content).toMatch(/StrategySimulationSession/);
     // 严禁自行实例化私有插件的具体实现，必须通过外部插件加载机制或标准注册表
     expect(content).not.toMatch(/new\s+BullLeftRightBspPlugin/);
     expect(content).not.toMatch(/new\s+BearLeftRightBspPlugin/);

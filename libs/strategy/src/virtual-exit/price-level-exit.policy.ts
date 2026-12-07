@@ -14,6 +14,119 @@ import {
 
 export type VirtualExitExecutionMode = 'assumed_close' | 'next_bar_open';
 
+export interface PriceLevelRuleEvaluationSnapshot {
+  readonly entryPrice: number;
+  readonly peakPrice: number;
+  readonly barsHeld: number;
+}
+
+export interface PriceLevelRuleHit {
+  readonly reason: string;
+  readonly evidence: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * 价格/时间型单条规则纯数学求值（供 `PriceLevelExitPolicy` 与 `[4] PriceLevelPositionExitPlugin` 共享）。
+ */
+export function evaluatePriceLevelRuleSnapshot(
+  rule: PriceLevelVirtualExitRule,
+  snapshot: PriceLevelRuleEvaluationSnapshot,
+  closePrice: number,
+): PriceLevelRuleHit | null {
+  if (
+    !Number.isFinite(snapshot.entryPrice) ||
+    snapshot.entryPrice <= 0 ||
+    !Number.isFinite(snapshot.peakPrice) ||
+    snapshot.peakPrice <= 0 ||
+    !Number.isFinite(closePrice) ||
+    closePrice <= 0
+  ) {
+    return null;
+  }
+  const gainRatio = (closePrice - snapshot.entryPrice) / snapshot.entryPrice;
+  if (!Number.isFinite(gainRatio)) {
+    return null;
+  }
+  switch (rule.kind) {
+    case PRICE_LEVEL_RULE_KINDS.STOP: {
+      if (!Number.isFinite(rule.lossRatio)) return null;
+      const stopPrice = snapshot.entryPrice * (1 + rule.lossRatio);
+      if (!Number.isFinite(stopPrice) || closePrice >= stopPrice) return null;
+      return {
+        reason: `价格防守止损：收盘 ${closePrice} 跌破成本 ${snapshot.entryPrice} × (1 + ${rule.lossRatio})`,
+        evidence: {
+          close: closePrice,
+          entryPrice: snapshot.entryPrice,
+          lossRatio: rule.lossRatio,
+          pnlRatio: gainRatio,
+        },
+      };
+    }
+    case PRICE_LEVEL_RULE_KINDS.BREAKEVEN: {
+      if (!Number.isFinite(rule.activationGain)) return null;
+      const peakGain =
+        (snapshot.peakPrice - snapshot.entryPrice) / snapshot.entryPrice;
+      if (!Number.isFinite(peakGain) || peakGain < rule.activationGain) {
+        return null;
+      }
+      if (closePrice >= snapshot.entryPrice) return null;
+      return {
+        reason: `保本离场：峰值浮盈 ${(peakGain * 100).toFixed(2)}% 后收盘跌破成本 ${snapshot.entryPrice}`,
+        evidence: {
+          close: closePrice,
+          entryPrice: snapshot.entryPrice,
+          peakPrice: snapshot.peakPrice,
+          peakGainRatio: peakGain,
+        },
+      };
+    }
+    case PRICE_LEVEL_RULE_KINDS.TRAILING: {
+      if (
+        !Number.isFinite(rule.activationGain) ||
+        !Number.isFinite(rule.drawdownRatio) ||
+        rule.drawdownRatio < 0 ||
+        rule.drawdownRatio >= 1
+      ) {
+        return null;
+      }
+      const peakGain =
+        (snapshot.peakPrice - snapshot.entryPrice) / snapshot.entryPrice;
+      if (!Number.isFinite(peakGain) || peakGain < rule.activationGain) {
+        return null;
+      }
+      const trailingFloor = snapshot.peakPrice * (1 - rule.drawdownRatio);
+      if (!Number.isFinite(trailingFloor) || closePrice >= trailingFloor) {
+        return null;
+      }
+      return {
+        reason: `移动止盈：峰值 ${snapshot.peakPrice} 回撤超 ${(rule.drawdownRatio * 100).toFixed(2)}%（收盘 ${closePrice}）`,
+        evidence: {
+          close: closePrice,
+          entryPrice: snapshot.entryPrice,
+          peakPrice: snapshot.peakPrice,
+          drawdownRatio: rule.drawdownRatio,
+        },
+      };
+    }
+    case PRICE_LEVEL_RULE_KINDS.TIME_EXPIRED: {
+      if (!Number.isFinite(rule.maxHoldingBars) || rule.maxHoldingBars <= 0) {
+        return null;
+      }
+      if (snapshot.barsHeld < rule.maxHoldingBars) return null;
+      return {
+        reason: `持仓超时：已持有 ${snapshot.barsHeld} 根确认 Bar（上限 ${rule.maxHoldingBars}）`,
+        evidence: {
+          close: closePrice,
+          barsHeld: snapshot.barsHeld,
+          maxHoldingBars: rule.maxHoldingBars,
+        },
+      };
+    }
+    default:
+      return null;
+  }
+}
+
 export interface PriceLevelExitPolicyOptions {
   /** 成交口径：assumed_close（默认，发令当根收盘）| next_bar_open（次根开盘） */
   readonly executionMode?: VirtualExitExecutionMode;
@@ -228,113 +341,17 @@ export class PriceLevelExitPolicy implements VirtualExitPolicyPort {
     lot: VirtualLot,
     bar: StrategyBar,
   ): VirtualExitProposal | null {
-    if (
-      !Number.isFinite(lot.entryPrice) ||
-      lot.entryPrice <= 0 ||
-      !Number.isFinite(lot.peakPrice) ||
-      lot.peakPrice <= 0 ||
-      !Number.isFinite(bar.close) ||
-      bar.close <= 0
-    ) {
+    const hit = evaluatePriceLevelRuleSnapshot(rule, lot, bar.close);
+    if (!hit) {
       return null;
     }
-    const gainRatio = (bar.close - lot.entryPrice) / lot.entryPrice;
-    if (!Number.isFinite(gainRatio)) {
-      return null;
-    }
-    switch (rule.kind) {
-      case PRICE_LEVEL_RULE_KINDS.STOP: {
-        if (!Number.isFinite(rule.lossRatio)) return null;
-        // 均价止损：收盘跌破 entryPrice × (1 + lossRatio)，lossRatio 为负数
-        const stopPrice = lot.entryPrice * (1 + rule.lossRatio);
-        if (!Number.isFinite(stopPrice) || bar.close >= stopPrice) return null;
-        return this.proposal(
-          channel,
-          ownerPluginId,
-          rule,
-          `价格防守止损：收盘 ${bar.close} 跌破成本 ${lot.entryPrice} × (1 + ${rule.lossRatio})`,
-          {
-            close: bar.close,
-            entryPrice: lot.entryPrice,
-            lossRatio: rule.lossRatio,
-            pnlRatio: gainRatio,
-          },
-        );
-      }
-      case PRICE_LEVEL_RULE_KINDS.BREAKEVEN: {
-        if (!Number.isFinite(rule.activationGain)) return null;
-        // 浮盈回吐保护：峰值浮盈曾达 activationGain，随后收盘跌破成本
-        const peakGain = (lot.peakPrice - lot.entryPrice) / lot.entryPrice;
-        if (!Number.isFinite(peakGain) || peakGain < rule.activationGain) {
-          return null;
-        }
-        if (bar.close >= lot.entryPrice) return null;
-        return this.proposal(
-          channel,
-          ownerPluginId,
-          rule,
-          `保本离场：峰值浮盈 ${(peakGain * 100).toFixed(2)}% 后收盘跌破成本 ${lot.entryPrice}`,
-          {
-            close: bar.close,
-            entryPrice: lot.entryPrice,
-            peakPrice: lot.peakPrice,
-            peakGainRatio: peakGain,
-          },
-        );
-      }
-      case PRICE_LEVEL_RULE_KINDS.TRAILING: {
-        if (
-          !Number.isFinite(rule.activationGain) ||
-          !Number.isFinite(rule.drawdownRatio) ||
-          rule.drawdownRatio < 0 ||
-          rule.drawdownRatio >= 1
-        ) {
-          return null;
-        }
-        // 均价移动止盈：峰值浮盈达 activationGain 后，收盘自峰值回撤 drawdownRatio
-        const peakGain = (lot.peakPrice - lot.entryPrice) / lot.entryPrice;
-        if (!Number.isFinite(peakGain) || peakGain < rule.activationGain) {
-          return null;
-        }
-        const trailingFloor = lot.peakPrice * (1 - rule.drawdownRatio);
-        if (!Number.isFinite(trailingFloor) || bar.close >= trailingFloor) {
-          return null;
-        }
-        return this.proposal(
-          channel,
-          ownerPluginId,
-          rule,
-          `移动止盈：峰值 ${lot.peakPrice} 回撤超 ${(rule.drawdownRatio * 100).toFixed(2)}%（收盘 ${bar.close}）`,
-          {
-            close: bar.close,
-            entryPrice: lot.entryPrice,
-            peakPrice: lot.peakPrice,
-            drawdownRatio: rule.drawdownRatio,
-          },
-        );
-      }
-      case PRICE_LEVEL_RULE_KINDS.TIME_EXPIRED: {
-        if (!Number.isFinite(rule.maxHoldingBars) || rule.maxHoldingBars <= 0) {
-          return null;
-        }
-        // 持仓超时：持有确认 Bar 数达上限
-        if (lot.barsHeld < rule.maxHoldingBars) return null;
-        return this.proposal(
-          channel,
-          ownerPluginId,
-          rule,
-          `持仓超时：已持有 ${lot.barsHeld} 根确认 Bar（上限 ${rule.maxHoldingBars}）`,
-          {
-            close: bar.close,
-            barsHeld: lot.barsHeld,
-            maxHoldingBars: rule.maxHoldingBars,
-          },
-        );
-      }
-      default:
-        // 结构性规则种类：非本求值器职责面（configure 已过滤，防御性兜底）
-        return null;
-    }
+    return this.proposal(
+      channel,
+      ownerPluginId,
+      rule,
+      hit.reason,
+      hit.evidence,
+    );
   }
 
   private proposal(

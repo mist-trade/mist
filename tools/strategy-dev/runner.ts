@@ -10,26 +10,22 @@
  *   pnpm dev:strategy --code 000001 --period 30m
  *
  * 架构契约:
- *   严格遵循统一求值内核 (StrategyEvaluationKernel) push 驱动管线，
- *   严禁手写全量计算与事后切片伪循环（杜绝未来函数数据泄漏）。
+ *   统一经由 LocalFixturePanelDataAdapter -> PanelSlice 驱动 PortfolioEngine ([0]→[7])，
+ *   严禁手写全量计算与伪撮合循环（杜绝未来函数数据泄漏）。
  */
 
 import type { ChanK } from '@app/chancore';
+import { computePerformanceSummary } from '@app/indicators';
 import {
-  createTacticsDecisionFlow,
-  SIMULATION_LOCAL_FIXTURE_IDENTITY,
-  type SimulationSignal,
-} from '../../libs/strategy/src/simulation';
-import {
-  HistoricalBarSource,
-  InMemoryReplayPort,
-  StrategyEvaluationKernel,
-  type KernelSignal,
-} from '../../libs/strategy/src/kernel';
+  collectVirtualExitBindings,
+  TRADING_LAYER_DEFAULTS,
+  yuanToLi,
+} from '@app/strategy';
+import { runDecisionFlowPortfolioBacktest } from '@app/portfolio-engine';
+import { createTacticsDecisionFlow } from '../../libs/strategy/src/simulation';
 import { compileStoredDefinitionVersion } from '../../libs/strategy/src/decision-flow/stored-definition-compiler';
 import { InMemoryFactorPluginRegistry } from '../../libs/strategy/src/factor/factor-plugin-registry';
 import { ensureStandardPluginsRegistered } from '../../libs/strategy/src/factor/standard-plugins';
-import { mapKernelSignalToSimulationSignal } from '../../libs/strategy/src/simulation/kernel-signal-mapper';
 import { ExternalFactorPluginLoader } from '../../libs/strategy/src/factor/external-plugin-loader';
 import {
   loadCanonicalKlines,
@@ -37,12 +33,11 @@ import {
   PERIOD_NAME_MAP,
   type KLineLoadOptions,
 } from './provider';
-import { KPriceProjector } from '../../libs/market-data/src/k-price-projector';
-import type {
-  StrategyBar,
-  StrategyMarketSource,
-} from '../../libs/market-data/src/strategy-bar';
-import { normalizeExternalDecimalText } from '../../libs/decimal/src/decimal8';
+import {
+  loadDevPanelData,
+  mapPortfolioOutputToDevArtifacts,
+} from './panel-loader';
+import { DEFAULT_DEV_SECURITY_ID } from './strategy-dev.constants';
 
 interface RunnerCliOptions extends KLineLoadOptions {
   subPeriod?: string;
@@ -78,7 +73,7 @@ function parseCliArgs(): RunnerCliOptions {
   };
 }
 
-function resolvePeriod(rawPeriod: any, fallback = 30): number {
+function resolvePeriod(rawPeriod: unknown, fallback = 30): number {
   if (typeof rawPeriod === 'number' && !isNaN(rawPeriod) && rawPeriod > 0) {
     return rawPeriod;
   }
@@ -89,39 +84,6 @@ function resolvePeriod(rawPeriod: any, fallback = 30): number {
     if (!isNaN(parsed) && parsed > 0) return parsed;
   }
   return fallback;
-}
-
-function toStrategyBar(
-  rawK: any,
-  period: number,
-  source: StrategyMarketSource = 'tdx',
-  securityCode?: string,
-): StrategyBar {
-  const resolvedSecurityCode =
-    securityCode ||
-    (typeof rawK.symbol === 'string' && rawK.symbol.trim()
-      ? rawK.symbol.trim()
-      : '000001');
-  const priceOptions = { securityCode: resolvedSecurityCode };
-  return Object.freeze({
-    securityCode: resolvedSecurityCode,
-    source,
-    period,
-    timestamp: new Date(rawK.time || rawK.timestamp),
-    open: KPriceProjector(rawK.open, priceOptions),
-    high: KPriceProjector(rawK.high, priceOptions),
-    low: KPriceProjector(rawK.low, priceOptions),
-    close: KPriceProjector(rawK.close, priceOptions),
-    volume:
-      rawK.volume !== null && rawK.volume !== undefined
-        ? normalizeExternalDecimalText(String(rawK.volume))
-        : null,
-    amount:
-      rawK.amount !== null && rawK.amount !== undefined
-        ? normalizeExternalDecimalText(String(rawK.amount))
-        : null,
-    type: 'complete',
-  });
 }
 
 async function runStrategyDev(): Promise<void> {
@@ -150,8 +112,8 @@ async function runStrategyDev(): Promise<void> {
   const securityCode = String(
     klines[0]?.symbol || options.code || options.caseKey || '000001',
   );
+  const initialCash = options.initialCapital ?? 100_000;
 
-  // 1. 初始化标准决策流树
   console.log(
     `\n╔════════════════════════════════════════════════════════════════════════╗`,
   );
@@ -161,20 +123,22 @@ async function runStrategyDev(): Promise<void> {
   console.log(
     `╚════════════════════════════════════════════════════════════════════════╝`,
   );
-  console.log(` 决策引擎: 生产级策略树 (Decision Flow Tree)`);
+  console.log(` 决策引擎: PortfolioEngine + DecisionFlow 策略树`);
   console.log(
     ` 标的代码: ${securityCode} | 周期: ${periodNum}m | 样本 K 线数: ${klines.length} 根`,
   );
-  console.log(
-    ` 时间区间: ${klines[0]?.time.toISOString().substring(0, 10)} ~ ${klines[klines.length - 1]?.time.toISOString().substring(0, 10)}`,
-  );
+  if (klines.length > 0) {
+    console.log(
+      ` 时间区间: ${new Date(klines[0]!.time).toISOString().substring(0, 10)} ~ ${new Date(klines[klines.length - 1]!.time).toISOString().substring(0, 10)}`,
+    );
+  }
   console.log(
     `────────────────────────────────────────────────────────────────────────`,
   );
 
-  // 2. 编译策略树与初始化统一求值内核 (StrategyEvaluationKernel)
   const registry = new InMemoryFactorPluginRegistry();
   ensureStandardPluginsRegistered(registry);
+  ExternalFactorPluginLoader.registerExternalPlugins(registry);
   const rawFlow = createTacticsDecisionFlow();
   const compiled = compileStoredDefinitionVersion(
     {
@@ -187,10 +151,10 @@ async function runStrategyDev(): Promise<void> {
   const surveillancePeriods = compiled.surveillancePeriods.filter(
     (p) => p < periodNum,
   );
-  const bars = klines.map((k) =>
-    toStrategyBar(k, periodNum, undefined, securityCode),
-  );
-  const seriesMap = new Map<number, StrategyBar[]>([[periodNum, bars]]);
+
+  const rawTargetSeriesByPeriod = new Map<number, readonly ChanK[]>([
+    [periodNum, klines],
+  ]);
   const activeSurveillance: number[] = [];
   for (const survPeriod of surveillancePeriods) {
     try {
@@ -200,47 +164,16 @@ async function runStrategyDev(): Promise<void> {
         exact: true,
       });
       if (survKlines.length > 0) {
-        seriesMap.set(
-          survPeriod,
-          survKlines.map((k) =>
-            toStrategyBar(k, survPeriod, undefined, securityCode),
-          ),
-        );
+        rawTargetSeriesByPeriod.set(survPeriod, survKlines);
         activeSurveillance.push(survPeriod);
       }
     } catch {
       // 无次级监控行情数据时跳过
     }
   }
-  const externalSeriesByCode = new Map<string, Map<number, StrategyBar[]>>();
-  const resolvedExternalReqs = compiled.externalContextRequirements.map(
-    (req) => {
-      try {
-        const extKlines = loadCanonicalKlines({
-          code: req.securityCode,
-          period: req.period,
-          exact: true,
-        });
-        if (extKlines.length > 0) {
-          const extBars = extKlines.map((k) =>
-            toStrategyBar(k, req.period, undefined, req.securityCode),
-          );
-          let byPeriod = externalSeriesByCode.get(req.securityCode);
-          if (!byPeriod) {
-            byPeriod = new Map<number, StrategyBar[]>();
-            externalSeriesByCode.set(req.securityCode, byPeriod);
-          }
-          byPeriod.set(req.period, extBars);
-        }
-      } catch {
-        // 无外部行情数据时交由内核 fail-closed 护栏处理
-      }
-      return req;
-    },
-  );
   for (const reqPeriodStr of Object.keys(compiled.contextRequirements)) {
     const ctxPeriod = Number(reqPeriodStr);
-    if (!seriesMap.has(ctxPeriod)) {
+    if (!rawTargetSeriesByPeriod.has(ctxPeriod)) {
       try {
         const ctxKlines = loadCanonicalKlines({
           code: securityCode,
@@ -248,12 +181,7 @@ async function runStrategyDev(): Promise<void> {
           exact: true,
         });
         if (ctxKlines.length > 0) {
-          seriesMap.set(
-            ctxPeriod,
-            ctxKlines.map((k) =>
-              toStrategyBar(k, ctxPeriod, undefined, securityCode),
-            ),
-          );
+          rawTargetSeriesByPeriod.set(ctxPeriod, ctxKlines);
         }
       } catch {
         // 缺少 context 数据时继续保留主周期
@@ -261,73 +189,103 @@ async function runStrategyDev(): Promise<void> {
     }
   }
 
-  const RUNNER_VIRTUAL_EXIT_MODE = 'assumed_close';
-  const kernel = new StrategyEvaluationKernel({
-    securityCode,
-    publicFrom: new Date(-8640000000000000), // 全时序流式推演，无静默截断
-    registry,
-    virtualExitPolicy:
-      ExternalFactorPluginLoader.createVirtualExitPolicy({
-        executionMode: RUNNER_VIRTUAL_EXIT_MODE,
-        enforceT1: true,
-        ...(activeSurveillance.length > 0
-          ? { surveillancePeriods: activeSurveillance }
-          : {}),
-      }) ?? undefined,
-    plans: [
-      {
-        definitionId: SIMULATION_LOCAL_FIXTURE_IDENTITY.definitionId,
-        versionId: SIMULATION_LOCAL_FIXTURE_IDENTITY.versionId,
-        flow: compiled.flow,
-        ruleSnapshot: compiled.ruleSnapshot,
-        period: periodNum,
-        requiredBarCount: compiled.requiredBarCount,
-        contextRequirements: compiled.contextRequirements,
-        externalContextRequirements: resolvedExternalReqs,
-        surveillancePeriods: activeSurveillance,
-      },
-    ],
+  const externalSeries: {
+    readonly securityCode: string;
+    readonly securityId: number;
+    readonly period: number;
+    readonly klines: readonly ChanK[];
+  }[] = [];
+  let extSyntheticId = -1;
+  for (const req of compiled.externalContextRequirements) {
+    try {
+      const extKlines = loadCanonicalKlines({
+        code: req.securityCode,
+        period: req.period,
+        exact: true,
+      });
+      if (extKlines.length > 0) {
+        externalSeries.push({
+          securityCode: req.securityCode,
+          securityId: req.securityId ?? extSyntheticId--,
+          period: req.period,
+          klines: extKlines,
+        });
+      }
+    } catch {
+      // 无外部行情数据时交由窗口门禁 fail-closed 处理
+    }
+  }
+
+  const minTs = klines.reduce(
+    (acc, k) => Math.min(acc, new Date(k.time).getTime()),
+    Number.POSITIVE_INFINITY,
+  );
+  const maxTs = klines.reduce(
+    (acc, k) => Math.max(acc, new Date(k.time).getTime()),
+    Number.NEGATIVE_INFINITY,
+  );
+  const publicFrom = Number.isFinite(minTs) ? new Date(minTs) : new Date(0);
+  const endAt = Number.isFinite(maxTs) ? new Date(maxTs) : new Date();
+
+  const loadedPanel = await loadDevPanelData({
+    targetCode: securityCode,
+    targetSeriesByPeriod: rawTargetSeriesByPeriod,
+    externalSeries,
+    evaluationPeriod: periodNum,
+    publicFrom,
+    endAt,
   });
 
-  // 3. 逐 Bar 推流驱动内核求值 (生产同构管线，无未来函数泄漏)
-  const port = new InMemoryReplayPort({
-    securityCode,
-    series: seriesMap,
-    ...(externalSeriesByCode.size > 0 ? { externalSeriesByCode } : {}),
-  });
-  const endAt = bars.length > 0 ? bars[bars.length - 1]!.timestamp : new Date();
-  const source = new HistoricalBarSource(port, {
-    securityCode,
-    selection: { kind: 'canonical' },
-    evaluationPeriod: periodNum,
-    contextPeriods: compiled.contextRequirements,
-    surveillancePeriods: activeSurveillance,
-    externalContextRequirements: resolvedExternalReqs,
-    preWarmEndAt: new Date(-8640000000000000),
-    publicFrom: new Date(-8640000000000000),
-    endAt,
-    requiredBars: compiled.requiredBarCount,
-  });
-  const signals: SimulationSignal[] = [];
+  const hasExitBindings =
+    collectVirtualExitBindings(compiled.flow, registry).length > 0;
+
   const t0 = Date.now();
-  await source.drive(kernel, (raw: KernelSignal) => {
-    signals.push(
-      mapKernelSignalToSimulationSignal(raw, {
+  const portfolioOutput = await runDecisionFlowPortfolioBacktest({
+    plans: [
+      {
+        strategyId: `runner_${securityCode.replace(/:/g, '_')}`,
         securityCode,
-        period: raw.triggerPeriod ?? periodNum,
-      }),
-    );
+        flow: compiled.flow,
+        registry,
+        evaluationPeriod: periodNum,
+        requiredBarCount: compiled.requiredBarCount,
+        contextRequirements: compiled.contextRequirements,
+        externalContextRequirements: compiled.externalContextRequirements,
+        surveillancePeriods: activeSurveillance,
+        ruleSnapshot: compiled.ruleSnapshot,
+        enableVirtualExit: hasExitBindings,
+      },
+    ],
+    barsBySecurityAndPeriod: loadedPanel.barsBySecurityAndPeriod,
+    publicFrom,
+    endAt,
+    executionMode: 'assumed_close',
+    initialCashPerStrategyLi: yuanToLi(initialCash),
+    cashPoolMode: 'ISOLATED',
+    lotSize: TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE,
+    feeEnabled: true,
+    slippageRatio: 0.0005,
+    cashAllocationRatio: TRADING_LAYER_DEFAULTS.DEFAULT_CASH_ALLOCATION_RATIO,
+    securityMetadata: loadedPanel.securityMetadata,
   });
+
+  const { signals, closedTrades, navSeries } = mapPortfolioOutputToDevArtifacts(
+    {
+      output: portfolioOutput,
+      securityCode,
+      evaluationPeriod: periodNum,
+      securityId: DEFAULT_DEV_SECURITY_ID,
+    },
+  );
   const evalDuration = Date.now() - t0;
 
   console.log(
-    ` 统一求值内核推流完成: ${bars.length} 根 Bar, 触发 ${signals.length} 条信号 (耗时 ${evalDuration}ms)`,
+    ` PortfolioEngine 推流完成: ${klines.length} 根 Bar, 触发 ${signals.length} 条信号 (耗时 ${evalDuration}ms)`,
   );
   console.log(
     `────────────────────────────────────────────────────────────────────────\n`,
   );
 
-  // 4. 打印信号明细表 (双时间戳与结构归因契约)
   if (signals.length === 0) {
     console.log(
       `⚠️ 未触发任何买卖点信号。可以尝试放宽策略树的触发门禁条件。\n`,
@@ -348,77 +306,20 @@ async function runStrategyDev(): Promise<void> {
     );
   }
 
-  // 5. 模拟撮合统计
-  const sim = simulateTrades(signals);
+  const performance = computePerformanceSummary(navSeries, closedTrades, {
+    initialCash,
+  });
   console.log(
     `────────────────────────────────────────────────────────────────────────`,
   );
-  console.log(` 模拟交易撮合统计:`);
+  console.log(` PortfolioEngine 模拟交易撮合统计:`);
   console.log(
-    ` 交易笔数: ${sim.totalTrades} | 胜率: ${sim.winRate.toFixed(1)}% | 盈亏比: ${sim.profitFactor.toFixed(2)} | 累计收益率: ${sim.cumulativeReturn.toFixed(2)}% | 最大回撤: ${sim.maxDrawdown.toFixed(2)}%`,
+    ` 交易笔数: ${performance.tradeCount} | 胜率: ${(performance.winRate * 100).toFixed(1)}% | 盈亏比: ${performance.profitLossRatio.toFixed(2)} | 累计收益率: ${(performance.totalReturn * 100).toFixed(2)}% | 最大回撤: ${(performance.maxDrawdown * 100).toFixed(2)}%`,
   );
   console.log(
     `────────────────────────────────────────────────────────────────────────`,
   );
   console.log(`⚡ 全流程总执行耗时: ${Date.now() - startTime}ms\n`);
-}
-
-interface SimResult {
-  totalTrades: number;
-  winRate: number;
-  profitFactor: number;
-  cumulativeReturn: number;
-  maxDrawdown: number;
-}
-
-function simulateTrades(signals: readonly SimulationSignal[]): SimResult {
-  let holding = false;
-  let buyPrice = 0;
-  let totalTrades = 0;
-  let wins = 0;
-  let grossProfit = 0;
-  let grossLoss = 0;
-  let cumulativeMultiplier = 1.0;
-  let peakMultiplier = 1.0;
-  let maxDrawdown = 0;
-
-  for (const s of signals) {
-    if (!holding && s.isBuy) {
-      holding = true;
-      buyPrice = s.triggerPrice;
-    } else if (holding && !s.isBuy && buyPrice > 0) {
-      holding = false;
-      totalTrades += 1;
-      const profitRate = (s.triggerPrice - buyPrice) / buyPrice;
-      cumulativeMultiplier *= 1 + profitRate;
-      if (cumulativeMultiplier > peakMultiplier) {
-        peakMultiplier = cumulativeMultiplier;
-      }
-      const dd = (peakMultiplier - cumulativeMultiplier) / peakMultiplier;
-      if (dd > maxDrawdown) maxDrawdown = dd;
-
-      if (profitRate > 0) {
-        wins += 1;
-        grossProfit += profitRate;
-      } else {
-        grossLoss += Math.abs(profitRate);
-      }
-      buyPrice = 0;
-    }
-  }
-
-  const winRate = totalTrades > 0 ? (wins / totalTrades) * 100 : 0;
-  const profitFactor =
-    grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 99.9 : 0;
-  const cumulativeReturn = (cumulativeMultiplier - 1) * 100;
-
-  return {
-    totalTrades,
-    winRate,
-    profitFactor,
-    cumulativeReturn,
-    maxDrawdown: maxDrawdown * 100,
-  };
 }
 
 runStrategyDev().catch((err) => {

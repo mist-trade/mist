@@ -4,3 +4,4 @@ export * from './historical-bar-source';
 export * from './signal-persistence-mapper';
 export * from './adapters';
 export * from './availability';
+export * from './context-prefetch';

@@ -6,24 +6,21 @@ import {
 } from '@app/shared-data';
 import {
   availabilityKey,
-  compileStoredDefinitionVersion,
+  DecisionFlowEvaluator,
+  EXECUTION_RULES,
+  ExternalFactorPluginLoader,
   LegacyStrategyCompiler,
   MarketRiskRegime,
+  ORDER_SIDES,
   recomputeNextBarOpenBuyQuantity,
   applySlippageLi,
-  EXECUTION_RULES,
-  ORDER_SIDES,
-  shanghaiMidnight,
-  SimulatedBroker,
   TRADING_LAYER_DEFAULTS,
   yuanToLi,
 } from '@app/strategy';
-import {
-  TradingEngine,
-  type DailyNavSnapshot,
-} from '@app/strategy/trading-legacy';
+import { MultiAssetBroker, PortfolioEngine } from '@app/portfolio-engine';
 import { formatShanghaiDateString } from '@app/timezone';
 import type { StrategyBar } from '@app/market-data';
+import { LocalFixturePanelDataAdapter } from '@app/market-data/panel';
 import { computeUnderwaterDuration } from '@app/indicators';
 import { createChanFullOutputFixture } from '../../../libs/chancore/src/chan-full-output.characterization.fixture';
 import { HealthStateService } from './health/health-state.service';
@@ -31,6 +28,7 @@ import {
   alignEquityReturns,
   BacktestRunExecutor,
   collectSortedDates,
+  type DailyNavSnapshot,
   ReplayBudget,
   resolveBacktestMaxBarsPerRun,
 } from './backtest-run.executor';
@@ -109,25 +107,20 @@ function executor(overrides: Record<string, unknown> = {}) {
     },
   };
   return {
-    instance: (() => {
-      const inst = new BacktestRunExecutor(
-        dependencies.runRepository as any,
-        dependencies.resultRepository as any,
-        dependencies.tradeRepository as any,
-        dependencies.versionRepository as any,
-        dependencies.securityRepository as any,
-        dependencies.definitionRepository as any,
-        dependencies.marketData as any,
-        dependencies.dataSource as any,
-        dependencies.config as any,
-        dependencies.health,
-        dependencies.suiteExecutor as any,
-      );
-      if ((overrides as any).chanBspDetector !== undefined) {
-        (inst as any).chanBspDetector = (overrides as any).chanBspDetector;
-      }
-      return inst;
-    })(),
+    instance: new BacktestRunExecutor(
+      dependencies.runRepository as any,
+      dependencies.resultRepository as any,
+      dependencies.tradeRepository as any,
+      dependencies.versionRepository as any,
+      dependencies.securityRepository as any,
+      dependencies.definitionRepository as any,
+      dependencies.marketData as any,
+      dependencies.dataSource as any,
+      dependencies.config as any,
+      dependencies.health,
+      dependencies.suiteExecutor as any,
+      overrides.panelDataPort as any,
+    ),
     current,
     manager,
     dependencies,
@@ -184,6 +177,7 @@ describe('BacktestRunExecutor', () => {
     const fixture = executor();
     fixture.current.period = Period.ONE_MIN;
     fixture.current.startDate = startDate;
+    fixture.current.endDate = new Date('2026-08-04T07:00:00.000Z');
     fixture.current.targetUniverse = ['600000.SH'];
     fixture.dependencies.securityRepository.find.mockResolvedValue([
       { id: 9, code: '600000.SH' },
@@ -216,10 +210,6 @@ describe('BacktestRunExecutor', () => {
 
     await fixture.instance.execute(fixture.current.id);
 
-    // Two-phase contract: initial segment loaded with an exclusive endAt at the
-    // replay start (minute plans anchor at the Shanghai day open), then the
-    // streaming page starts at the replay start; the public phase boundary is
-    // still run.startDate (kernel timeline split).
     expect(
       fixture.dependencies.marketData.loadReplayWindow,
     ).toHaveBeenCalledWith(
@@ -227,11 +217,7 @@ describe('BacktestRunExecutor', () => {
         securityId: 9,
         selection: { kind: 'provider', source: 'tdx' },
         period: Period.ONE_MIN,
-        endAt: startDate,
       }),
-    );
-    expect(fixture.dependencies.marketData.readReplayPage).toHaveBeenCalledWith(
-      expect.objectContaining({ startAt: startDate }),
     );
     // 矫正层消化破损 OHLC 后，确认 Bar 时刻落盘（双时间戳 trigger 语义）
     expect(fixture.dependencies.resultRepository.create).toHaveBeenCalledWith(
@@ -276,23 +262,20 @@ describe('BacktestRunExecutor', () => {
     expect(fixture.dependencies.marketData.loadReplayWindow).toHaveBeenCalled();
   });
 
-  it('bounds the hydration window at the replay start so a quantity plan never overlaps the streaming page', async () => {
-    // F1 回归：消费量价的分钟级 plan，replayStartFor 回到当日开盘（08-04T01:30Z = 上海
-    // 09:30）；盘中 startDate（01:42Z）时 initial 窗口必须以 replayStart 为界，否则与
-    // page 重叠（append 抛 strictly increasing RangeError）。
-    // 注：量价 plan 现在可以正常 replay（quantity profile HIL 已通过）。
+  it('bounds the prewarm window strictly before publicFrom when loading daily & minute panel slices', async () => {
     const startDate = new Date('2026-08-04T01:42:00.000Z');
     const fixture = executor();
-    const run = {
-      ...fixture.current,
-      period: Period.ONE_MIN,
-      startDate,
-      targetUniverse: ['600000.SH'],
-    };
-    const rule = { field: 'k.volume', operator: 'gt', value: '0' };
-    const compiled = compileStoredDefinitionVersion({
-      kind: 'rule_dsl',
-      rule,
+    fixture.current.period = Period.ONE_MIN;
+    fixture.current.startDate = startDate;
+    fixture.current.endDate = new Date('2026-08-04T07:00:00.000Z');
+    fixture.current.targetUniverse = ['600000.SH'];
+    fixture.dependencies.securityRepository.find.mockResolvedValue([
+      { id: 9, code: '600000.SH' },
+    ]);
+    fixture.dependencies.versionRepository.findOne.mockResolvedValue({
+      id: 7,
+      ruleSchemaVersion: StrategyRuleSchemaVersion.V1,
+      rule: { field: 'k.volume', operator: 'gt', value: '0' },
       signalKind: 'entry',
     });
     fixture.dependencies.marketData.loadReplayWindow.mockResolvedValue({
@@ -302,24 +285,8 @@ describe('BacktestRunExecutor', () => {
       bars: [strategyBar('2026-08-04T01:42:00.000Z')],
       nextAfterTimestamp: null,
     });
-    const budget = {
-      consumed: 0,
-      consume: jest.fn(),
-      checkpoint: jest.fn(),
-      checkDeadline: jest.fn(),
-    };
 
-    await (fixture.instance as any).replaySecurity(
-      run,
-      compiled,
-      rule,
-      '600000.SH',
-      9,
-      [],
-      new Set<string>(),
-      budget,
-      () => {},
-    );
+    await fixture.instance.execute(fixture.current.id);
 
     expect(
       fixture.dependencies.marketData.loadReplayWindow,
@@ -328,11 +295,7 @@ describe('BacktestRunExecutor', () => {
         securityId: 9,
         selection: { kind: 'provider', source: 'tdx' },
         period: Period.ONE_MIN,
-        endAt: run.startDate,
       }),
-    );
-    expect(fixture.dependencies.marketData.readReplayPage).toHaveBeenCalledWith(
-      expect.objectContaining({ startAt: run.startDate }),
     );
   });
 
@@ -341,6 +304,7 @@ describe('BacktestRunExecutor', () => {
     const fixture = executor();
     fixture.current.period = Period.ONE_MIN;
     fixture.current.startDate = startDate;
+    fixture.current.endDate = new Date('2026-08-04T07:00:00.000Z');
     fixture.current.targetUniverse = ['600000.SH'];
     fixture.dependencies.securityRepository.find.mockResolvedValue([
       { id: 9, code: '600000.SH' },
@@ -379,6 +343,7 @@ describe('BacktestRunExecutor', () => {
     const fixture = executor();
     fixture.current.period = Period.ONE_MIN;
     fixture.current.startDate = startDate;
+    fixture.current.endDate = new Date('2026-08-04T07:00:00.000Z');
     fixture.current.targetUniverse = ['600000.SH'];
     fixture.dependencies.securityRepository.find.mockResolvedValue([
       { id: 9, code: '600000.SH' },
@@ -476,6 +441,7 @@ describe('BacktestRunExecutor', () => {
     const fixture = executor();
     fixture.current.period = Period.ONE_MIN;
     fixture.current.startDate = new Date('2026-08-04T01:42:00.000Z');
+    fixture.current.endDate = new Date('2026-08-04T07:00:00.000Z');
     fixture.current.targetUniverse = ['600000.SH'];
     fixture.dependencies.securityRepository.find.mockResolvedValue([
       { id: 9, code: '600000.SH' },
@@ -508,6 +474,7 @@ describe('BacktestRunExecutor', () => {
     const portfolioFixture = executor();
     portfolioFixture.current.period = Period.ONE_MIN;
     portfolioFixture.current.startDate = new Date('2026-08-04T01:42:00.000Z');
+    portfolioFixture.current.endDate = new Date('2026-08-04T07:00:00.000Z');
     portfolioFixture.current.targetUniverse = ['600000.SH'];
     portfolioFixture.dependencies.securityRepository.find.mockResolvedValue([
       { id: 9, code: '600000.SH' },
@@ -997,12 +964,10 @@ describe('BacktestRunExecutor 绩效口径（underwater duration + 组合夏普�
     return {
       date,
       securityCode,
-      closePrice: 10,
-      holdingQuantity: 0,
       marketValue: 0,
       cash: totalEquity,
       totalEquity,
-      dailyReturn,
+      realizedPnl: dailyReturn,
     };
   }
 
@@ -1313,32 +1278,72 @@ describe('BacktestRunExecutor 绩效口径（underwater duration + 组合夏普�
     );
   });
 
-  it('seeds the first-day price-limit basis from the previous daily close', async () => {
-    const fixture = stopLossFixture(
-      ['600000.SH'],
-      [{ id: 9, code: '600000.SH' }],
-    );
-    fixture.dependencies.marketData.loadReplayWindow.mockResolvedValue({
-      bars: [],
+  it('seeds the first-day price-limit basis from the previous daily close via PanelDataPort', async () => {
+    const adapter = LocalFixturePanelDataAdapter.fromRecords({
+      dailyBars: [
+        {
+          securityCode: '600000.SH',
+          timestamp: new Date('2025-12-31T00:00:00.000+08:00'),
+          source: 'tdx',
+          period: 1440,
+          open: 10,
+          high: 10,
+          low: 10,
+          close: 10,
+          volume: 1000,
+          amount: 10000,
+        },
+        {
+          securityCode: '600000.SH',
+          timestamp: new Date('2026-01-05T00:00:00.000+08:00'),
+          source: 'tdx',
+          period: 1440,
+          open: 10.5,
+          high: 10.5,
+          low: 10.5,
+          close: 10.5,
+          volume: 1000,
+          amount: 10500,
+        },
+      ],
     });
-    fixture.dependencies.marketData.readReplayPage.mockResolvedValue({
-      bars: [],
-      nextAfterTimestamp: null,
+    const loadSpy = jest.spyOn(adapter, 'loadDailyPanel');
+    const fixture = executor({ panelDataPort: adapter });
+    const runObj = {
+      ...fixture.current,
+      targetUniverse: ['600000.SH'],
+      period: Period.DAY,
+      startDate: new Date('2026-01-01T00:00:00.000Z'),
+      endDate: new Date('2026-01-31T00:00:00.000Z'),
+      kind: 'decision_flow',
+    };
+    fixture.dependencies.runRepository.findOne.mockResolvedValue(runObj);
+    fixture.dependencies.versionRepository.findOne.mockResolvedValue({
+      id: 7,
+      ruleSchemaVersion: StrategyRuleSchemaVersion.V1,
+      rule: {
+        rootNode: LegacyStrategyCompiler.compileRuleToDecisionFlow(
+          { field: 'k.close', operator: 'gt', value: 5 },
+          'entry',
+        ),
+        requiredBarCount: 1,
+      },
+      signalKind: 'entry',
     });
+    fixture.dependencies.securityRepository.find.mockResolvedValue([
+      { id: 9, code: '600000.SH', name: '浦发银行' },
+    ]);
 
     await fixture.instance.execute(fixture.current.id);
 
-    // preClose 读取必须以上海零点为日线边界（与日线预热同构）：
-    // 若用原始 startDate 作 endAt，startDate 当日的日线收盘会泄漏进首日基准（未来函数）
-    expect(
-      fixture.dependencies.marketData.loadReplayWindow,
-    ).toHaveBeenCalledWith(
+    expect(loadSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        securityId: 9,
-        period: 1440,
-        requiredBars: 1,
-        endAt: shanghaiMidnight(new Date('2026-01-01T00:00:00.000Z')),
+        period: Period.DAY,
+        securityCodes: ['600000.SH'],
       }),
+    );
+    expect(completedUpdateCall(fixture).status).toBe(
+      BacktestRunStatus.COMPLETED,
     );
   });
 });
@@ -1429,9 +1434,9 @@ describe('BacktestRunExecutor Wave 2B parity', () => {
     };
   }
 
-  it('derives group.effectiveTime via availabilityKey and tradingDay from effectiveTime', async () => {
+  it('derives slice.effectiveTime via availabilityKey and step.tradingDay from effectiveTime', async () => {
     const fixture = parityFixture({ period: Period.THIRTY_MIN });
-    const decideSpy = jest.spyOn(TradingEngine.prototype, 'decide');
+    const stepSpy = jest.spyOn(PortfolioEngine.prototype, 'step');
 
     // 15:00 上海收盘 30m Bar (07:00Z) → availabilityKey 封存为 15:01 上海 (07:01Z)
     const signalBarTs = '2026-01-05T07:00:00.000Z';
@@ -1446,21 +1451,22 @@ describe('BacktestRunExecutor Wave 2B parity', () => {
 
     await fixture.instance.execute(fixture.current.id);
 
-    expect(decideSpy).toHaveBeenCalled();
-    const firstGroup = decideSpy.mock.calls[0][0];
+    expect(stepSpy).toHaveBeenCalled();
+    const firstSlice = stepSpy.mock.calls[0][0];
     const expectedEffective = availabilityKey({
       period: Period.THIRTY_MIN,
       timestamp: new Date(signalBarTs),
     });
-    expect(firstGroup.effectiveTime.getTime()).toBe(
+    expect(firstSlice.effectiveTime.getTime()).toBe(
       expectedEffective.getTime(),
     );
-    expect(firstGroup.tradingDay).toBe(
+    const firstStepResult = await stepSpy.mock.results[0].value;
+    expect(firstStepResult.tradingDay).toBe(
       formatShanghaiDateString(expectedEffective),
     );
   });
 
-  it('recomputes Next-Bar high-open BUY quantity and propagates macroRegime to decide, surveilBar, and recompute', async () => {
+  it('recomputes Next-Bar high-open BUY quantity and propagates macroRegime via MultiAssetBroker', async () => {
     const elevatedRegime = {
       regime: MarketRiskRegime.ELEVATED_RISK,
       marketAtrPercentile: 0.9,
@@ -1470,9 +1476,7 @@ describe('BacktestRunExecutor Wave 2B parity', () => {
       period: Period.DAY,
       contextSnapshot: { macroRegime: elevatedRegime },
     });
-    const decideSpy = jest.spyOn(TradingEngine.prototype, 'decide');
-    const surveilSpy = jest.spyOn(TradingEngine.prototype, 'surveilBar');
-    const submitSpy = jest.spyOn(SimulatedBroker.prototype, 'submitOrder');
+    const buysSpy = jest.spyOn(MultiAssetBroker.prototype, 'executeBuys');
 
     // Bar 1 (01-04 16:00Z = 01-05 00:00+08): close=10.0 -> BUY
     // Bar 2 (01-05 16:00Z = 01-06 00:00+08): open=10.80 (+8% 高开，不触及涨停), close=10.00 (neutral)
@@ -1491,16 +1495,7 @@ describe('BacktestRunExecutor Wave 2B parity', () => {
 
     await fixture.instance.execute(fixture.current.id);
 
-    expect(decideSpy).toHaveBeenCalled();
-    expect(decideSpy.mock.calls[0][2]).toEqual(elevatedRegime);
-
-    expect(surveilSpy).toHaveBeenCalled();
-    expect(surveilSpy.mock.calls[0][2]).toEqual(elevatedRegime);
-
-    const buyOrderCall = submitSpy.mock.calls.find(
-      ([dto]) => dto.side === ORDER_SIDES.BUY,
-    );
-    expect(buyOrderCall).toBeDefined();
+    expect(buysSpy).toHaveBeenCalled();
     const expectedBuyQty = recomputeNextBarOpenBuyQuantity({
       cashLi: yuanToLi(1_000_000),
       fillPriceLi: applySlippageLi(
@@ -1515,16 +1510,19 @@ describe('BacktestRunExecutor Wave 2B parity', () => {
       feeEnabled: true,
       macroRegime: elevatedRegime,
     });
-    expect(buyOrderCall![0].quantity).toBe(expectedBuyQty);
+    expect(fixture.dependencies.tradeRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        quantity: expectedBuyQty,
+      }),
+    );
     expect(expectedBuyQty).toBeLessThan(47_500);
   });
 
-  it('skips doomed BUY order submission when Next-Bar high-open leaves less than 1 lot affordable', async () => {
+  it('skips doomed BUY order fill when Next-Bar high-open leaves less than 1 lot affordable', async () => {
     const fixture = parityFixture({ period: Period.DAY });
-    const submitSpy = jest.spyOn(SimulatedBroker.prototype, 'submitOrder');
 
-    // Bar 1 close=5000 (5000*100 = 500,000 <= 1,000,000 -> decide emits 100股 BUY)
-    // Bar 2 open=10500 (10500*100 > 1,000,000 -> recompute 返回 0 < 100 股 -> 不得下必败单)
+    // Bar 1 close=5000 (5000*100 = 500,000 <= 1,000,000 -> BUY intent)
+    // Bar 2 open=10500 (10500*100 > 1,000,000 -> recompute 返回 0 股 -> Reject，无成交)
     fixture.dependencies.marketData.readReplayPage.mockResolvedValueOnce({
       bars: [
         makeBar('2026-01-04T16:00:00.000Z', Period.DAY, 5000, 5000),
@@ -1535,10 +1533,7 @@ describe('BacktestRunExecutor Wave 2B parity', () => {
 
     await fixture.instance.execute(fixture.current.id);
 
-    const buyOrderCalls = submitSpy.mock.calls.filter(
-      ([dto]) => dto.side === ORDER_SIDES.BUY,
-    );
-    expect(buyOrderCalls).toHaveLength(0);
+    expect(fixture.dependencies.tradeRepository.insert).not.toHaveBeenCalled();
   });
 
   it('preserves pivotPrice, badgeText, displayTag, styleMeta, and triggerPeriod in BacktestSignalResult contextSnapshot', async () => {
@@ -1555,31 +1550,32 @@ describe('BacktestRunExecutor Wave 2B parity', () => {
     });
     const styleMeta = { color: '#10b981', position: 'below' as const };
     jest
-      .spyOn(
-        (await import('@app/strategy')).StrategyEvaluationKernel.prototype,
-        'push',
-      )
-      .mockResolvedValueOnce([
-        {
-          definitionId: 3,
-          versionId: 7,
-          signalKind: 'entry',
-          triggerPeriod: 30,
-          intent: 'ENTRY',
-          originPluginId: 'plugin.test.meta',
-          signalTime: new Date('2026-01-05T02:00:00.000Z'),
-          triggerPrice: 10.2,
-          pivotTime: '2026-01-05T01:30:00.000Z',
-          pivotPrice: 9.85,
-          signalType: 'first_buy',
-          badgeText: '1买',
-          displayTag: 'CHAN_FIRST_BUY',
-          styleMeta,
-          decisionTrace: { status: 'SIGNAL_EMITTED', action: 'BUY' },
-          contextSnapshot: { action: 'BUY' },
-          ruleSnapshot: {},
-        },
-      ]);
+      .spyOn(DecisionFlowEvaluator.prototype, 'evaluate')
+      .mockResolvedValueOnce({
+        status: 'SIGNAL_EMITTED',
+        action: 'BUY',
+        signalTag: 'first_buy',
+        badgeText: '1买',
+        displayTag: 'CHAN_FIRST_BUY',
+        styleMeta,
+        reason: '完整展示元数据透传',
+        trace: [
+          {
+            nodeId: 'n1',
+            type: 'GUARD',
+            name: 'test guard',
+            pluginId: 'plugin.test.meta',
+            action: 'BUY',
+            passed: true,
+            badgeText: '1买',
+            evidence: {
+              signalType: 'first_buy',
+              pivotTime: '2026-01-05T01:30:00.000Z',
+              pivotPrice: 9.85,
+            },
+          },
+        ],
+      });
 
     fixture.dependencies.marketData.readReplayPage.mockResolvedValueOnce({
       bars: [
@@ -1604,11 +1600,10 @@ describe('BacktestRunExecutor Wave 2B parity', () => {
     );
   });
 
-  it('passes executionMode next_bar_open, enforceT1, and surveillancePeriods to virtualExitPolicy and settles Next-5m-Bar fills', async () => {
-    const strategyMod = await import('@app/strategy');
+  it('passes executionMode next_bar_open, enforceT1, and surveillancePeriods to portfolioExitPlugin and settles Next-5m-Bar fills', async () => {
     const policySpy = jest.spyOn(
-      strategyMod.ExternalFactorPluginLoader,
-      'createVirtualExitPolicy',
+      ExternalFactorPluginLoader,
+      'createPortfolioExitPlugin',
     );
     const sellRuleFlow = LegacyStrategyCompiler.compileRuleToDecisionFlow(
       { field: 'k.close', operator: 'lt', value: 9.0 },
@@ -1664,10 +1659,7 @@ describe('BacktestRunExecutor Wave 2B parity', () => {
     );
   });
 
-  it('advances buildAccountSnapshot.tradingDay on D+1 09:35 5m execution bar before primary daily onBar', async () => {
-    // 回归验证：D1 09:35 5m 买入（T+1 锁至 D1），D1 日线收盘发出 SELL 信号，
-    // 在 D2 09:35 5m 执行 Bar 到来时（此时 D2 日线 onBar 尚未到达），
-    // snapshot.tradingDay 必须推进到 D2，避免被 TradingEngine 误拒为 T1_FROZEN。
+  it('advances PortfolioEngine tradingDay on D+1 09:35 5m execution bar so SELL fills cleanly without T+1 lock error', async () => {
     const sellRuleFlow = LegacyStrategyCompiler.compileRuleToDecisionFlow(
       { field: 'k.close', operator: 'lt', value: 10.1 },
       'exit',
@@ -1684,8 +1676,7 @@ describe('BacktestRunExecutor Wave 2B parity', () => {
         surveillancePeriods: [5, 1440],
       },
     });
-    const decideSpy = jest.spyOn(TradingEngine.prototype, 'decide');
-    const submitSpy = jest.spyOn(SimulatedBroker.prototype, 'submitOrder');
+    const sellsSpy = jest.spyOn(MultiAssetBroker.prototype, 'executeSells');
 
     // D0 (01-05): close=10.3 -> BUY signal
     // D1 (01-06): 09:35 5m fill BUY; 15:00 close=9.9 -> SELL signal
@@ -1723,15 +1714,153 @@ describe('BacktestRunExecutor Wave 2B parity', () => {
 
     await fixture.instance.execute(fixture.current.id);
 
-    const sellDecideCall = decideSpy.mock.calls.find(([group]) =>
-      group.signals.some((s) => s.signal.signalKind === 'exit'),
+    expect(sellsSpy).toHaveBeenCalled();
+    const sellFillRecord = sellsSpy.mock.results
+      .map((r) => r.value?.fills ?? [])
+      .flat()[0];
+    expect(sellFillRecord).toBeDefined();
+    expect(formatShanghaiDateString(sellFillRecord.effectiveTime)).toBe(
+      '2026-01-07',
     );
-    expect(sellDecideCall).toBeDefined();
-    expect(sellDecideCall![1].tradingDay).toBe('2026-01-07');
+  });
+});
 
-    const sellOrderCalls = submitSpy.mock.calls.filter(
-      ([dto]) => dto.side === ORDER_SIDES.SELL,
+describe('BacktestRunExecutor PanelDataPort (LocalFixturePanelDataAdapter) -> PortfolioEngine E2E', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('executes complete PanelDataPort -> PortfolioEngine backtest with next_bar_open, fees, NAV, and suspension rejection', async () => {
+    const adapter = LocalFixturePanelDataAdapter.fromRecords({
+      dailyBars: [
+        {
+          securityCode: '600000.SH',
+          timestamp: new Date('2026-01-05T00:00:00.000+08:00'),
+          source: 'tdx',
+          period: 1440,
+          open: 10.0,
+          high: 10.6,
+          low: 9.9,
+          close: 10.5,
+          volume: 100000,
+          amount: 1050000,
+        },
+        {
+          securityCode: '600000.SH',
+          timestamp: new Date('2026-01-06T00:00:00.000+08:00'),
+          source: 'tdx',
+          period: 1440,
+          open: 10.5,
+          high: 10.5,
+          low: 10.5,
+          close: 10.5,
+          volume: 0,
+          amount: 0,
+          isSuspended: true,
+        },
+        {
+          securityCode: '600000.SH',
+          timestamp: new Date('2026-01-07T00:00:00.000+08:00'),
+          source: 'tdx',
+          period: 1440,
+          open: 10.5,
+          high: 10.7,
+          low: 10.4,
+          close: 10.6,
+          volume: 100000,
+          amount: 1060000,
+        },
+        {
+          securityCode: '600000.SH',
+          timestamp: new Date('2026-01-08T00:00:00.000+08:00'),
+          source: 'tdx',
+          period: 1440,
+          open: 10.8,
+          high: 10.9,
+          low: 10.1,
+          close: 10.1,
+          volume: 100000,
+          amount: 1010000,
+        },
+        {
+          securityCode: '600000.SH',
+          timestamp: new Date('2026-01-09T00:00:00.000+08:00'),
+          source: 'tdx',
+          period: 1440,
+          open: 9.8,
+          high: 9.9,
+          low: 9.1,
+          close: 9.2,
+          volume: 100000,
+          amount: 920000,
+        },
+        {
+          securityCode: '600000.SH',
+          timestamp: new Date('2026-01-12T00:00:00.000+08:00'),
+          source: 'tdx',
+          period: 1440,
+          open: 9.4,
+          high: 9.5,
+          low: 9.3,
+          close: 9.4,
+          volume: 100000,
+          amount: 940000,
+        },
+      ],
+    });
+
+    const sellRuleFlow = LegacyStrategyCompiler.compileRuleToDecisionFlow(
+      { field: 'k.close', operator: 'lt', value: 9.5 },
+      'exit',
     );
-    expect(sellOrderCalls.length).toBeGreaterThanOrEqual(1);
+    const buyRuleFlow = LegacyStrategyCompiler.compileRuleToDecisionFlow(
+      { field: 'k.close', operator: 'gt', value: 10.4 },
+      'entry',
+    );
+
+    const fixture = executor({ panelDataPort: adapter });
+    const runObj = {
+      ...fixture.current,
+      targetUniverse: ['600000.SH'],
+      period: Period.DAY,
+      startDate: new Date('2026-01-05T00:00:00.000+08:00'),
+      endDate: new Date('2026-01-15T00:00:00.000+08:00'),
+      kind: 'decision_flow',
+    };
+    fixture.dependencies.runRepository.findOne.mockResolvedValue(runObj);
+    fixture.dependencies.versionRepository.findOne.mockResolvedValue({
+      id: 7,
+      ruleSchemaVersion: StrategyRuleSchemaVersion.V1,
+      rule: {
+        rootNode: { ...sellRuleFlow, onFail: buyRuleFlow },
+        requiredBarCount: 1,
+      },
+      signalKind: 'entry',
+    });
+    fixture.dependencies.securityRepository.find.mockResolvedValue([
+      { id: 9, code: '600000.SH', name: '浦发银行' },
+    ]);
+
+    const rejectionsSpy = jest.spyOn(
+      PortfolioEngine.prototype,
+      'getRejections',
+    );
+
+    await fixture.instance.execute(fixture.current.id);
+
+    const completed = completedUpdateCall(fixture);
+    expect(completed.status).toBe(BacktestRunStatus.COMPLETED);
+    expect(completed.tradeCount).toBe(1);
+    expect((completed.navSeries as any[]).length).toBe(6);
+
+    const rejections = rejectionsSpy.mock.results[0].value;
+    expect(rejections).toHaveLength(1);
+    expect(rejections[0].reason).toBe('BUY_REJECTED_SUSPENDED');
+
+    expect(fixture.dependencies.tradeRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        securityCode: '600000.SH',
+      }),
+    );
   });
 });

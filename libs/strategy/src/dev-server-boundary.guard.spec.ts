@@ -32,18 +32,29 @@ describe('Dev Server Architecture & Boundary Guard (本地开发服务门禁)', 
       expect(serverSource).not.toMatch(/function\s+createBi/);
     });
 
-    it('回测推进与买卖点检测必须复用生产级策略树与仿真引擎，严禁私自手写信号检测或伪切片循环', () => {
-      // 必须复用生产统一求值内核 StrategyEvaluationKernel 与策略树流程
-      expect(serverSource).toMatch(/StrategyEvaluationKernel/);
+    it('回测推进与买卖点检测必须复用 PortfolioEngine 与实时仿真会话引擎，严禁私自手写信号检测或伪切片循环', () => {
+      // 回测必须走统一组合回测入口 (@app/portfolio-engine)，单步仿真走 StrategySimulationSession
+      expect(serverSource).toMatch(/runDecisionFlowPortfolioBacktest/);
+      expect(serverSource).toMatch(/StrategySimulationSession/);
+      expect(serverSource).not.toMatch(/trading-legacy/);
 
       // 严禁私自手写买卖点检测器或背驰遍历循环
       expect(serverSource).not.toMatch(/function\s+detectBuySellPoints/);
       expect(serverSource).not.toMatch(/function\s+detectDivergence/);
     });
 
-    it('多周期回放必须复用 HistoricalBarSource，严禁自写跨周期归并/可用时刻计算', () => {
-      // k 路归并、预热切片、availability 计算统一由生产适配器承担（三链路同构）
-      expect(serverSource).toMatch(/HistoricalBarSource/);
+    it('多周期回放必须复用 LocalFixturePanelDataAdapter，严禁自写跨周期归并/可用时刻计算', () => {
+      // 面板装填由 panel-loader (LocalFixturePanelDataAdapter) 与 @app/portfolio-engine 统一承担
+      const panelLoaderPath = join(
+        repositoryRoot,
+        'tools',
+        'strategy-dev',
+        'panel-loader.ts',
+      );
+      expect(existsSync(panelLoaderPath)).toBe(true);
+      const panelLoaderSource = readFileSync(panelLoaderPath, 'utf8');
+      expect(panelLoaderSource).toMatch(/LocalFixturePanelDataAdapter/);
+      expect(serverSource).toMatch(/loadDevPanelData/);
       expect(serverSource).not.toMatch(/mergeByAvailability/);
       expect(serverSource).not.toMatch(
         /from\s+['"][^'"]*kernel\/availability['"]/,
@@ -121,10 +132,10 @@ describe('Dev Server Architecture & Boundary Guard (本地开发服务门禁)', 
       );
       expect(hasVisualCommandImport).toBe(true);
 
-      // 检查是否引入了策略仿真引擎
-      const hasSimulationImport = serverSource.includes(
-        'StrategyEvaluationKernel',
-      );
+      // 检查是否引入了策略仿真与组合回测引擎
+      const hasSimulationImport =
+        serverSource.includes('StrategySimulationSession') &&
+        serverSource.includes('runDecisionFlowPortfolioBacktest');
       expect(hasSimulationImport).toBe(true);
     });
 
@@ -155,10 +166,11 @@ describe('Dev Server Architecture & Boundary Guard (本地开发服务门禁)', 
       expect(content.length).toBeGreaterThan(100);
     });
 
-    it('runner.ts 必须复用生产统一求值内核 StrategyEvaluationKernel 与策略树流程，严禁私自手写全量计算与事后切片伪循环', () => {
+    it('runner.ts 必须复用 PortfolioEngine 与策略树流程，严禁私自手写全量计算与事后切片伪循环', () => {
       const runnerSource = readFileSync(runnerPath, 'utf8');
-      expect(runnerSource).toMatch(/StrategyEvaluationKernel/);
+      expect(runnerSource).toMatch(/runDecisionFlowPortfolioBacktest/);
       expect(runnerSource).toMatch(/createTacticsDecisionFlow/);
+      expect(runnerSource).not.toMatch(/trading-legacy/);
 
       // 严禁手写买卖点检测或事后切片伪循环
       expect(runnerSource).not.toMatch(/function\s+detectBuySellPoints/);

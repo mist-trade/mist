@@ -4,7 +4,7 @@
  *
  * 端口: 8001 (默认与 mist-backend 生产端口一致)
  * 职责: 模拟生产 API 契约，支持 mist-fe 无感读取本地行情与动态渲染私有策略买卖点
- * 准则: 严格薄网关，核心推演 100% 走策略树决策流与 StrategyEvaluationKernel 统一内核，严禁私自手写伪回测
+ * 准则: 严格薄网关，核心推演 100% 走策略树决策流与 PortfolioEngine 统一组合回测内核，严禁私自手写伪回测
  */
 
 import * as http from 'http';
@@ -16,19 +16,11 @@ import { isValidDate } from '@app/utils';
 import { ChanVisualAdapter } from '../../libs/visual-command/src/adapters/chan-visual.adapter';
 
 import {
-  applySlippageLi,
   availabilityKey,
-  calculateExecutionFeesLi,
-  HistoricalBarSource,
+  collectVirtualExitBindings,
   MarketRiskRegime,
-  ORDER_SIDES,
-  recomputeNextBarOpenBuyQuantity,
   TRADING_LAYER_DEFAULTS,
-  type AccountSnapshot,
-  type HistoricalReplaySummary,
   type MacroRegimeSnapshot,
-  type SignalGroupInput,
-  type TradingPositionState,
 } from '@app/strategy';
 import {
   StrategySimulationSession,
@@ -37,23 +29,10 @@ import {
   type SimulationSignal,
 } from '../../libs/strategy/src/simulation';
 import {
-  StrategyEvaluationKernel,
-  type KernelSignal,
-} from '../../libs/strategy/src/kernel';
-import { SimulatedBroker } from '../../libs/strategy/src/execution/simulated-broker';
-import { PositionStateMachine } from '../../libs/strategy/src/trading-legacy/position/position-state-machine';
-import { CapitalLedger } from '../../libs/strategy/src/trading-legacy/position/capital-ledger';
-import type { PositionClosedRecord } from '../../libs/strategy/src/trading-legacy/position/position.types';
-import {
-  TradingEngine,
-  createDefaultRiskRules,
-  renderTraceChainOf,
-} from '../../libs/strategy/src/trading-legacy';
-import {
-  buildOfflineSignalIdempotencyKey,
-  yuanToLi,
-} from '../../libs/strategy/src/trading-shared';
-import { formatShanghaiDateString } from '@app/timezone';
+  runDecisionFlowPortfolioBacktest,
+  seriesLookupKey,
+} from '@app/portfolio-engine';
+import { yuanToLi } from '../../libs/strategy/src/trading-shared';
 import {
   computePerformanceSummary,
   computeUnderwaterDuration,
@@ -62,10 +41,6 @@ import { StressTestingSuiteOrchestrator } from '../../libs/strategy/src/stress-t
 import { InMemoryFactorPluginRegistry } from '../../libs/strategy/src/factor/factor-plugin-registry';
 import { ensureStandardPluginsRegistered } from '../../libs/strategy/src/factor/standard-plugins';
 import { ExternalFactorPluginLoader } from '../../libs/strategy/src/factor/external-plugin-loader';
-import {
-  ORDER_STATUSES,
-  ORDER_TYPES,
-} from '../../libs/strategy/src/strategy.constants';
 import type { DecisionFlowNode } from '../../libs/strategy/src/decision-flow/decision-flow.types';
 import type { ExternalContextRequirement } from '../../libs/strategy/src/kernel/kernel.types';
 import {
@@ -73,11 +48,7 @@ import {
   StoredDefinitionCompileError,
   type StoredDefinitionSourceKind,
 } from '../../libs/strategy/src/decision-flow/stored-definition-compiler';
-import {
-  InMemoryReplayPort,
-  ReplaySeriesMissingError,
-} from '../../libs/strategy/src/kernel/adapters/in-memory-replay-port';
-import { mapKernelSignalToSimulationSignal } from '../../libs/strategy/src/simulation/kernel-signal-mapper';
+import { ReplaySeriesMissingError } from '../../libs/strategy/src/kernel/adapters/in-memory-replay-port';
 import type { StrategySignalKind } from '../../libs/strategy/src/rules/strategy-rule.types';
 import {
   loadCanonicalKlines,
@@ -85,6 +56,11 @@ import {
   PRIVATE_DATA_DIR,
   REVERSE_PERIOD_MAP,
 } from './provider';
+import {
+  loadDevPanelData,
+  mapPortfolioOutputToDevArtifacts,
+  type DevClosedTradeRecord,
+} from './panel-loader';
 import {
   loadLegacyPresetConfig,
   loadLegacyPresetFlow,
@@ -119,7 +95,6 @@ const PORT = Number(process.env.PORT) || DEFAULT_DEV_PORT;
 const DEV_BACKTEST_SLIPPAGE_RATIO = 0.0005;
 const DEV_DEFAULT_INITIAL_CASH = 1_000_000;
 const DEV_DEFAULT_REQUIRED_BAR_COUNT = 300;
-const DEV_DEFAULT_PRE_CLOSE = 1000;
 const DEV_DECISION_FLOW_KIND = 'decision_flow' as const;
 const DEV_VIRTUAL_EXIT_MODE = 'next_bar_open' as const;
 
@@ -567,13 +542,26 @@ const activeSessions = new Map<string, StrategySimulationSession>();
 // 活跃 SSE 客户端长连接广播池 (sessionId -> Set<http.ServerResponse>)
 const sessionStreamClients = new Map<string, Set<http.ServerResponse>>();
 
+interface DevReplaySummary {
+  readonly prewarmStatus: 'full' | 'partial' | 'empty';
+  readonly prewarmActual: number;
+  readonly barCount: number;
+  readonly publicBarCount: number;
+  readonly perPeriodPrewarm: readonly {
+    readonly period: number;
+    readonly actual: number;
+    readonly expected: number;
+    readonly status: 'full' | 'partial' | 'empty';
+  }[];
+}
+
 interface CachedBacktestResult {
   readonly signals: readonly SimulationSignal[];
   readonly navSeries: readonly number[];
-  readonly closedTrades: readonly PositionClosedRecord[];
+  readonly closedTrades: readonly DevClosedTradeRecord[];
   readonly performance: ReturnType<typeof computePerformanceSummary> | null;
   readonly maxUnderwaterDuration: number | undefined;
-  readonly replay: HistoricalReplaySummary | undefined;
+  readonly replay: DevReplaySummary | undefined;
   readonly ruleSnapshot: Readonly<Record<string, unknown>>;
   readonly contextRequirements: Readonly<Record<number, number>>;
   readonly externalContextRequirements: readonly ExternalContextRequirement[];
@@ -774,18 +762,6 @@ function extractMacroRegime(raw: unknown): MacroRegimeSnapshot | undefined {
       ? { marketBreadthRatio: record.marketBreadthRatio }
       : {}),
   };
-}
-
-function resolveMacroRegimeFromSignals(
-  items: readonly { readonly signal: KernelSignal }[],
-): MacroRegimeSnapshot | undefined {
-  for (const { signal } of items) {
-    const fromContext = extractMacroRegime(signal.contextSnapshot?.macroRegime);
-    if (fromContext) return fromContext;
-    const fromTrace = extractMacroRegime(signal.decisionTrace?.macroRegime);
-    if (fromTrace) return fromTrace;
-  }
-  return undefined;
 }
 
 /** 有界请求错误：dev 回测链路 fail-closed 的 HTTP 映射载体 */
@@ -1083,7 +1059,7 @@ async function runUnifiedSimulationBacktest(options: RunBacktestOptions) {
     };
   }
 
-  // 4. 多周期数据装载：周期集合 = 求值 ∪ context ∪ surveillance，逐周期映射 + A 股边界过滤
+  // 4. 多周期数据装载：周期集合 = 求值 ∪ context ∪ surveillance，逐周期读取本地 K 线并过滤 A 股边界
   const MIN_A_SHARE_DATE = new Date('1996-12-16T00:00:00.000Z');
   const coreDemandedSet = new Set<number>([
     options.period,
@@ -1092,8 +1068,10 @@ async function runUnifiedSimulationBacktest(options: RunBacktestOptions) {
   const demandedPeriods = Array.from(
     new Set<number>([...coreDemandedSet, ...surveillancePeriods]),
   );
-  const seriesMap = new Map<number, StrategyBar[]>();
+  const rawTargetSeriesByPeriod = new Map<number, readonly ChanK[]>();
   const activeSurveillancePeriods: number[] = [];
+  let maxTimestampMs = 0;
+
   for (const period of demandedPeriods) {
     let klines: ChanK[];
     try {
@@ -1112,30 +1090,30 @@ async function runUnifiedSimulationBacktest(options: RunBacktestOptions) {
           ` — 请先执行: pnpm dev:sync --code ${options.code} --periods ${periodName}`,
       );
     }
-    const periodBars = klines
-      .map((k) =>
-        toStrategyBar(
-          k,
-          period,
-          DEFAULT_DEV_SECURITY_ID,
-          (k as { source?: StrategyMarketSource }).source ??
-            DEFAULT_DEV_MARKET_SOURCE,
-          options.code,
-        ),
-      )
-      .filter((b) => b.timestamp.getTime() >= MIN_A_SHARE_DATE.getTime());
+    const validKlines = klines.filter((k) => {
+      const tsMs =
+        k.time instanceof Date ? k.time.getTime() : new Date(k.time).getTime();
+      return Number.isFinite(tsMs) && tsMs >= MIN_A_SHARE_DATE.getTime();
+    });
+    for (const k of validKlines) {
+      const tsMs =
+        k.time instanceof Date ? k.time.getTime() : new Date(k.time).getTime();
+      if (tsMs > maxTimestampMs) {
+        maxTimestampMs = tsMs;
+      }
+    }
     if (!coreDemandedSet.has(period)) {
-      if (periodBars.length > 0) {
-        seriesMap.set(period, periodBars);
+      if (validKlines.length > 0) {
+        rawTargetSeriesByPeriod.set(period, validKlines);
         activeSurveillancePeriods.push(period);
       }
       continue;
     }
-    seriesMap.set(period, periodBars);
+    rawTargetSeriesByPeriod.set(period, validKlines);
   }
   activeSurveillancePeriods.sort((a, b) => a - b);
 
-  // 4.1 跨标的外部上下文数据装载（复用负合成 securityId 路由，不污染主标的滑窗）
+  // 4.1 跨标的外部上下文数据装载（经 LocalFixturePanelDataAdapter 统一入窗，不污染主标的滑窗）
   const externalSecurityIds = resolveExternalSecurityIds(
     externalContextRequirements,
   );
@@ -1146,7 +1124,12 @@ async function runUnifiedSimulationBacktest(options: RunBacktestOptions) {
         externalSecurityIds.get(req.securityCode) ?? req.securityId ?? -1,
     }),
   );
-  const externalSeriesMap = new Map<number, Map<number, StrategyBar[]>>();
+  const externalSeriesList: {
+    readonly securityCode: string;
+    readonly securityId: number;
+    readonly period: number;
+    readonly klines: readonly ChanK[];
+  }[] = [];
   for (const req of resolvedExternalRequirements) {
     let klines: ChanK[] = [];
     try {
@@ -1158,108 +1141,39 @@ async function runUnifiedSimulationBacktest(options: RunBacktestOptions) {
     } catch {
       klines = [];
     }
-    if (klines.length === 0) continue;
-    const extBars = klines
-      .map((k) =>
-        toStrategyBar(
-          k,
-          req.period,
-          req.securityId!,
-          (k as { source?: StrategyMarketSource }).source ??
-            DEFAULT_DEV_MARKET_SOURCE,
-          req.securityCode,
-        ),
-      )
-      .filter((b) => b.timestamp.getTime() >= MIN_A_SHARE_DATE.getTime());
-    if (extBars.length === 0) continue;
-    let byPeriod = externalSeriesMap.get(req.securityId!);
-    if (!byPeriod) {
-      byPeriod = new Map<number, StrategyBar[]>();
-      externalSeriesMap.set(req.securityId!, byPeriod);
-    }
-    byPeriod.set(req.period, extBars);
+    const validExt = klines.filter((k) => {
+      const tsMs =
+        k.time instanceof Date ? k.time.getTime() : new Date(k.time).getTime();
+      return Number.isFinite(tsMs) && tsMs >= MIN_A_SHARE_DATE.getTime();
+    });
+    if (validExt.length === 0) continue;
+    externalSeriesList.push({
+      securityCode: req.securityCode,
+      securityId: req.securityId!,
+      period: req.period,
+      klines: validExt,
+    });
   }
 
-  // 5. 内存 replay port（缺数据/乱序 fail-closed）
-  const port = new InMemoryReplayPort({
-    securityCode: options.code,
-    series: seriesMap,
-    ...(externalSeriesMap.size > 0
-      ? { externalSeries: externalSeriesMap }
-      : {}),
-  });
-
-  // 6. 公开相边界（startDate 缺省 = A 股现代样本边界，等价全公开）
+  // 5. 公开相边界与 PanelDataPort 装载（LocalFixturePanelDataAdapter -> PanelFrame）
   const publicFrom = options.startDate
     ? new Date(options.startDate)
     : new Date(MIN_A_SHARE_DATE.getTime());
-  let lastTimestampMs = 0;
-  for (const bars of seriesMap.values()) {
-    const last = bars[bars.length - 1];
-    if (last && last.timestamp.getTime() > lastTimestampMs) {
-      lastTimestampMs = last.timestamp.getTime();
-    }
-  }
   const endAt = options.endDate
     ? new Date(options.endDate)
-    : new Date(lastTimestampMs);
+    : new Date(Math.max(maxTimestampMs, publicFrom.getTime()));
 
-  const kernel = new StrategyEvaluationKernel({
-    securityCode: options.code,
-    publicFrom,
-    registry,
-    virtualExitPolicy:
-      ExternalFactorPluginLoader.createVirtualExitPolicy({
-        executionMode: DEV_VIRTUAL_EXIT_MODE,
-        enforceT1: true,
-        ...(activeSurveillancePeriods.length > 0
-          ? { surveillancePeriods: activeSurveillancePeriods }
-          : {}),
-      }) ?? undefined,
-    plans: [
-      {
-        definitionId: SIMULATION_LOCAL_FIXTURE_IDENTITY.definitionId,
-        versionId: SIMULATION_LOCAL_FIXTURE_IDENTITY.versionId,
-        flow,
-        ruleSnapshot,
-        period: options.period,
-        requiredBarCount,
-        contextRequirements,
-        externalContextRequirements: resolvedExternalRequirements,
-        surveillancePeriods: activeSurveillancePeriods,
-      },
-    ],
-  });
-
-  // 7. 多序列合并推流（HistoricalBarSource：k 路归并，onBar/onSignal 仅求值周期与监控信号）
-  const replaySource = new HistoricalBarSource(port, {
-    securityCode: options.code,
-    selection: { kind: 'canonical' },
+  const loadedPanel = await loadDevPanelData({
+    targetCode: options.code,
+    targetSeriesByPeriod: rawTargetSeriesByPeriod,
+    externalSeries: externalSeriesList,
     evaluationPeriod: options.period,
-    contextPeriods: contextRequirements,
-    surveillancePeriods: activeSurveillancePeriods,
-    externalContextRequirements: resolvedExternalRequirements,
-    preWarmEndAt: publicFrom,
     publicFrom,
     endAt,
-    requiredBars: requiredBarCount,
+    minDateMs: MIN_A_SHARE_DATE.getTime(),
   });
 
-  // 8. 初始化因果经纪商与持仓状态机（T+1 / 日结 / 解锁按日线节奏）
-  const broker = new SimulatedBroker({
-    initialCash,
-    slippageRatio: DEV_BACKTEST_SLIPPAGE_RATIO,
-  });
-  const evaluationBars = seriesMap.get(options.period) ?? [];
-  broker.registerSecurity(options.code, {
-    name: options.code === '000001' ? '上证指数' : options.code,
-    preClose: evaluationBars[0]?.open ?? DEV_DEFAULT_PRE_CLOSE,
-  });
-  const position = new PositionStateMachine(
-    DEFAULT_DEV_SECURITY_ID,
-    options.code,
-  );
-  const capitalLedger = new CapitalLedger({ initialCash });
+  // 6. 统一组合引擎 PortfolioEngine [0]→[7] 全链路执行
   const enableStopLoss =
     options.enableStopLoss === true ||
     (options.enableStopLoss !== false &&
@@ -1268,303 +1182,88 @@ async function runUnifiedSimulationBacktest(options: RunBacktestOptions) {
         options.mode === 'enhanced' ||
         options.strategyDefinitionId === 2 ||
         options.strategyDefinitionId === 3));
-  // 交易层统一引擎（组5 迁移）：裁决/仓位/巡检出同一管线。2026-11-25 拍板：
-  // 引擎不出方案——硬止损由策略定义声明走信号层；enableStopLoss 开关仅控制
-  // 市场级保护巡检（systemicCrunch）是否常驻。
-  const tradingEngine = new TradingEngine({
-    riskRules: enableStopLoss ? createDefaultRiskRules() : [],
-  });
+  const hasExitBindings = collectVirtualExitBindings(flow, registry).length > 0;
+  const strategyId = `dev_${options.strategyDefinitionId ?? 0}_${options.code.replace(/:/g, '_')}`;
+  let tickYieldCounter = 0;
 
-  // 信号按 Bar 缓冲成组（与回测迁移同构）：drive 序 push → onBar(T) → onSignal(T)，
-  // 组内信号于下一根 Bar 开始统一 engine.decide，指令于本 Bar Next-Bar 撮合。
-  const pendingSignals: { signal: KernelSignal }[] = [];
-
-  const buildAccountSnapshot = (tradingDay: string): AccountSnapshot => {
-    const snap = position.getSnapshot();
-    const positions = new Map<number, TradingPositionState>();
-    if (snap.holdingQuantity > 0) {
-      positions.set(DEFAULT_DEV_SECURITY_ID, {
-        securityId: DEFAULT_DEV_SECURITY_ID,
+  const portfolioOutput = await runDecisionFlowPortfolioBacktest({
+    plans: [
+      {
+        strategyId,
         securityCode: options.code,
-        holdingQuantity: snap.holdingQuantity,
-        costPriceLi: yuanToLi(snap.costPrice),
-        entryTime: snap.entryTime,
-        currentPriceLi: yuanToLi(snap.currentPrice),
-        realizedPnlLi: yuanToLi(snap.realizedPnl),
-      });
-    }
-    return {
-      cashLi: yuanToLi(capitalLedger.getCash()),
-      positions,
-      tradingDay,
-    };
-  };
-
-  const submitInstruction = (
-    instruction: {
-      readonly action: 'BUY' | 'SELL';
-      readonly quantity: number;
-      readonly reason: string;
-      readonly idempotencyKey: string;
-    },
-    signalTime: Date,
-  ): void => {
-    broker.submitOrder({
-      securityId: DEFAULT_DEV_SECURITY_ID,
-      securityCode: options.code,
-      side: instruction.action,
-      orderType: ORDER_TYPES.MARKET,
-      quantity: instruction.quantity,
-      signalTime,
-      ...(instruction.action === 'BUY'
-        ? { entryReason: instruction.reason }
-        : { exitReason: instruction.reason }),
-      intentId: instruction.idempotencyKey,
-    });
-  };
-
-  const flushPendingGroup = (
-    snapshotBar: StrategyBar | null,
-    nextOpenBar: StrategyBar | null,
-  ): void => {
-    if (pendingSignals.length === 0) return;
-    const first = pendingSignals[0]!.signal;
-    const effectivePeriod =
-      first.triggerPeriod ?? first.channel?.period ?? options.period;
-    const effectiveTime = availabilityKey({
-      period: effectivePeriod,
-      timestamp: first.signalTime,
-    });
-    const seenKeys = new Map<string, number>();
-    const group: SignalGroupInput = {
-      securityId: DEFAULT_DEV_SECURITY_ID,
-      securityCode: options.code,
-      effectiveTime,
-      tradingDay: formatShanghaiDateString(effectiveTime),
-      signals: pendingSignals.map(({ signal }) => {
-        const signalPeriod =
-          signal.triggerPeriod ?? signal.channel?.period ?? options.period;
-        const baseKey = buildOfflineSignalIdempotencyKey(signal, signalPeriod);
-        const count = (seenKeys.get(baseKey) ?? 0) + 1;
-        seenKeys.set(baseKey, count);
-        const idempotencyKey = count === 1 ? baseKey : `${baseKey}-${count}`;
-        return {
-          idempotencyKey,
-          signal,
-          attribution: {
-            strategyName: `definition-${options.strategyDefinitionId ?? 0}`,
-            periodLabel: `${signalPeriod}m`,
-            traceChain: renderTraceChainOf(signal.decisionTrace),
-          },
-        };
-      }),
-    };
-    const groupMacroRegime =
-      resolveMacroRegimeFromSignals(pendingSignals) ?? runMacroRegime;
-    pendingSignals.length = 0;
-
-    // 既有在途挂单（如上一周期一字跌停顺延的 BLOCKED 卖单）——不叠加新指令
-    if (
-      broker
-        .getOpenOrders()
-        .some(
-          (o) =>
-            o.securityCode === options.code &&
-            o.status === ORDER_STATUSES.BLOCKED,
-        )
-    ) {
-      return;
-    }
-
-    const snapshotTradingDay = snapshotBar
-      ? formatShanghaiDateString(snapshotBar.timestamp)
-      : group.tradingDay;
-    const decision = tradingEngine.decide(
-      group,
-      buildAccountSnapshot(snapshotTradingDay),
-      groupMacroRegime,
-    );
-    if (!nextOpenBar) {
-      return;
-    }
-
-    let scheduledSellProceedsLi = 0n;
-    const openLi = yuanToLi(nextOpenBar.open);
-    for (const instruction of decision.instructions) {
-      if (!instruction.signal) continue;
-      let submitQty = instruction.quantity;
-      if (instruction.action === ORDER_SIDES.SELL) {
-        const estSellLi = applySlippageLi(
-          openLi,
-          ORDER_SIDES.SELL,
-          DEV_BACKTEST_SLIPPAGE_RATIO,
-        );
-        const sellFees = calculateExecutionFeesLi(
-          ORDER_SIDES.SELL,
-          estSellLi,
-          submitQty,
-          options.code,
-        );
-        scheduledSellProceedsLi +=
-          estSellLi * BigInt(submitQty) - sellFees.totalFeesLi;
-      } else {
-        const estBuyLi = applySlippageLi(
-          openLi,
-          ORDER_SIDES.BUY,
-          DEV_BACKTEST_SLIPPAGE_RATIO,
-        );
-        const availableCashLi =
-          yuanToLi(broker.getAccount().availableCash) + scheduledSellProceedsLi;
-        submitQty = recomputeNextBarOpenBuyQuantity({
-          cashLi: availableCashLi,
-          fillPriceLi: estBuyLi,
-          requestedQuantity: instruction.quantity,
-          cashAllocationRatio:
-            TRADING_LAYER_DEFAULTS.DEFAULT_CASH_ALLOCATION_RATIO,
-          lotSize: TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE,
-          securityCode: options.code,
-          feeEnabled: true,
-          macroRegime: groupMacroRegime,
-        });
-      }
-      if (
-        submitQty <= 0 ||
-        (instruction.action === ORDER_SIDES.BUY &&
-          submitQty < TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE)
-      ) {
-        continue;
-      }
-      submitInstruction(
-        { ...instruction, quantity: submitQty },
-        instruction.signal.signalTime,
-      );
-    }
-  };
-
-  const collectedSignals: SimulationSignal[] = [];
-  let lastDateStr: string | null = null;
-  let lastEvalBar: StrategyBar | null = null;
-  let evalBarCount = 0;
-  let pushCount = 0;
-  const executionPeriod =
-    activeSurveillancePeriods.length > 0
-      ? Math.min(...activeSurveillancePeriods)
-      : options.period;
-  const sawExecutionBarDays = new Set<string>();
-  const executeOnBar = (execBar: StrategyBar): void => {
-    flushPendingGroup(execBar, execBar);
-    const fills = broker.onBar(execBar);
-    for (const fill of fills) {
-      position.onOrderFilled(fill);
-      capitalLedger.applyFill(fill);
-    }
-  };
-
-  const replaySummary = await replaySource.drive(
-    kernel,
-    // onSignal（求值周期与监控信号）：原始信号收集 + 入组缓冲
-    async (kSig: KernelSignal) => {
-      const simSig = mapKernelSignalToSimulationSignal(kSig, {
-        securityCode: options.code,
-        period: kSig.triggerPeriod ?? options.period,
-      });
-      collectedSignals.push(simSig);
-
-      // 交易层统一裁决：信号入组缓冲，下一根执行周期 Bar 开始统一 engine.decide
-      pendingSignals.push({ signal: kSig });
-    },
-    // onBar（仅求值周期）：跨日日结 / Fallback 撮合 / 持仓盯市 / 风控裁决
-    async (bar: StrategyBar) => {
-      evalBarCount += 1;
-      const currentDateStr = formatShanghaiDateString(bar.timestamp);
-      if (lastDateStr !== null && currentDateStr !== lastDateStr) {
-        broker.settleDayClose(lastDateStr);
-        if (lastEvalBar !== null) {
-          capitalLedger.onDayClose(lastEvalBar, position.getSnapshot());
-        }
-      }
-      lastDateStr = currentDateStr;
-
-      if (
-        executionPeriod === options.period ||
-        !sawExecutionBarDays.has(currentDateStr)
-      ) {
-        executeOnBar(bar);
-      }
-      position.onBar(bar);
-
-      // 3) per-bar 风控巡检（规则仅 enableStopLoss 开启时挂载）
-      const snap = position.getSnapshot();
-      if (snap.holdingQuantity > 0) {
-        const riskInstructions = tradingEngine.surveilBar(
-          {
-            securityId: DEFAULT_DEV_SECURITY_ID,
-            securityCode: options.code,
-            timestamp: bar.timestamp,
-            close: bar.close,
-          },
-          {
-            securityId: DEFAULT_DEV_SECURITY_ID,
-            securityCode: options.code,
-            holdingQuantity: snap.holdingQuantity,
-            costPriceLi: yuanToLi(snap.costPrice),
-            entryTime: snap.entryTime,
-            currentPriceLi: yuanToLi(snap.currentPrice),
-            realizedPnlLi: yuanToLi(snap.realizedPnl),
-          },
-          runMacroRegime,
-        );
-        for (const instruction of riskInstructions) {
-          if (
-            broker.getOpenOrders().some((o) => o.securityCode === options.code)
-          ) {
-            continue; // 既有挂单在途（如当前 Bar 刚由信号下单或跌停顺延），不叠加风控单
-          }
-          submitInstruction(instruction, bar.timestamp);
-        }
-      }
-
-      lastEvalBar = bar;
-      if (evalBarCount % 500 === 0) {
-        console.log(
-          `📊 [Backtest] ${options.code} 步进游标: ${evalBarCount} 根求值 Bar (${bar.timestamp.toISOString().slice(0, 10)})`,
-        );
-      }
-    },
-    // onPushed：细粒度执行周期 Bar 撮合 + 异步让渡事件循环
-    async (pushedBar: StrategyBar) => {
-      if (
-        executionPeriod !== options.period &&
-        pushedBar.securityId === DEFAULT_DEV_SECURITY_ID &&
-        pushedBar.period === executionPeriod &&
-        pushedBar.timestamp.getTime() >= publicFrom.getTime()
-      ) {
-        const pushDay = formatShanghaiDateString(pushedBar.timestamp);
-        if (lastDateStr !== null && pushDay !== lastDateStr) {
-          broker.settleDayClose(lastDateStr);
-        }
-        sawExecutionBarDays.add(pushDay);
-        executeOnBar(pushedBar);
-      }
-      pushCount += 1;
-      if (pushCount % 50 === 0) {
+        flow,
+        registry,
+        evaluationPeriod: options.period,
+        requiredBarCount,
+        contextRequirements,
+        externalContextRequirements: resolvedExternalRequirements,
+        surveillancePeriods: activeSurveillancePeriods,
+        ruleSnapshot,
+        definitionId:
+          options.strategyDefinitionId ??
+          SIMULATION_LOCAL_FIXTURE_IDENTITY.definitionId,
+        versionId: SIMULATION_LOCAL_FIXTURE_IDENTITY.versionId,
+        enableVirtualExit: enableStopLoss || hasExitBindings,
+        enableExternalExit: enableStopLoss,
+      },
+    ],
+    barsBySecurityAndPeriod: loadedPanel.barsBySecurityAndPeriod,
+    publicFrom,
+    endAt,
+    executionMode: DEV_VIRTUAL_EXIT_MODE,
+    initialCashPerStrategyLi: yuanToLi(initialCash),
+    cashPoolMode: 'ISOLATED',
+    lotSize: TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE,
+    feeEnabled: true,
+    slippageRatio: DEV_BACKTEST_SLIPPAGE_RATIO,
+    cashAllocationRatio: TRADING_LAYER_DEFAULTS.DEFAULT_CASH_ALLOCATION_RATIO,
+    macroRegime: runMacroRegime,
+    securityMetadata: loadedPanel.securityMetadata,
+    onProgress: async () => {
+      tickYieldCounter += 1;
+      if (tickYieldCounter % 50 === 0) {
         await new Promise<void>((r) => setImmediate(r));
       }
     },
-  );
+  });
 
-  // 回放末尾残余信号组补 flush（指令入队后无后续 Bar 撮合——与旧路径一致不成交）
-  flushPendingGroup(lastEvalBar ?? evaluationBars.at(-1) ?? null, null);
+  const {
+    signals: collectedSignals,
+    navSeries,
+    closedTrades,
+  } = mapPortfolioOutputToDevArtifacts({
+    output: portfolioOutput,
+    securityCode: options.code,
+    evaluationPeriod: options.period,
+    securityId: DEFAULT_DEV_SECURITY_ID,
+  });
 
-  // 最后一根 Bar 的日终结算
-  if (lastEvalBar !== null && lastDateStr !== null) {
-    broker.settleDayClose(lastDateStr);
-    capitalLedger.onDayClose(lastEvalBar, position.getSnapshot());
-  }
-
-  // 提取净值时序与平仓交易
-  const navSeries = capitalLedger.getNavHistory().map((n) => n.totalEquity);
-  const closedTrades = position.getClosedTrades();
+  const evalBarsLoaded =
+    loadedPanel.barsBySecurityAndPeriod.get(
+      seriesLookupKey(options.code, options.period),
+    ) ?? [];
+  const publicFromMs = publicFrom.getTime();
+  const publicBarCount = evalBarsLoaded.filter(
+    (b) => b.timestamp.getTime() >= publicFromMs,
+  ).length;
+  const prewarmStats = portfolioOutput.prewarmByStrategy.get(strategyId);
+  const prewarmActual = prewarmStats?.prewarmActual ?? 0;
+  const prewarmStatus = prewarmStats?.prewarmStatus ?? 'empty';
+  const replaySummary: DevReplaySummary = {
+    prewarmStatus,
+    prewarmActual,
+    barCount: evalBarsLoaded.length,
+    publicBarCount,
+    perPeriodPrewarm: [
+      {
+        period: options.period,
+        actual: prewarmActual,
+        expected: requiredBarCount,
+        status: prewarmStatus,
+      },
+    ],
+  };
+  const kernel = null;
 
   // 基于 Rust Polars 计算量化绩效
   const performance = computePerformanceSummary(navSeries, closedTrades, {

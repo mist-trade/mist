@@ -13,15 +13,14 @@ import { ChanVisualAdapter } from '../../libs/visual-command/src/adapters/chan-v
 import {
   availabilityKey,
   applySlippageLi,
+  DecisionFlowEvaluator,
   MarketRiskRegime,
   ORDER_SIDES,
   recomputeNextBarOpenBuyQuantity,
-  SimulatedBroker,
-  StrategyEvaluationKernel,
   TRADING_LAYER_DEFAULTS,
   yuanToLi,
 } from '@app/strategy';
-import { TradingEngine } from '@app/strategy/trading-legacy';
+import { MultiAssetBroker, PortfolioEngine } from '@app/portfolio-engine';
 import { formatShanghaiDateString } from '@app/timezone';
 import * as provider from './provider';
 import * as constants from './strategy-dev.constants';
@@ -485,7 +484,7 @@ describe('tools/strategy-dev/server.ts Wave 2B parity & API contract', () => {
     jest.spyOn(provider, 'loadCanonicalKlines').mockReturnValue(klines);
     const spy = jest.spyOn(
       ExternalFactorPluginLoader,
-      'createVirtualExitPolicy',
+      'createPortfolioExitPlugin',
     );
     jest
       .spyOn(ExternalFactorPluginLoader, 'registerExternalPlugins')
@@ -509,6 +508,7 @@ describe('tools/strategy-dev/server.ts Wave 2B parity & API contract', () => {
         period: 1440,
         mode: 'single',
         pluginId: 'plugin.test.surv-dev',
+        enableStopLoss: true,
       });
       expect(res.surveillancePeriods).toEqual([5]);
       expect(spy).toHaveBeenCalledWith(
@@ -524,13 +524,26 @@ describe('tools/strategy-dev/server.ts Wave 2B parity & API contract', () => {
   });
 
   it('uses availabilityKey for effectiveTime, propagates macroRegime, and recomputes Next-Bar high-open BUY qty', async () => {
-    // 构造 30m K 线：第 1 根在 15:00 上海收盘触发信号 (availabilityKey = 15:01)，第 2 根高开 +8%
+    // 构造 300 根预热 Bar (< startDate) + 3 根公开 30m K 线：第 1 根在 15:00 上海收盘触发信号 (availabilityKey = 15:01)，第 2 根高开 +8%
     const t0 = new Date('2026-01-05T07:00:00.000Z'); // 15:00+08
     const t1 = new Date('2026-01-06T02:00:00.000Z'); // 次日 10:00+08
     const t2 = new Date('2026-01-06T07:00:00.000Z'); // 次日 15:00+08
+    const prewarmEndMs = new Date('2025-12-31T07:00:00.000Z').getTime();
+    const prewarmKlines = Array.from({ length: 300 }, (_, i) => ({
+      id: i + 1,
+      symbol: '000001',
+      time: new Date(prewarmEndMs - (300 - i) * 30 * 60_000),
+      open: 10.0,
+      high: 10.2,
+      low: 9.9,
+      close: 10.0,
+      volume: '10000',
+      amount: '100000',
+    }));
     const klines = [
+      ...prewarmKlines,
       {
-        id: 1,
+        id: 301,
         symbol: '000001',
         time: t0,
         open: 10.0,
@@ -541,7 +554,7 @@ describe('tools/strategy-dev/server.ts Wave 2B parity & API contract', () => {
         amount: '100000',
       },
       {
-        id: 2,
+        id: 302,
         symbol: '000001',
         time: t1,
         open: 10.8,
@@ -552,7 +565,7 @@ describe('tools/strategy-dev/server.ts Wave 2B parity & API contract', () => {
         amount: '101000',
       },
       {
-        id: 3,
+        id: 303,
         symbol: '000001',
         time: t2,
         open: 10.1,
@@ -565,30 +578,28 @@ describe('tools/strategy-dev/server.ts Wave 2B parity & API contract', () => {
     ];
     jest.spyOn(provider, 'loadCanonicalKlines').mockReturnValue(klines);
 
-    const pushSpy = jest.spyOn(StrategyEvaluationKernel.prototype, 'push');
-    pushSpy.mockResolvedValueOnce([
-      {
-        definitionId: -1,
-        versionId: -1,
-        signalKind: 'entry',
-        triggerPeriod: 30,
-        intent: 'ENTRY',
-        signalTime: t0,
-        triggerPrice: 10.0,
-        pivotTime: null,
-        pivotPrice: null,
-        signalType: 'TEST_BUY',
-        badgeText: '买点',
-        decisionTrace: { status: 'SIGNAL_EMITTED', action: 'BUY' },
-        contextSnapshot: { action: 'BUY' },
-        ruleSnapshot: {},
-      },
-    ]);
-    pushSpy.mockResolvedValue([]);
+    const evalSpy = jest
+      .spyOn(DecisionFlowEvaluator.prototype, 'evaluate')
+      .mockImplementation(async (_flow, ctx) => {
+        if (ctx.timestamp.getTime() === t0.getTime()) {
+          return {
+            status: 'SIGNAL_EMITTED',
+            action: 'BUY',
+            signalTag: 'TEST_BUY',
+            badgeText: '买点',
+            reason: '测试信号',
+            trace: [],
+          };
+        }
+        return {
+          status: 'ABORTED',
+          reason: 'abort',
+          trace: [],
+        };
+      });
 
-    const decideSpy = jest.spyOn(TradingEngine.prototype, 'decide');
-    const surveilSpy = jest.spyOn(TradingEngine.prototype, 'surveilBar');
-    const submitSpy = jest.spyOn(SimulatedBroker.prototype, 'submitOrder');
+    const stepSpy = jest.spyOn(PortfolioEngine.prototype, 'step');
+    const buysSpy = jest.spyOn(MultiAssetBroker.prototype, 'executeBuys');
 
     const elevatedRegime = {
       regime: MarketRiskRegime.ELEVATED_RISK,
@@ -596,103 +607,127 @@ describe('tools/strategy-dev/server.ts Wave 2B parity & API contract', () => {
       isLiquidityFrozen: false,
     };
 
-    await (serverMod.runUnifiedSimulationBacktest as any)({
-      code: '000001',
-      period: 30,
-      startDate: '2026-01-01T00:00:00.000Z',
-      endDate: '2026-01-10T00:00:00.000Z',
-      enableStopLoss: true,
-      macroRegime: elevatedRegime,
-    });
+    try {
+      await (serverMod.runUnifiedSimulationBacktest as any)({
+        code: '000001',
+        period: 30,
+        startDate: '2026-01-01T00:00:00.000Z',
+        endDate: '2026-01-10T00:00:00.000Z',
+        enableStopLoss: true,
+        macroRegime: elevatedRegime,
+      });
 
-    expect(decideSpy).toHaveBeenCalled();
-    const firstGroup = decideSpy.mock.calls[0][0];
-    const expectedEffective = availabilityKey({ period: 30, timestamp: t0 });
-    expect(firstGroup.effectiveTime.getTime()).toBe(
-      expectedEffective.getTime(),
-    );
-    expect(firstGroup.tradingDay).toBe(
-      formatShanghaiDateString(expectedEffective),
-    );
-    expect(decideSpy.mock.calls[0][2]).toEqual(elevatedRegime);
+      expect(stepSpy).toHaveBeenCalled();
+      const firstSlice = stepSpy.mock.calls[0][0];
+      const expectedEffective = availabilityKey({ period: 30, timestamp: t0 });
+      expect(firstSlice.effectiveTime.getTime()).toBe(
+        expectedEffective.getTime(),
+      );
+      const firstStepResult = await stepSpy.mock.results[0].value;
+      expect(firstStepResult.tradingDay).toBe(
+        formatShanghaiDateString(expectedEffective),
+      );
 
-    expect(surveilSpy).toHaveBeenCalled();
-    expect(surveilSpy.mock.calls[0][2]).toEqual(elevatedRegime);
-
-    const buyOrder = submitSpy.mock.calls.find(
-      ([dto]) => dto.side === ORDER_SIDES.BUY,
-    );
-    expect(buyOrder).toBeDefined();
-    const expectedQty = recomputeNextBarOpenBuyQuantity({
-      cashLi: yuanToLi(1_000_000),
-      fillPriceLi: applySlippageLi(yuanToLi(10.8), ORDER_SIDES.BUY, 0.0005),
-      requestedQuantity: 47_500,
-      cashAllocationRatio: TRADING_LAYER_DEFAULTS.DEFAULT_CASH_ALLOCATION_RATIO,
-      lotSize: TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE,
-      securityCode: '000001',
-      feeEnabled: true,
-      macroRegime: elevatedRegime,
-    });
-    expect(buyOrder![0].quantity).toBe(expectedQty);
+      expect(buysSpy).toHaveBeenCalled();
+      const buyFills = buysSpy.mock.results
+        .map((r) => r.value?.fills ?? [])
+        .flat();
+      expect(buyFills).toHaveLength(1);
+      const expectedQty = recomputeNextBarOpenBuyQuantity({
+        cashLi: yuanToLi(1_000_000),
+        fillPriceLi: applySlippageLi(yuanToLi(10.8), ORDER_SIDES.BUY, 0.0005),
+        requestedQuantity: 47_500,
+        cashAllocationRatio:
+          TRADING_LAYER_DEFAULTS.DEFAULT_CASH_ALLOCATION_RATIO,
+        lotSize: TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE,
+        securityCode: '000001',
+        feeEnabled: true,
+        macroRegime: elevatedRegime,
+      });
+      expect(buyFills[0].shares).toBe(expectedQty);
+    } finally {
+      evalSpy.mockRestore();
+      stepSpy.mockRestore();
+      buysSpy.mockRestore();
+    }
   });
 
   it('returns real nullable pivotTime/pivotPrice without signalTime fallback or synthetic chanBsp in GET /v1/strategy-backtests/:id/signals', async () => {
     const t0 = new Date('2026-01-05T07:00:00.000Z');
-    const klines = makeWaveKlines('000001', 5, 30).map((k, idx) => ({
-      ...k,
-      time: new Date(t0.getTime() + idx * 30 * 60_000),
+    const prewarmEndMs = new Date('2025-12-31T07:00:00.000Z').getTime();
+    const prewarmKlines = Array.from({ length: 300 }, (_, i) => ({
+      id: i + 1,
+      symbol: '000001',
+      time: new Date(prewarmEndMs - (300 - i) * 30 * 60_000),
+      open: 10.0,
+      high: 10.2,
+      low: 9.9,
+      close: 10.0,
+      volume: '10000',
+      amount: '100000',
     }));
+    const klines = [
+      ...prewarmKlines,
+      ...makeWaveKlines('000001', 5, 30).map((k, idx) => ({
+        ...k,
+        id: 301 + idx,
+        time: new Date(t0.getTime() + idx * 30 * 60_000),
+      })),
+    ];
     jest.spyOn(provider, 'loadCanonicalKlines').mockReturnValue(klines);
 
-    const pushSpy = jest.spyOn(StrategyEvaluationKernel.prototype, 'push');
-    pushSpy.mockResolvedValueOnce([
-      {
-        definitionId: -1,
-        versionId: -1,
-        signalKind: 'entry',
-        triggerPeriod: 30,
-        intent: 'ENTRY',
-        signalTime: t0,
-        triggerPrice: 12.34,
-        pivotTime: null,
-        pivotPrice: null,
-        signalType: 'LEGACY_DSL',
-        badgeText: '规则买入',
-        decisionTrace: { status: 'SIGNAL_EMITTED', action: 'BUY' },
-        contextSnapshot: { action: 'BUY' },
-        ruleSnapshot: {},
-      },
-    ]);
-    pushSpy.mockResolvedValue([]);
+    const evalSpy = jest
+      .spyOn(DecisionFlowEvaluator.prototype, 'evaluate')
+      .mockImplementation(async (_flow, ctx) => {
+        if (ctx.timestamp.getTime() === t0.getTime()) {
+          return {
+            status: 'SIGNAL_EMITTED',
+            action: 'BUY',
+            signalTag: 'LEGACY_DSL',
+            badgeText: '规则买入',
+            reason: '规则命中',
+            trace: [],
+          };
+        }
+        return {
+          status: 'ABORTED',
+          reason: 'abort',
+          trace: [],
+        };
+      });
 
-    const createPair = createMockHttpPair({
-      method: 'POST',
-      url: '/v1/strategy-backtests',
-      body: {
-        symbol: '000001',
-        period: 30,
-        startDate: '2026-01-01T00:00:00.000Z',
-        endDate: '2026-12-31T00:00:00.000Z',
-      },
-    });
-    await serverMod.handleDevRequest(createPair.req, createPair.res);
-    const created = await createPair.done;
-    const runId = created.body.data.runId;
+    try {
+      const createPair = createMockHttpPair({
+        method: 'POST',
+        url: '/v1/strategy-backtests',
+        body: {
+          symbol: '000001',
+          period: 30,
+          startDate: '2026-01-01T00:00:00.000Z',
+          endDate: '2026-12-31T00:00:00.000Z',
+        },
+      });
+      await serverMod.handleDevRequest(createPair.req, createPair.res);
+      const created = await createPair.done;
+      const runId = created.body.data.runId;
 
-    const getPair = createMockHttpPair({
-      method: 'GET',
-      url: `/v1/strategy-backtests/${runId}/signals`,
-    });
-    await serverMod.handleDevRequest(getPair.req, getPair.res);
-    const out = await getPair.done;
+      const getPair = createMockHttpPair({
+        method: 'GET',
+        url: `/v1/strategy-backtests/${runId}/signals`,
+      });
+      await serverMod.handleDevRequest(getPair.req, getPair.res);
+      const out = await getPair.done;
 
-    expect(out.statusCode).toBe(200);
-    const items = out.body.data.items;
-    expect(items).toHaveLength(1);
-    const item = items[0];
-    expect(item.pivotTime).toBeNull();
-    expect(item.contextSnapshot.pivotTime).toBeNull();
-    expect(item.contextSnapshot.pivotPrice).toBeNull();
-    expect(item.contextSnapshot).not.toHaveProperty('chanBsp');
+      expect(out.statusCode).toBe(200);
+      const items = out.body.data.items;
+      expect(items).toHaveLength(1);
+      const item = items[0];
+      expect(item.pivotTime).toBeNull();
+      expect(item.contextSnapshot.pivotTime).toBeNull();
+      expect(item.contextSnapshot.pivotPrice).toBeNull();
+      expect(item.contextSnapshot).not.toHaveProperty('chanBsp');
+    } finally {
+      evalSpy.mockRestore();
+    }
   });
 });

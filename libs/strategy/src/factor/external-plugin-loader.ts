@@ -16,6 +16,39 @@ export interface ExternalVirtualExitPolicyOptions
   readonly enableDailyPromotion?: boolean;
 }
 
+export interface ExternalPortfolioContextEvaluator {
+  readonly id: string;
+  evaluate(blackboard: unknown, slice: unknown): Promise<void> | void;
+}
+
+export interface ExternalPortfolioContextOptions {
+  readonly shanghaiParams?: Readonly<Record<string, unknown>>;
+  readonly volatilityParams?: Readonly<Record<string, unknown>>;
+  readonly securityCodes?: readonly string[];
+}
+
+export interface ExternalPortfolioExitPluginOptions
+  extends ExternalVirtualExitPolicyOptions {
+  readonly id?: string;
+  readonly definitionId?: number;
+  readonly versionId?: number;
+  readonly evaluationPeriod?: number;
+  readonly intradaySurveillancePeriods?: readonly number[];
+  readonly rules?: readonly unknown[];
+  readonly bindings?: readonly unknown[];
+}
+
+export interface ExternalPortfolioExitPlugin {
+  readonly id: string;
+  onPrewarmBar?(
+    strategyId: string,
+    securityCode: string,
+    bar: unknown,
+    period: number,
+  ): void;
+  evaluateExit(input: unknown): unknown;
+}
+
 const CANDIDATE_INDEX_FILES: readonly string[] = Object.freeze([
   'index.ts',
   'index.js',
@@ -160,10 +193,110 @@ export class ExternalFactorPluginLoader {
     return priceLevel;
   }
 
-  private static tryCreatePolicy(
+  /**
+   * 发现并加载 PortfolioEngine `[0. 背景板层]` 外部黑板求值器。
+   */
+  public static createPortfolioContextEvaluators(
+    options?: ExternalPortfolioContextOptions,
+  ): readonly ExternalPortfolioContextEvaluator[] {
+    if (this.disabled) {
+      return [];
+    }
+    const factory = this.findExportedFunction(
+      'createPrivateContextBlackboardEvaluators',
+    );
+    if (!factory) {
+      return [];
+    }
+    try {
+      const evaluators = factory(options);
+      if (!Array.isArray(evaluators)) {
+        return [];
+      }
+      return evaluators.filter(
+        (ev): ev is ExternalPortfolioContextEvaluator =>
+          Boolean(ev) &&
+          typeof (ev as { id?: unknown }).id === 'string' &&
+          typeof (ev as { evaluate?: unknown }).evaluate === 'function',
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * 发现并创建 PortfolioEngine `[4. 持仓退场/风控层]` 外部适配器。
+   */
+  public static createPortfolioExitPlugin(
+    options?: ExternalPortfolioExitPluginOptions,
+  ): ExternalPortfolioExitPlugin | null {
+    if (this.disabled) {
+      return null;
+    }
+    const factory = this.findExportedFunction('createLegacyVirtualExitAdapter');
+    if (!factory) {
+      return null;
+    }
+    try {
+      const plugin = factory(
+        options ? buildPrivateExitAdapterOptions(options) : undefined,
+      );
+      if (
+        !plugin ||
+        typeof (plugin as { id?: unknown }).id !== 'string' ||
+        typeof (plugin as { evaluateExit?: unknown }).evaluateExit !==
+          'function'
+      ) {
+        return null;
+      }
+      return plugin as ExternalPortfolioExitPlugin;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 使用外部 `wrapAlphaPluginWithEntryAnchors` 包装 Alpha 因子插件（未加载时原样返回）。
+   */
+  public static wrapAlphaPluginForPortfolio<T extends FactorPlugin>(
+    plugin: T,
+  ): T {
+    if (this.disabled) {
+      return plugin;
+    }
+    const wrapper = this.findExportedFunction(
+      'wrapAlphaPluginWithEntryAnchors',
+    );
+    if (!wrapper) {
+      return plugin;
+    }
+    try {
+      const wrapped = wrapper(plugin);
+      return isFactorPlugin(wrapped) ? (wrapped as T) : plugin;
+    } catch {
+      return plugin;
+    }
+  }
+
+  private static findExportedFunction(
+    exportName: string,
+  ): ((...args: unknown[]) => unknown) | null {
+    for (const candPath of this.getCandidatePaths()) {
+      const entryFiles = this.resolveEntryFiles(candPath);
+      for (const entryFile of entryFiles) {
+        const mod = this.dynamicRequireModule(entryFile);
+        const fn = mod?.[exportName];
+        if (typeof fn === 'function') {
+          return fn as (...args: unknown[]) => unknown;
+        }
+      }
+    }
+    return null;
+  }
+
+  private static dynamicRequireModule(
     filePath: string,
-    options?: ExternalVirtualExitPolicyOptions,
-  ): VirtualExitPolicyPort | null {
+  ): Record<string, unknown> | null {
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const dynamicRequire =
@@ -171,6 +304,20 @@ export class ExternalFactorPluginLoader {
           ? (globalThis as any).__non_webpack_require__
           : eval('require');
       const mod = dynamicRequire(filePath);
+      return mod && typeof mod === 'object'
+        ? (mod as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private static tryCreatePolicy(
+    filePath: string,
+    options?: ExternalVirtualExitPolicyOptions,
+  ): VirtualExitPolicyPort | null {
+    try {
+      const mod = this.dynamicRequireModule(filePath);
       const factory = mod?.createVirtualExitPolicy;
       if (typeof factory !== 'function') {
         return null;
@@ -451,4 +598,40 @@ function buildPrivatePolicyOptions(
     out.enableDailyPromotion = options.enableDailyPromotion;
   }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function buildPrivateExitAdapterOptions(
+  options: ExternalPortfolioExitPluginOptions,
+): Readonly<Record<string, unknown>> {
+  const out: Record<string, unknown> = {
+    ...(buildPrivatePolicyOptions(options) ?? {}),
+  };
+  if (options.id !== undefined) {
+    out.id = options.id;
+  }
+  if (options.definitionId !== undefined) {
+    out.definitionId = options.definitionId;
+  }
+  if (options.versionId !== undefined) {
+    out.versionId = options.versionId;
+  }
+  if (options.evaluationPeriod !== undefined) {
+    out.evaluationPeriod = options.evaluationPeriod;
+  }
+  if (
+    options.surveillancePeriods !== undefined &&
+    out.intradaySurveillancePeriods === undefined
+  ) {
+    out.intradaySurveillancePeriods = options.surveillancePeriods;
+  }
+  if (options.intradaySurveillancePeriods !== undefined) {
+    out.intradaySurveillancePeriods = options.intradaySurveillancePeriods;
+  }
+  if (options.rules !== undefined) {
+    out.rules = options.rules;
+  }
+  if (options.bindings !== undefined) {
+    out.bindings = options.bindings;
+  }
+  return out;
 }

@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import * as strategyTopLevel from './index';
 import * as tradingLegacy from './trading-legacy';
 
@@ -86,5 +86,38 @@ describe('Trading Legacy Isolation Guard (@app/strategy 顶层收口门禁)', ()
       (sym) => !(sym in strategyTopLevel),
     );
     expect(missing).toEqual([]);
+  });
+
+  it('5. S2-E3 收敛门禁：apps/backtest/src 与 tools/strategy-dev 下严禁出现 trading-legacy 运行/测试依赖', () => {
+    const repoRoot = join(__dirname, '..', '..', '..');
+    const scanDirs = [
+      join(repoRoot, 'apps', 'backtest', 'src'),
+      join(repoRoot, 'tools', 'strategy-dev'),
+    ];
+    const collectTsFiles = (dir: string): string[] => {
+      const entries = readdirSync(dir);
+      const out: string[] = [];
+      for (const name of entries) {
+        const full = join(dir, name);
+        const st = statSync(full);
+        if (st.isDirectory()) {
+          out.push(...collectTsFiles(full));
+        } else if (full.endsWith('.ts')) {
+          out.push(full);
+        }
+      }
+      return out;
+    };
+
+    const violations: string[] = [];
+    for (const dir of scanDirs) {
+      for (const file of collectTsFiles(dir)) {
+        const text = readFileSync(file, 'utf8');
+        if (text.includes('trading-legacy')) {
+          violations.push(relative(repoRoot, file));
+        }
+      }
+    }
+    expect(violations).toEqual([]);
   });
 });
