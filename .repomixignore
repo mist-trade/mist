@@ -2,6 +2,16 @@
 repomix-output.*
 mist-core.xml
 
-# 生成物 / 历史归档：占体积且不属于当前代码上下文
+# 生成物 / 历史归档 / 文档与研究资料：占体积且不属于当前代码上下文
 tools/audit/baseline-magic-literals.json
-openspec/changes/archive/
+/openspec/
+/docs/
+/research/
+
+# 测试与大夹具（需要测验上下文时可通过 --include 显式纳入）
+**/*.spec.ts
+**/*.test.ts
+/test/
+**/__fixtures__/
+**/*.fixture.ts
+**/*.characterization.fixture.ts
