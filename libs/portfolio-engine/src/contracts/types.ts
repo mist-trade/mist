@@ -229,6 +229,7 @@ export interface TargetIntent {
   readonly stage?: string;
   readonly reason?: string;
   readonly urgentRiskCut?: boolean;
+  readonly originPluginId?: string;
   readonly entryAnchors?: EntryAnchorEnvelope;
 }
 

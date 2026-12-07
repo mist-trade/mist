@@ -69,3 +69,33 @@ export class LedgerInvariantViolationError extends PortfolioLedgerError {
     super('LEDGER_INVARIANT_VIOLATION', message);
   }
 }
+
+export class InvalidPluginAdapterInputError extends PortfolioEngineError {
+  constructor(message: string) {
+    super('INVALID_PLUGIN_ADAPTER_INPUT', message);
+  }
+}
+
+export class InvalidRiskLockoutRuleError extends PortfolioEngineError {
+  constructor(message: string) {
+    super('INVALID_RISK_LOCKOUT_RULE', message);
+  }
+}
+
+export class InvalidArbiterConfigError extends PortfolioEngineError {
+  constructor(message: string) {
+    super('INVALID_ARBITER_CONFIG', message);
+  }
+}
+
+export class InvalidOptimizerInputError extends PortfolioEngineError {
+  constructor(message: string) {
+    super('INVALID_OPTIMIZER_INPUT', message);
+  }
+}
+
+export class InvalidExitStateError extends PortfolioEngineError {
+  constructor(message: string) {
+    super('INVALID_EXIT_STATE', message);
+  }
+}
