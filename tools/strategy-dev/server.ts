@@ -57,9 +57,11 @@ import {
   REVERSE_PERIOD_MAP,
 } from './provider';
 import {
+  buildDevReplaySummary,
   loadDevPanelData,
   mapPortfolioOutputToDevArtifacts,
   type DevClosedTradeRecord,
+  type DevReplaySummary,
 } from './panel-loader';
 import {
   loadLegacyPresetConfig,
@@ -541,19 +543,6 @@ initPersistedBacktestRuns();
 const activeSessions = new Map<string, StrategySimulationSession>();
 // 活跃 SSE 客户端长连接广播池 (sessionId -> Set<http.ServerResponse>)
 const sessionStreamClients = new Map<string, Set<http.ServerResponse>>();
-
-interface DevReplaySummary {
-  readonly prewarmStatus: 'full' | 'partial' | 'empty';
-  readonly prewarmActual: number;
-  readonly barCount: number;
-  readonly publicBarCount: number;
-  readonly perPeriodPrewarm: readonly {
-    readonly period: number;
-    readonly actual: number;
-    readonly expected: number;
-    readonly status: 'full' | 'partial' | 'empty';
-  }[];
-}
 
 interface CachedBacktestResult {
   readonly signals: readonly SimulationSignal[];
@@ -1242,27 +1231,14 @@ async function runUnifiedSimulationBacktest(options: RunBacktestOptions) {
     loadedPanel.barsBySecurityAndPeriod.get(
       seriesLookupKey(options.code, options.period),
     ) ?? [];
-  const publicFromMs = publicFrom.getTime();
-  const publicBarCount = evalBarsLoaded.filter(
-    (b) => b.timestamp.getTime() >= publicFromMs,
-  ).length;
-  const prewarmStats = portfolioOutput.prewarmByStrategy.get(strategyId);
-  const prewarmActual = prewarmStats?.prewarmActual ?? 0;
-  const prewarmStatus = prewarmStats?.prewarmStatus ?? 'empty';
-  const replaySummary: DevReplaySummary = {
-    prewarmStatus,
-    prewarmActual,
-    barCount: evalBarsLoaded.length,
-    publicBarCount,
-    perPeriodPrewarm: [
-      {
-        period: options.period,
-        actual: prewarmActual,
-        expected: requiredBarCount,
-        status: prewarmStatus,
-      },
-    ],
-  };
+  const replaySummary = buildDevReplaySummary({
+    output: portfolioOutput,
+    strategyId,
+    evaluationBars: evalBarsLoaded,
+    evaluationPeriod: options.period,
+    requiredBarCount,
+    publicFrom,
+  });
   const kernel = null;
 
   // 基于 Rust Polars 计算量化绩效

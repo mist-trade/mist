@@ -245,4 +245,63 @@ describe('runDecisionFlowPortfolioBacktest', () => {
 
     expect(crunchRes.fills).toHaveLength(0);
   });
+
+  it('tracks perPeriodPrewarm for evaluation and contextRequirements periods without leaking surveillancePeriods', async () => {
+    const registry = makeRegistryWithThresholdPlugin();
+    const make30mBar = (
+      day: string,
+      slot: string,
+      close: number,
+    ): StrategyBar => ({
+      securityId: 1,
+      securityCode: '600000.SH',
+      source: 'tdx',
+      period: 30,
+      timestamp: new Date(`${day}T${slot}:00.000+08:00`),
+      type: 'complete',
+      open: close,
+      high: close * 1.01,
+      low: close * 0.99,
+      close,
+      volume: '100000',
+      amount: String(Math.round(close * 100000)),
+    });
+    const days = ['2026-01-05', '2026-01-06', '2026-01-07', '2026-01-08'];
+    const bars1d = days.map((d) => makeDailyBar('600000.SH', d, 10, 10.2));
+    const bars30m = days.flatMap((d) => [
+      make30mBar(d, '10:00', 10.1),
+      make30mBar(d, '15:00', 10.2),
+    ]);
+
+    const result = await runDecisionFlowPortfolioBacktest({
+      plans: [
+        {
+          strategyId: 'multi_period_plan',
+          securityCode: '600000.SH',
+          flow: SIMPLE_FLOW,
+          registry,
+          evaluationPeriod: 30,
+          requiredBarCount: 4,
+          contextRequirements: { 1440: 2 },
+          surveillancePeriods: [5],
+          enableExternalExit: false,
+        },
+      ],
+      barsBySecurityAndPeriod: new Map([
+        [seriesLookupKey('600000.SH', 30), bars30m],
+        [seriesLookupKey('600000.SH', 1440), bars1d],
+      ]),
+      publicFrom: new Date('2026-01-07T00:00:00.000+08:00'),
+      executionMode: 'next_bar_open',
+      enableExternalContext: false,
+    });
+
+    const summary = result.prewarmByStrategy.get('multi_period_plan');
+    expect(summary).toBeDefined();
+    expect(summary!.prewarmStatus).toBe('full');
+    expect(summary!.perPeriodPrewarm).toEqual([
+      { period: 30, status: 'full', actual: 4, expected: 4 },
+      { period: 1440, status: 'full', actual: 2, expected: 2 },
+    ]);
+  });
 });

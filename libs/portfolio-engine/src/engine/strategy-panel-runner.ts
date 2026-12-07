@@ -130,11 +130,19 @@ export interface PortfolioClosedTradeRecord {
   readonly entryReason?: string;
 }
 
+export interface StrategyPeriodPrewarmSummary {
+  readonly period: number;
+  readonly status: PrewarmStatusKind;
+  readonly actual: number;
+  readonly expected: number;
+}
+
 export interface StrategyPrewarmSummary {
   readonly hasPublicBars: boolean;
   readonly prewarmStatus: PrewarmStatusKind;
   readonly prewarmActual: number;
   readonly prewarmExpected: number;
+  readonly perPeriodPrewarm: readonly StrategyPeriodPrewarmSummary[];
 }
 
 export interface StrategyPanelRunOutput {
@@ -194,7 +202,7 @@ function findMatchingSeriesEntries(
   return [];
 }
 
-function computePeriodBudgetsForPlan(
+function computeCorePeriodBudgetsForPlan(
   plan: StrategyPanelPlanConfig,
 ): ReadonlyMap<number, number> {
   const budgets = new Map<number, number>();
@@ -214,9 +222,20 @@ function computePeriodBudgetsForPlan(
       add(p, minBars);
     }
   }
+  return budgets;
+}
+
+function computePeriodBudgetsForPlan(
+  plan: StrategyPanelPlanConfig,
+): ReadonlyMap<number, number> {
+  const budgets = new Map<number, number>(
+    computeCorePeriodBudgetsForPlan(plan),
+  );
   for (const survPeriod of plan.surveillancePeriods ?? []) {
     if (Number.isSafeInteger(survPeriod) && survPeriod > 0) {
-      add(survPeriod, 1);
+      if (!budgets.has(survPeriod)) {
+        budgets.set(survPeriod, 1);
+      }
     }
   }
   return budgets;
@@ -513,6 +532,14 @@ export async function runDecisionFlowPortfolioBacktest(
   >();
   const registeredStrategies: RegisteredStrategyConfig[] = [];
   const initialCashByStrategyLi = new Map<StrategyId, Li>();
+  const coreBudgetsByStrategy = new Map<
+    StrategyId,
+    ReadonlyMap<number, number>
+  >();
+  const perPeriodPrewarmCountByStrategy = new Map<
+    StrategyId,
+    Map<number, number>
+  >();
   const prewarmCountByStrategy = new Map<StrategyId, number>();
   const publicCountByStrategy = new Map<StrategyId, number>();
 
@@ -533,6 +560,11 @@ export async function runDecisionFlowPortfolioBacktest(
       onSignal: (sig) => alphaSignals.push(sig),
     });
     alphaPluginByStrategy.set(plan.strategyId, alphaPlugin);
+    coreBudgetsByStrategy.set(
+      plan.strategyId,
+      computeCorePeriodBudgetsForPlan(plan),
+    );
+    perPeriodPrewarmCountByStrategy.set(plan.strategyId, new Map());
     prewarmCountByStrategy.set(plan.strategyId, 0);
     publicCountByStrategy.set(plan.strategyId, 0);
 
@@ -746,10 +778,15 @@ export async function runDecisionFlowPortfolioBacktest(
         fallbackPreCloseByCode.set(ev.targetSecurityCode, ev.bar.close);
       }
       for (const plan of plans) {
-        if (
-          plan.securityCode === ev.targetSecurityCode &&
-          plan.evaluationPeriod === ev.period
-        ) {
+        if (plan.securityCode !== ev.targetSecurityCode) continue;
+        const planCoreBudgets = coreBudgetsByStrategy.get(plan.strategyId);
+        if (planCoreBudgets?.has(ev.period)) {
+          const periodCounts = perPeriodPrewarmCountByStrategy.get(
+            plan.strategyId,
+          )!;
+          periodCounts.set(ev.period, (periodCounts.get(ev.period) ?? 0) + 1);
+        }
+        if (plan.evaluationPeriod === ev.period) {
           prewarmCountByStrategy.set(
             plan.strategyId,
             (prewarmCountByStrategy.get(plan.strategyId) ?? 0) + 1,
@@ -992,11 +1029,33 @@ export async function runDecisionFlowPortfolioBacktest(
     const expected = plan.requiredBarCount;
     const prewarmStatus: PrewarmStatusKind =
       actual === 0 ? 'empty' : actual >= expected ? 'full' : 'partial';
+    const coreBudgets = coreBudgetsByStrategy.get(plan.strategyId)!;
+    const periodCounts = perPeriodPrewarmCountByStrategy.get(plan.strategyId)!;
+    const sortedPeriods = [...coreBudgets.keys()].sort((a, b) => a - b);
+    const perPeriodPrewarm: StrategyPeriodPrewarmSummary[] = sortedPeriods.map(
+      (period) => {
+        const periodActual = periodCounts.get(period) ?? 0;
+        const periodExpected = coreBudgets.get(period)!;
+        const periodStatus: PrewarmStatusKind =
+          periodActual === 0
+            ? 'empty'
+            : periodActual >= periodExpected
+              ? 'full'
+              : 'partial';
+        return {
+          period,
+          status: periodStatus,
+          actual: periodActual,
+          expected: periodExpected,
+        };
+      },
+    );
     prewarmByStrategy.set(plan.strategyId, {
       hasPublicBars: (publicCountByStrategy.get(plan.strategyId) ?? 0) > 0,
       prewarmStatus,
       prewarmActual: actual,
       prewarmExpected: expected,
+      perPeriodPrewarm,
     });
   }
 

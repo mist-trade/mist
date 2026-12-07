@@ -8,7 +8,9 @@ import {
   seriesLookupKey,
   type BrokerSecurityMetadata,
   type PortfolioClosedTradeRecord,
+  type PrewarmStatusKind,
   type StrategyPanelRunOutput,
+  type StrategyPeriodPrewarmSummary,
 } from '@app/portfolio-engine';
 import { availabilityKey } from '@app/strategy';
 import {
@@ -259,6 +261,58 @@ export async function loadDevPanelData(
     securityMetadata,
     prewarmEndAt: publicFrom,
     resolvedEndAt: new Date(resolvedMaxMs),
+  };
+}
+
+export interface DevReplaySummary {
+  readonly prewarmStatus: PrewarmStatusKind;
+  readonly prewarmActual: number;
+  readonly barCount: number;
+  readonly publicBarCount: number;
+  readonly perPeriodPrewarm: readonly StrategyPeriodPrewarmSummary[];
+}
+
+export function buildDevReplaySummary(options: {
+  readonly output: StrategyPanelRunOutput;
+  readonly strategyId: string;
+  readonly evaluationBars: readonly StrategyBar[];
+  readonly evaluationPeriod: number;
+  readonly requiredBarCount: number;
+  readonly publicFrom: Date;
+}): DevReplaySummary {
+  const {
+    output,
+    strategyId,
+    evaluationBars,
+    evaluationPeriod,
+    requiredBarCount,
+    publicFrom,
+  } = options;
+  const publicFromMs = publicFrom.getTime();
+  const publicBarCount = evaluationBars.filter(
+    (b) => b.timestamp.getTime() >= publicFromMs,
+  ).length;
+  const prewarmStats = output.prewarmByStrategy.get(strategyId);
+  const prewarmActual = prewarmStats?.prewarmActual ?? 0;
+  const prewarmStatus = prewarmStats?.prewarmStatus ?? 'empty';
+  const perPeriodPrewarm =
+    prewarmStats && prewarmStats.perPeriodPrewarm.length > 0
+      ? prewarmStats.perPeriodPrewarm
+      : [
+          {
+            period: evaluationPeriod,
+            actual: prewarmActual,
+            expected: requiredBarCount,
+            status: prewarmStatus,
+          },
+        ];
+
+  return {
+    prewarmStatus,
+    prewarmActual,
+    barCount: evaluationBars.length,
+    publicBarCount,
+    perPeriodPrewarm,
   };
 }
 
