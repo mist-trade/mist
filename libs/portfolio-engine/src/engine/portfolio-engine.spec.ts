@@ -1198,6 +1198,136 @@ describe('PortfolioEngine [0] -> [7] end-to-end integration', () => {
       );
     });
 
+    it('defers 15:00 BAR_CLOSE_5M pending batch past same-day MARKET_CLOSE_1500 to next trading day 09:35 BAR_CLOSE_5M', async () => {
+      const day1Open5m = new Date('2026-06-01T01:35:00.000Z'); // 09:35+08
+      const day1Close1d = new Date('2026-05-31T16:00:00.000Z'); // 2026-06-01 00:00+08
+      const day2Close5m1500 = new Date('2026-06-02T07:00:00.000Z'); // 2026-06-02 15:00+08
+      const day2Close1d = new Date('2026-06-01T16:00:00.000Z'); // 2026-06-02 00:00+08
+      const day3Open5m0935 = new Date('2026-06-03T01:35:00.000Z'); // 2026-06-03 09:35+08
+
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'ISOLATED',
+        initialCashByStrategyLi: { 'dual-core': 1_000_000_000n },
+      });
+      ledger.recordBuyFill({
+        strategyId: 'dual-core',
+        securityCode: '000001.SH',
+        shares: 200,
+        priceLi: 3_000_000n,
+        effectiveTime: day1Open5m,
+        entryAnchors: anchor(3_000_000n),
+        feesLi: 0n,
+      });
+      ledger.settleDayClose(day1Close1d);
+
+      const exitAt1500: PositionExitPlugin = {
+        id: 'exit.1500',
+        evaluateExit: ({ slice, position }) => {
+          if (
+            slice.tickKind === 'BAR_CLOSE_5M' &&
+            slice.effectiveTime.getTime() === day2Close5m1500.getTime()
+          ) {
+            return {
+              overrideIntent: {
+                strategyId: position.strategyId,
+                securityCode: position.securityCode,
+                effectiveTime: slice.effectiveTime,
+                source: 'RISK_EXIT',
+                mode: 'EVENT',
+                targetWeight: 0,
+                reason: '5m_1500_exit',
+              },
+            };
+          }
+          return {};
+        },
+      };
+
+      const engine = new PortfolioEngine({
+        ledger,
+        executionMode: 'next_bar_open',
+        rebalancer: new AllInSingleAssetSizer({
+          bufferRatio: 1.0,
+          lotSize: 1,
+          allowFractionalShares: true,
+        }),
+        broker: new MultiAssetBroker({
+          executionMode: 'next_bar_open',
+          feeEnabled: false,
+          lotSize: 1,
+          allowFractionalShares: true,
+        }),
+        strategies: [
+          {
+            strategyId: 'dual-core',
+            schedule: {
+              strategyId: 'dual-core',
+              decisionTicks: ['MARKET_CLOSE_1500'],
+              exitTicks: ['BAR_CLOSE_5M', 'MARKET_CLOSE_1500'],
+            },
+            optimizer: new PassThroughEventOptimizer(),
+            exitPlugins: [exitAt1500],
+            exitLockoutRule: { kind: 'SAME_DAY_ONLY', reason: 'exit' },
+          },
+        ],
+      });
+
+      // Day 2 15:00 5m queues SELL
+      const step5m = await engine.step(
+        makeSlice({
+          effectiveTime: day2Close5m1500,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              '000001.SH',
+              { open: 3010, high: 3012, low: 2990, close: 2995 },
+              day2Close5m1500,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      expect(step5m.sellFills).toHaveLength(0);
+
+      // Day 2 MARKET_CLOSE_1500 (open = 3050 from 09:30) MUST NOT fill Day 2 15:00's exit!
+      const step1d = await engine.step(
+        makeSlice({
+          effectiveTime: day2Close1d,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              '000001.SH',
+              { open: 3050, high: 3060, low: 2990, close: 2995 },
+              day2Close1d,
+              { period: 1440 },
+            ),
+          ],
+        }),
+      );
+      expect(step1d.sellFills).toHaveLength(0);
+
+      // Day 3 09:35 5m fills the SELL at open = 2980
+      const stepNextOpen = await engine.step(
+        makeSlice({
+          effectiveTime: day3Open5m0935,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              '000001.SH',
+              { open: 2980, high: 2990, low: 2975, close: 2985 },
+              day3Open5m0935,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      expect(stepNextOpen.sellFills).toHaveLength(1);
+      expect(stepNextOpen.sellFills[0].priceLi).toBe(2_980_000n);
+      expect(stepNextOpen.sellFills[0].effectiveTime.getTime()).toBe(
+        day3Open5m0935.getTime(),
+      );
+    });
+
     it('rejects invalid engine construction options fail-closed', () => {
       expect(
         () =>

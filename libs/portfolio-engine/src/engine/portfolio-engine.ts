@@ -138,6 +138,7 @@ export class PortfolioEngine {
 
   private currentTradingDay: string | null = null;
   private lastSettledTradingDay: string | null = null;
+  private sawIntradayTickOnCurrentDay = false;
   private pendingNextBarBatch: PendingNextBarBatch | null = null;
 
   private readonly allFills: BrokerFillRecord[] = [];
@@ -316,6 +317,9 @@ export class PortfolioEngine {
       this.broker.settleDayClose();
       this.lastSettledTradingDay = this.currentTradingDay;
     }
+    if (isNewTradingDay) {
+      this.sawIntradayTickOnCurrentDay = false;
+    }
     this.currentTradingDay = tradingDay;
 
     // [0] 预求值 context 插件写入 TickBlackboard 并强制 freeze()
@@ -329,9 +333,18 @@ export class PortfolioEngine {
     const stepBuyFills: BrokerFillRecord[] = [];
     const stepRejections: BrokerRejectionRecord[] = [];
 
-    // next_bar_open 模式：本 Bar 开盘先行结算上一切片挂起的委托及历史顺延卖单
+    // next_bar_open 模式：本 Bar 开盘先行结算上一切片挂起的委托及历史顺延卖单；
+    // 若当日已存在分时切片（或同日刚挂起委托），日终 1440 汇总切片不得回溯至当日 09:30 开盘撮合，须顺延至次一交易日开盘
+    const isSameDayDailyCloseAfterIntraday =
+      frozenSlice.tickKind === 'MARKET_CLOSE_1500' &&
+      (this.sawIntradayTickOnCurrentDay ||
+        (this.pendingNextBarBatch !== null &&
+          formatShanghaiTradingDay(this.pendingNextBarBatch.signalTime) ===
+            tradingDay));
+
     if (
       this.executionMode === 'next_bar_open' &&
+      !isSameDayDailyCloseAfterIntraday &&
       (this.pendingNextBarBatch !== null ||
         this.broker.getDeferredSellOrders().length > 0)
     ) {
@@ -572,13 +585,61 @@ export class PortfolioEngine {
           finalIntents,
           ledgerBeforeSells,
         );
-      this.pendingNextBarBatch = {
-        signalTime: new Date(frozenSlice.effectiveTime.getTime()),
-        finalIntents,
-        sellOrders: queuedSellOrders,
-        presizedCashBufferBuys: presizedBuys,
-        presizedBuyKeys: presizedKeys,
-      };
+      if (this.pendingNextBarBatch === null) {
+        this.pendingNextBarBatch = {
+          signalTime: new Date(frozenSlice.effectiveTime.getTime()),
+          finalIntents,
+          sellOrders: queuedSellOrders,
+          presizedCashBufferBuys: presizedBuys,
+          presizedBuyKeys: presizedKeys,
+        };
+      } else {
+        const mergedIntents = new Map<string, TargetIntent>();
+        for (const intent of this.pendingNextBarBatch.finalIntents) {
+          mergedIntents.set(
+            encodeStrategySecurityKey({
+              strategyId: intent.strategyId,
+              securityCode: intent.securityCode,
+            }),
+            intent,
+          );
+        }
+        for (const intent of finalIntents) {
+          mergedIntents.set(
+            encodeStrategySecurityKey({
+              strategyId: intent.strategyId,
+              securityCode: intent.securityCode,
+            }),
+            intent,
+          );
+        }
+        const mergedSellOrders = [
+          ...this.pendingNextBarBatch.sellOrders,
+          ...queuedSellOrders,
+        ].sort(compareOrderRequestsDeterministic);
+        const mergedPresizedBuys = [
+          ...this.pendingNextBarBatch.presizedCashBufferBuys,
+          ...presizedBuys,
+        ].sort(compareOrderRequestsDeterministic);
+        const mergedPresizedKeys = new Set<string>([
+          ...this.pendingNextBarBatch.presizedBuyKeys,
+          ...presizedKeys,
+        ]);
+        this.pendingNextBarBatch = {
+          signalTime: new Date(frozenSlice.effectiveTime.getTime()),
+          finalIntents: Object.freeze([...mergedIntents.values()]),
+          sellOrders: Object.freeze(mergedSellOrders),
+          presizedCashBufferBuys: Object.freeze(mergedPresizedBuys),
+          presizedBuyKeys: mergedPresizedKeys,
+        };
+      }
+    }
+
+    if (
+      frozenSlice.tickKind === 'BAR_CLOSE_5M' ||
+      frozenSlice.tickKind === 'BAR_CLOSE_30M'
+    ) {
+      this.sawIntradayTickOnCurrentDay = true;
     }
 
     const allStepFills = Object.freeze([...stepSellFills, ...stepBuyFills]);
