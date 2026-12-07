@@ -11,3 +11,4 @@ export * from './exit';
 export * from './rebalancer';
 export * from './broker';
 export * from './engine';
+export * from './realtime';

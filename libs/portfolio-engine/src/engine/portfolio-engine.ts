@@ -297,6 +297,10 @@ export class PortfolioEngine {
     return this.skippedTickCount;
   }
 
+  hasPendingNextBarBatch(): boolean {
+    return this.pendingNextBarBatch !== null;
+  }
+
   getFills(): readonly BrokerFillRecord[] {
     return Object.freeze([...this.allFills]);
   }

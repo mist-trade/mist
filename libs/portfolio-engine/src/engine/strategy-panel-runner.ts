@@ -1,12 +1,7 @@
-import {
-  securityCodesMatch,
-  StrategySeriesImputer,
-  type StrategyBar,
-} from '@app/market-data';
+import { securityCodesMatch, type StrategyBar } from '@app/market-data';
 import {
   availabilityKey,
   collectVirtualExitBindings,
-  contextSeriesKey,
   DEFAULT_BROKER_INITIAL_CASH,
   ExternalFactorPluginLoader,
   factorPluginRegistry,
@@ -27,7 +22,6 @@ import {
   type DecisionFlowCapturedSignal,
 } from '../adapter/decision-flow-alpha.plugin';
 import { PriorityStrategyBudgetArbiter } from '../arbiter/strategy-budget-arbiter';
-import { TickBlackboard } from '../blackboard/tick-blackboard';
 import type {
   BrokerFillRecord,
   BrokerRejectionRecord,
@@ -36,7 +30,6 @@ import type {
 import { MultiAssetBroker } from '../broker/multi-asset-broker';
 import type {
   EngineTickKind,
-  PanelSlice,
   PortfolioLedgerSnapshot,
   PositionExitPlugin,
   RiskLockoutRule,
@@ -63,13 +56,21 @@ import type {
   PortfolioStepResult,
   RegisteredStrategyConfig,
 } from './engine.types';
+import {
+  DAILY_PERIOD_MINUTES,
+  DEFAULT_SERIES_WINDOW_BUDGET,
+  SERIES_LOOKUP_SEPARATOR,
+} from './panel-slice.constants';
+import {
+  assemblePanelSlice,
+  BoundedSeriesWindowStore,
+  comparePanelBarEvents,
+  mapPeriodToTickKind,
+  seriesLookupKey,
+} from './panel-slice-shared';
 import { PortfolioEngine } from './portfolio-engine';
 
-const DAILY_PERIOD = 1440;
-
-export function seriesLookupKey(securityCode: string, period: number): string {
-  return `${securityCode}\u0000${period}`;
-}
+export { seriesLookupKey };
 
 export type PrewarmStatusKind = 'full' | 'partial' | 'empty';
 
@@ -161,6 +162,7 @@ export interface StrategyPanelRunOutput {
 interface TimelineBarEvent {
   readonly bar: StrategyBar;
   readonly lookupKey: string;
+  readonly securityCode: SecurityCode;
   readonly period: number;
   readonly barTimeMs: number;
   readonly effectiveMs: number;
@@ -168,18 +170,6 @@ interface TimelineBarEvent {
   readonly isEvaluationTick: boolean;
   readonly tickKind?: EngineTickKind;
   readonly targetSecurityCode?: SecurityCode;
-}
-
-function mapPeriodToTickKind(period: number): EngineTickKind {
-  switch (period) {
-    case DAILY_PERIOD:
-      return 'MARKET_CLOSE_1500';
-    case 5:
-      return 'BAR_CLOSE_5M';
-    case 30:
-    default:
-      return 'BAR_CLOSE_30M';
-  }
 }
 
 function findMatchingSeriesEntries(
@@ -191,7 +181,7 @@ function findMatchingSeriesEntries(
   if (exact) {
     return exact;
   }
-  const suffix = `\u0000${period}`;
+  const suffix = `${SERIES_LOOKUP_SEPARATOR}${period}`;
   for (const [key, bars] of barsBySecurityAndPeriod) {
     if (!key.endsWith(suffix)) continue;
     const keyCode = key.slice(0, key.length - suffix.length);
@@ -433,40 +423,20 @@ export async function runDecisionFlowPortfolioBacktest(
   const alphaSignals: DecisionFlowCapturedSignal[] = [];
   const exitSignals: PortfolioExitSignalEvent[] = [];
 
-  // 1. 构建每 (securityCode, period) 统一滑窗与最大预算
-  const windowBudgets = new Map<string, number>();
-  const registerWindow = (
-    code: string,
-    period: number,
-    budget: number,
-  ): void => {
-    const key = seriesLookupKey(code, period);
-    const prev = windowBudgets.get(key) ?? 0;
-    const normalized = Math.max(1, Math.trunc(budget));
-    if (normalized > prev) {
-      windowBudgets.set(key, normalized);
-    }
-  };
-
+  // 1. 构建每 (securityCode, period) 统一滑窗与最大预算（复用共享 BoundedSeriesWindowStore）
+  const windowStore = new BoundedSeriesWindowStore();
   const evalPeriodByCode = new Map<SecurityCode, number>();
   const survPeriodsByCode = new Map<SecurityCode, Set<number>>();
-  const contextPeriodsByCode = new Map<SecurityCode, Set<number>>();
-  const externalSpecs = new Map<
-    string,
-    { readonly securityCode: string; readonly period: number }
-  >();
 
   for (const plan of plans) {
     evalPeriodByCode.set(plan.securityCode, plan.evaluationPeriod);
     const planBudgets = computePeriodBudgetsForPlan(plan);
     for (const [period, budget] of planBudgets) {
-      registerWindow(plan.securityCode, period, budget);
-      let ctxSet = contextPeriodsByCode.get(plan.securityCode);
-      if (!ctxSet) {
-        ctxSet = new Set<number>();
-        contextPeriodsByCode.set(plan.securityCode, ctxSet);
-      }
-      ctxSet.add(period);
+      windowStore.registerWindow({
+        securityCode: plan.securityCode,
+        period,
+        budget,
+      });
     }
 
     const survSet =
@@ -474,54 +444,41 @@ export async function runDecisionFlowPortfolioBacktest(
     for (const sp of plan.surveillancePeriods ?? []) {
       if (Number.isSafeInteger(sp) && sp > 0 && sp !== plan.evaluationPeriod) {
         survSet.add(sp);
-        registerWindow(plan.securityCode, sp, 120);
+        windowStore.registerWindow({
+          securityCode: plan.securityCode,
+          period: sp,
+          budget: DEFAULT_SERIES_WINDOW_BUDGET,
+        });
       }
     }
     survPeriodsByCode.set(plan.securityCode, survSet);
 
     for (const extReq of plan.externalContextRequirements ?? []) {
-      registerWindow(extReq.securityCode, extReq.period, extReq.minBars);
-      externalSpecs.set(seriesLookupKey(extReq.securityCode, extReq.period), {
+      windowStore.registerWindow({
         securityCode: extReq.securityCode,
         period: extReq.period,
+        budget: extReq.minBars,
+        exposeGlobally: true,
       });
     }
   }
 
-  // 默认 [0] 背景板同样需要标的自有日线 (DAILY_PERIOD)
+  // 默认 [0] 背景板同样需要标的自有日线 (DAILY_PERIOD_MINUTES)
   for (const code of evalPeriodByCode.keys()) {
-    if (!windowBudgets.has(seriesLookupKey(code, DAILY_PERIOD))) {
+    if (!windowStore.hasWindow(code, DAILY_PERIOD_MINUTES)) {
       const dailyCandidate = findMatchingSeriesEntries(
         barsBySecurityAndPeriod,
         code,
-        DAILY_PERIOD,
+        DAILY_PERIOD_MINUTES,
       );
       if (dailyCandidate.length > 0) {
-        registerWindow(code, DAILY_PERIOD, 120);
+        windowStore.registerWindow({
+          securityCode: code,
+          period: DAILY_PERIOD_MINUTES,
+          budget: DEFAULT_SERIES_WINDOW_BUDGET,
+        });
       }
     }
-  }
-
-  const windows = new Map<
-    string,
-    {
-      readonly securityCode: string;
-      readonly period: number;
-      readonly imputer: StrategySeriesImputer;
-      readonly budget: number;
-      lastBarMs?: number;
-    }
-  >();
-  for (const [key, budget] of windowBudgets) {
-    const sep = key.indexOf('\u0000');
-    const securityCode = key.slice(0, sep);
-    const period = Number(key.slice(sep + 1));
-    windows.set(key, {
-      securityCode,
-      period,
-      imputer: new StrategySeriesImputer(),
-      budget,
-    });
   }
 
   // 2. 构建每个 plan 的 Alpha 插件 & Exit 插件，以及策略装配
@@ -651,79 +608,59 @@ export async function runDecisionFlowPortfolioBacktest(
     initialCashByStrategyLi.set(plan.strategyId, initialCashPerStrategyLi);
   }
 
-  // 3. 收集全部时间线事件并按 (effectiveMs, barTimeMs, roleOrder, period, code) 排序
+  // 3. 收集全部时间线事件并复用同源比较器排序
   const allEvents: TimelineBarEvent[] = [];
   const emittedEventKeys = new Set<string>();
   const targetCodes = new Set(plans.map((p) => p.securityCode));
 
-  for (const [winKey, winState] of windows) {
+  for (const winSpec of windowStore.getRegisteredSpecs()) {
     const rawBars = findMatchingSeriesEntries(
       barsBySecurityAndPeriod,
-      winState.securityCode,
-      winState.period,
+      winSpec.securityCode,
+      winSpec.period,
     );
-    const isTarget = targetCodes.has(winState.securityCode);
+    const isTarget = targetCodes.has(winSpec.securityCode);
     const evalPeriod = isTarget
-      ? evalPeriodByCode.get(winState.securityCode)
+      ? evalPeriodByCode.get(winSpec.securityCode)
       : undefined;
-    const isEvaluationTick = isTarget && evalPeriod === winState.period;
+    const isEvaluationTick = isTarget && evalPeriod === winSpec.period;
     const isSurvTick =
       isTarget &&
       !isEvaluationTick &&
-      (survPeriodsByCode.get(winState.securityCode)?.has(winState.period) ??
+      (survPeriodsByCode.get(winSpec.securityCode)?.has(winSpec.period) ??
         false);
     const isEngineTick = isEvaluationTick || isSurvTick;
     const tickKind = isEngineTick
-      ? mapPeriodToTickKind(winState.period)
+      ? mapPeriodToTickKind(winSpec.period)
       : undefined;
 
     for (const bar of rawBars) {
       const barTimeMs = bar.timestamp.getTime();
       if (!Number.isFinite(barTimeMs)) continue;
       if (endAtMs !== undefined && barTimeMs > endAtMs) continue;
-      const dedupeId = `${winKey}\u0000${barTimeMs}`;
+      const dedupeId = `${winSpec.lookupKey}${SERIES_LOOKUP_SEPARATOR}${barTimeMs}`;
       if (emittedEventKeys.has(dedupeId)) continue;
       emittedEventKeys.add(dedupeId);
       const effectiveMs = availabilityKey({
-        period: winState.period,
+        period: winSpec.period,
         timestamp: bar.timestamp,
       }).getTime();
       allEvents.push({
         bar,
-        lookupKey: winKey,
-        period: winState.period,
+        lookupKey: winSpec.lookupKey,
+        securityCode: bar.securityCode,
+        period: winSpec.period,
         barTimeMs,
         effectiveMs,
         isEngineTick,
         isEvaluationTick,
         tickKind,
-        ...(isTarget ? { targetSecurityCode: winState.securityCode } : {}),
+        ...(isTarget ? { targetSecurityCode: winSpec.securityCode } : {}),
       });
     }
   }
 
-  allEvents.sort((a, b) => {
-    if (a.effectiveMs !== b.effectiveMs) {
-      return a.effectiveMs - b.effectiveMs;
-    }
-    if (a.isEngineTick !== b.isEngineTick) {
-      return a.isEngineTick ? 1 : -1;
-    }
-    if (a.isEvaluationTick !== b.isEvaluationTick) {
-      return a.isEvaluationTick ? 1 : -1;
-    }
-    if (a.period !== b.period) {
-      return a.period - b.period;
-    }
-    if (a.barTimeMs !== b.barTimeMs) {
-      return a.barTimeMs - b.barTimeMs;
-    }
-    return a.bar.securityCode < b.bar.securityCode
-      ? -1
-      : a.bar.securityCode > b.bar.securityCode
-        ? 1
-        : 0;
-  });
+  allEvents.sort(comparePanelBarEvents);
 
   // 4. 分离预热相 (barTimeMs < publicFromMs) 与公开相 (barTimeMs >= publicFromMs)
   const prewarmEvents: TimelineBarEvent[] = [];
@@ -736,40 +673,13 @@ export async function runDecisionFlowPortfolioBacktest(
     }
   }
 
-  const pushWindowBar = (lookupKey: string, bar: StrategyBar): boolean => {
-    const win = windows.get(lookupKey);
-    if (!win) return false;
-    const ts = bar.timestamp.getTime();
-    if (win.lastBarMs !== undefined && ts <= win.lastBarMs) {
-      return false;
-    }
-    win.imputer.append(bar);
-    while (win.imputer.read().length > win.budget) {
-      win.imputer.trim();
-    }
-    win.lastBarMs = ts;
-    return true;
-  };
-
-  const populateBlackboard = (blackboard: TickBlackboard): void => {
-    for (const win of windows.values()) {
-      const series = win.imputer.read();
-      if (series.length === 0) continue;
-      blackboard.set(
-        { id: contextSeriesKey(win.securityCode, win.period) },
-        Object.freeze(series),
-        win.securityCode,
-      );
-    }
-  };
-
   const fallbackPreCloseByCode = new Map<SecurityCode, number>();
   for (const ev of prewarmEvents) {
-    const pushed = pushWindowBar(ev.lookupKey, ev.bar);
+    const pushed = windowStore.pushBarByKey(ev.lookupKey, ev.bar);
     if (!pushed) continue;
     if (ev.targetSecurityCode !== undefined) {
       if (
-        (ev.period === DAILY_PERIOD ||
+        (ev.period === DAILY_PERIOD_MINUTES ||
           ev.period === evalPeriodByCode.get(ev.targetSecurityCode)) &&
         ev.bar.isSuspended !== true &&
         Number.isFinite(ev.bar.close) &&
@@ -805,44 +715,26 @@ export async function runDecisionFlowPortfolioBacktest(
   }
 
   // 若预热阶段收到过评估周期 Bar，则先做一次静默预热求值推进 stateful 游标（如 ChanBsp）
-  const prewarmBb = new TickBlackboard();
-  populateBlackboard(prewarmBb);
-  const frozenPrewarmBb = prewarmBb.freeze();
+  const prewarmAttributes = windowStore.buildAttributesSnapshot();
   for (const plan of plans) {
     const preCount = prewarmCountByStrategy.get(plan.strategyId) ?? 0;
     if (preCount <= 0) continue;
-    const win = windows.get(
-      seriesLookupKey(plan.securityCode, plan.evaluationPeriod),
+    const series = windowStore.readSeries(
+      plan.securityCode,
+      plan.evaluationPeriod,
     );
-    const series = win?.imputer.read() ?? [];
     const lastBar = series[series.length - 1]?.rawBar;
     if (!lastBar) continue;
     const alphaPlugin = alphaPluginByStrategy.get(plan.strategyId)!;
-    const fakeSlice: PanelSlice = {
-      effectiveTime: availabilityKey({
-        period: plan.evaluationPeriod,
-        timestamp: lastBar.timestamp,
-      }),
-      tickKind: mapPeriodToTickKind(plan.evaluationPeriod),
-      barsBySecurity: new Map([[plan.securityCode, lastBar]]),
-      tradableMask: new Map([[plan.securityCode, true]]),
-      blackboard: frozenPrewarmBb,
-    };
-    const tempMap = new Map<string, unknown>();
-    for (const w of windows.values()) {
-      const s = w.imputer.read();
-      if (s.length > 0) {
-        tempMap.set(
-          contextSeriesKey(w.securityCode, w.period),
-          Object.freeze(s),
-        );
-      }
-    }
+    const effectiveTime = availabilityKey({
+      period: plan.evaluationPeriod,
+      timestamp: lastBar.timestamp,
+    });
     await alphaPlugin.evaluateSilent({
       securityCode: plan.securityCode,
-      timestamp: fakeSlice.effectiveTime,
+      timestamp: effectiveTime,
       period: plan.evaluationPeriod,
-      attributes: tempMap,
+      attributes: prewarmAttributes,
     });
   }
 
@@ -938,7 +830,7 @@ export async function runDecisionFlowPortfolioBacktest(
   while (cursor < publicEvents.length) {
     const cur = publicEvents[cursor]!;
     if (!cur.isEngineTick) {
-      pushWindowBar(cur.lookupKey, cur.bar);
+      windowStore.pushBarByKey(cur.lookupKey, cur.bar);
       cursor += 1;
       continue;
     }
@@ -954,7 +846,7 @@ export async function runDecisionFlowPortfolioBacktest(
     ) {
       const item = publicEvents[cursor]!;
       cursor += 1;
-      pushWindowBar(item.lookupKey, item.bar);
+      windowStore.pushBarByKey(item.lookupKey, item.bar);
       if (item.targetSecurityCode !== undefined) {
         tickBars.set(item.targetSecurityCode, item.bar);
         if (item.isEvaluationTick) {
@@ -983,21 +875,12 @@ export async function runDecisionFlowPortfolioBacktest(
       await onProgress(processedTicks);
     }
 
-    const blackboard = new TickBlackboard();
-    populateBlackboard(blackboard);
-
-    const tradableMask = new Map<SecurityCode, boolean>();
-    for (const [code, bar] of tickBars) {
-      tradableMask.set(code, bar.isSuspended !== true);
-    }
-
-    const slice: PanelSlice = {
-      effectiveTime: new Date(tickEffectiveMs),
+    const slice = assemblePanelSlice({
+      effectiveMs: tickEffectiveMs,
       tickKind,
       barsBySecurity: tickBars,
-      tradableMask,
-      blackboard,
-    };
+      windowStore,
+    });
 
     const stepResult = await engine.step(slice);
     steps.push(stepResult);

@@ -1,0 +1,1539 @@
+import type { StrategyBar } from '@app/market-data';
+import { availabilityKey } from '@app/strategy';
+import { DecisionFlowAlphaPlugin } from '../adapter/decision-flow-alpha.plugin';
+import { TickBlackboard } from '../blackboard/tick-blackboard';
+import type {
+  BrokerExecutionMode,
+  BrokerFillRecord,
+  BrokerRejectionRecord,
+} from '../broker/broker.types';
+import {
+  assertValidSecurityCode,
+  type EngineTickKind,
+  type PanelSlice,
+  type PortfolioLedgerSnapshot,
+  type PositionExitPlugin,
+  type SecurityCode,
+} from '../contracts/types';
+import type {
+  DailyNavPointLi,
+  PortfolioStepResult,
+  RegisteredStrategyConfig,
+} from '../engine/engine.types';
+import {
+  BACKGROUND_TICK_PRIORITY,
+  DAILY_PERIOD_MINUTES,
+  DEFAULT_SERIES_WINDOW_BUDGET,
+} from '../engine/panel-slice.constants';
+import {
+  assemblePanelSlice,
+  BoundedSeriesWindowStore,
+  comparePanelBarEvents,
+  getTickPriority,
+  mapPeriodToTickKind,
+  seriesLookupKey,
+} from '../engine/panel-slice-shared';
+import { PortfolioEngine } from '../engine/portfolio-engine';
+import { InvalidPortfolioEngineConfigError } from '../portfolio-engine.errors';
+import {
+  ASHARE_AFTERNOON_CLOSE_MINUTE,
+  ASHARE_AFTERNOON_OPEN_MINUTE,
+  ASHARE_DAILY_AVAILABILITY_MINUTE,
+  ASHARE_MORNING_AVAILABILITY_MINUTE,
+  ASHARE_MORNING_CLOSE_MINUTE,
+  ASHARE_MORNING_OPEN_MINUTE,
+  CONFIG_FIELD_CONTEXT_PERIODS,
+  CONFIG_FIELD_CONTEXT_SECURITY_CODES,
+  CONFIG_FIELD_DECISION_PERIODS,
+  CONFIG_FIELD_EXIT_SURVEILLANCE_PERIODS,
+  CONFIG_FIELD_TRADABLE_SECURITY_CODES,
+  MINUTES_PER_DAY,
+  MS_PER_MINUTE,
+  REALTIME_BAR_STATUS_CLOSED,
+  REALTIME_BAR_STATUS_DISCARDED,
+  REALTIME_IDEMPOTENCY_SEPARATOR,
+  REALTIME_INGEST_STATUS_BUFFERED,
+  REALTIME_INGEST_STATUS_COMMITTED,
+  REALTIME_INGEST_STATUS_DUPLICATE,
+  REALTIME_INGEST_STATUS_IGNORED,
+  REALTIME_INGEST_STATUS_OUT_OF_ORDER,
+  SHANGHAI_UTC_OFFSET_MS,
+} from './realtime-portfolio.constants';
+import type {
+  RealtimeBarEvent,
+  RealtimeBarStatus,
+  RealtimeFlushResult,
+  RealtimeHydrationInput,
+  RealtimeHydrationSummary,
+  RealtimeIngestResult,
+  RealtimePortfolioRuntimeOptions,
+  RealtimeRuntimeStats,
+} from './realtime-portfolio.types';
+
+const EMPTY_STEPS: readonly PortfolioStepResult[] = Object.freeze([]);
+const EMPTY_FROZEN_BLACKBOARD = new TickBlackboard().freeze();
+
+interface EngineStreamSpec {
+  readonly lookupKey: string;
+  readonly securityCode: SecurityCode;
+  readonly period: number;
+  readonly tickKind: EngineTickKind;
+  readonly tickPriority: number;
+}
+
+interface BackgroundStreamSpec {
+  readonly lookupKey: string;
+  readonly securityCode: SecurityCode;
+  readonly period: number;
+  readonly isTradable: boolean;
+  readonly isExternalContext: boolean;
+}
+
+interface ClassifiedRealtimeBarEvent {
+  readonly rawEvent: RealtimeBarEvent;
+  readonly idempotencyKey: string;
+  readonly lookupKey: string;
+  readonly securityCode: SecurityCode;
+  readonly period: number;
+  readonly bar: StrategyBar;
+  readonly barTimeMs: number;
+  readonly effectiveMs: number;
+  readonly status: RealtimeBarStatus;
+  readonly isEngineTick: boolean;
+  readonly isTradable: boolean;
+  readonly tickKind?: EngineTickKind;
+  readonly tickPriority: number;
+}
+
+interface PendingEngineBucket {
+  readonly tickKind: EngineTickKind;
+  readonly tickPriority: number;
+  readonly entries: Map<string, ClassifiedRealtimeBarEvent>;
+}
+
+interface PendingTimeSlot {
+  readonly effectiveMs: number;
+  readonly backgroundEvents: Map<string, ClassifiedRealtimeBarEvent>;
+  readonly engineBuckets: Map<EngineTickKind, PendingEngineBucket>;
+}
+
+/**
+ * 构造实时 Bar 精确幂等去重键：`${securityCode}:${period}:${barTimestampMs}`。
+ */
+export function buildRealtimeBarIdempotencyKey(
+  securityCode: SecurityCode,
+  period: number,
+  barTimestampMs: number,
+): string {
+  return `${securityCode}${REALTIME_IDEMPOTENCY_SEPARATOR}${period}${REALTIME_IDEMPOTENCY_SEPARATOR}${barTimestampMs}`;
+}
+
+function getShanghaiWallMinute(effectiveMs: number): number {
+  const totalMinutes = Math.floor(
+    (effectiveMs + SHANGHAI_UTC_OFFSET_MS) / MS_PER_MINUTE,
+  );
+  return ((totalMinutes % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY;
+}
+
+/**
+ * 按 A 股连续交易时段与 `availabilityKey` 封存口径判断某周期是否在 `effectiveMs` 闭合。
+ */
+function isPeriodExpectedAtEffectiveMs(
+  period: number,
+  effectiveMs: number,
+): boolean {
+  const wallMinute = getShanghaiWallMinute(effectiveMs);
+  if (period === DAILY_PERIOD_MINUTES) {
+    return wallMinute === ASHARE_DAILY_AVAILABILITY_MINUTE;
+  }
+
+  const normalizedMinute =
+    wallMinute === ASHARE_MORNING_AVAILABILITY_MINUTE
+      ? ASHARE_MORNING_CLOSE_MINUTE
+      : wallMinute === ASHARE_DAILY_AVAILABILITY_MINUTE
+        ? ASHARE_AFTERNOON_CLOSE_MINUTE
+        : wallMinute;
+
+  if (
+    normalizedMinute > ASHARE_MORNING_OPEN_MINUTE &&
+    normalizedMinute <= ASHARE_MORNING_CLOSE_MINUTE
+  ) {
+    return (normalizedMinute - ASHARE_MORNING_OPEN_MINUTE) % period === 0;
+  }
+  if (
+    normalizedMinute > ASHARE_AFTERNOON_OPEN_MINUTE &&
+    normalizedMinute <= ASHARE_AFTERNOON_CLOSE_MINUTE
+  ) {
+    return (normalizedMinute - ASHARE_AFTERNOON_OPEN_MINUTE) % period === 0;
+  }
+  return false;
+}
+
+function normalizePositivePeriods(
+  periods: readonly number[] | undefined,
+  fieldName: string,
+  required: boolean,
+): readonly number[] {
+  if (periods === undefined) {
+    if (required) {
+      throw new InvalidPortfolioEngineConfigError(
+        `${fieldName} must be a non-empty array of positive safe integers`,
+      );
+    }
+    return Object.freeze([]);
+  }
+  if (!Array.isArray(periods) || (required && periods.length === 0)) {
+    throw new InvalidPortfolioEngineConfigError(
+      `${fieldName} must be a non-empty array of positive safe integers`,
+    );
+  }
+  const unique = new Set<number>();
+  for (let i = 0; i < periods.length; i += 1) {
+    const p = periods[i];
+    if (typeof p !== 'number' || !Number.isSafeInteger(p) || p <= 0) {
+      throw new InvalidPortfolioEngineConfigError(
+        `${fieldName}[${i}] must be a positive safe integer, got ${String(p)}`,
+      );
+    }
+    unique.add(p);
+  }
+  return Object.freeze([...unique].sort((a, b) => a - b));
+}
+
+function normalizeUniqueSecurityCodes(
+  codes: readonly SecurityCode[] | undefined,
+  fieldName: string,
+  required: boolean,
+): readonly SecurityCode[] {
+  if (codes === undefined) {
+    if (required) {
+      throw new InvalidPortfolioEngineConfigError(
+        `${fieldName} must be a non-empty array of valid security codes`,
+      );
+    }
+    return Object.freeze([]);
+  }
+  if (!Array.isArray(codes) || (required && codes.length === 0)) {
+    throw new InvalidPortfolioEngineConfigError(
+      `${fieldName} must be a non-empty array of valid security codes`,
+    );
+  }
+  const seen = new Set<SecurityCode>();
+  const out: SecurityCode[] = [];
+  for (const code of codes) {
+    assertValidSecurityCode(code);
+    if (!seen.has(code)) {
+      seen.add(code);
+      out.push(code);
+    }
+  }
+  return Object.freeze(out);
+}
+
+/**
+ * 实时组合运行时（`RealtimePortfolioRuntime`）与两段式无损重放水合内核：
+ *
+ * - 纯确定性、零挂钟依赖（不调用真实系统时钟）；
+ * - 强制锁定 `batchFastMode: false`，默认开启 `enableSkipTickFastPath: true`；
+ * - 复用 `panel-slice-shared` 同源排序器、有界滚动滑窗与 `PanelSlice` 组装器，与离线回测 0 厘等价；
+ * - 支持跨标的/跨周期正常并发横截面汇聚、精确幂等去重、单调高水位乱序守卫、超时 `flushUpTo` 推进与两段式无损水合 `hydrate()`。
+ */
+export class RealtimePortfolioRuntime {
+  readonly batchFastMode = false as const;
+  readonly enableSkipTickFastPath: boolean;
+  readonly executionMode: BrokerExecutionMode;
+  readonly tradableSecurityCodes: readonly SecurityCode[];
+  readonly contextSecurityCodes: readonly SecurityCode[];
+  readonly decisionPeriods: readonly number[];
+  readonly exitSurveillancePeriods: readonly number[];
+  readonly contextPeriods: readonly number[];
+
+  private readonly engine: PortfolioEngine;
+  private readonly strategies: readonly RegisteredStrategyConfig[];
+  private readonly windowStore = new BoundedSeriesWindowStore();
+  private readonly onPrewarmBar?: (
+    event: RealtimeBarEvent,
+  ) => void | Promise<void>;
+
+  private readonly tradableCodeSet: ReadonlySet<SecurityCode>;
+  private readonly decisionPeriodSet: ReadonlySet<number>;
+  private readonly engineStreamByKey = new Map<string, EngineStreamSpec>();
+  private readonly engineStreamsByTickKind = new Map<
+    EngineTickKind,
+    readonly EngineStreamSpec[]
+  >();
+  private readonly orderedEngineTickKinds: readonly EngineTickKind[];
+  private readonly backgroundStreamByKey = new Map<
+    string,
+    BackgroundStreamSpec
+  >();
+  private readonly backgroundStreamsByPeriod = new Map<
+    number,
+    readonly BackgroundStreamSpec[]
+  >();
+
+  private readonly processedIdempotencyKeys = new Set<string>();
+  private readonly pendingByEffectiveMs = new Map<number, PendingTimeSlot>();
+
+  private hydrated = false;
+  private hydrating = false;
+  private hasConsumedRealtimeEvent = false;
+  private prewarmBoundaryEffectiveMs: number | null = null;
+  private lastPrewarmEffectiveMs: number | null = null;
+  private lastCommittedEffectiveMs: number | null = null;
+  private lastCommittedTickPriority: number | null = null;
+
+  private ingestedCount = 0;
+  private prewarmEventCount = 0;
+  private activeHydrationEventCount = 0;
+  private committedBucketCount = 0;
+  private stepCount = 0;
+  private duplicateCount = 0;
+  private outOfOrderCount = 0;
+  private ignoredCount = 0;
+
+  constructor(options: RealtimePortfolioRuntimeOptions) {
+    if (!options || typeof options !== 'object') {
+      throw new InvalidPortfolioEngineConfigError(
+        'RealtimePortfolioRuntime options must be a non-null object',
+      );
+    }
+    if (options.batchFastMode === true) {
+      throw new InvalidPortfolioEngineConfigError(
+        'RealtimePortfolioRuntime forbids batchFastMode=true; batchFastMode is locked to false in realtime mode',
+      );
+    }
+
+    this.tradableSecurityCodes = normalizeUniqueSecurityCodes(
+      options.tradableSecurityCodes,
+      CONFIG_FIELD_TRADABLE_SECURITY_CODES,
+      true,
+    );
+    this.tradableCodeSet = new Set(this.tradableSecurityCodes);
+
+    this.contextSecurityCodes = normalizeUniqueSecurityCodes(
+      options.contextSecurityCodes,
+      CONFIG_FIELD_CONTEXT_SECURITY_CODES,
+      false,
+    );
+    for (const ctxCode of this.contextSecurityCodes) {
+      if (this.tradableCodeSet.has(ctxCode)) {
+        throw new InvalidPortfolioEngineConfigError(
+          `contextSecurityCodes must not overlap tradableSecurityCodes: ${ctxCode}`,
+        );
+      }
+    }
+
+    this.decisionPeriods = normalizePositivePeriods(
+      options.decisionPeriods,
+      CONFIG_FIELD_DECISION_PERIODS,
+      true,
+    );
+    this.decisionPeriodSet = new Set(this.decisionPeriods);
+    this.exitSurveillancePeriods = normalizePositivePeriods(
+      options.exitSurveillancePeriods,
+      CONFIG_FIELD_EXIT_SURVEILLANCE_PERIODS,
+      false,
+    );
+    this.contextPeriods = normalizePositivePeriods(
+      options.contextPeriods,
+      CONFIG_FIELD_CONTEXT_PERIODS,
+      false,
+    );
+    this.onPrewarmBar = options.onPrewarmBar;
+
+    const sharedExitPlugins: PositionExitPlugin[] = [];
+    for (const plugin of options.exitPlugins ?? []) {
+      if (!sharedExitPlugins.includes(plugin)) {
+        sharedExitPlugins.push(plugin);
+      }
+    }
+    if (
+      options.positionExitPlugin !== undefined &&
+      !sharedExitPlugins.includes(options.positionExitPlugin)
+    ) {
+      sharedExitPlugins.push(options.positionExitPlugin);
+    }
+
+    const normalizedStrategies: RegisteredStrategyConfig[] = (
+      options.strategies ?? []
+    ).map((cfg) => {
+      if (!cfg || typeof cfg !== 'object') {
+        return cfg;
+      }
+      const mergedExits: PositionExitPlugin[] = [...(cfg.exitPlugins ?? [])];
+      for (const plugin of sharedExitPlugins) {
+        if (!mergedExits.includes(plugin)) {
+          mergedExits.push(plugin);
+        }
+      }
+      const resolvedLockoutRule =
+        cfg.exitLockoutRule ?? options.exitLockoutRule;
+      return {
+        ...cfg,
+        ...(mergedExits.length > 0 ? { exitPlugins: mergedExits } : {}),
+        ...(resolvedLockoutRule !== undefined
+          ? { exitLockoutRule: resolvedLockoutRule }
+          : {}),
+      };
+    });
+    this.strategies = Object.freeze(normalizedStrategies);
+
+    this.enableSkipTickFastPath = options.enableSkipTickFastPath !== false;
+    this.engine = new PortfolioEngine({
+      strategies: this.strategies,
+      ...(options.ledger !== undefined ? { ledger: options.ledger } : {}),
+      ...(options.ledgerOptions !== undefined
+        ? { ledgerOptions: options.ledgerOptions }
+        : {}),
+      ...(options.contextEvaluators !== undefined
+        ? { contextEvaluators: options.contextEvaluators }
+        : {}),
+      ...(options.lockoutRegistry !== undefined
+        ? { lockoutRegistry: options.lockoutRegistry }
+        : {}),
+      ...(options.arbiter !== undefined ? { arbiter: options.arbiter } : {}),
+      ...(options.arbiterOptions !== undefined
+        ? { arbiterOptions: options.arbiterOptions }
+        : {}),
+      ...(options.exitStateStore !== undefined
+        ? { exitStateStore: options.exitStateStore }
+        : {}),
+      ...(options.rebalancer !== undefined
+        ? { rebalancer: options.rebalancer }
+        : {}),
+      ...(options.broker !== undefined ? { broker: options.broker } : {}),
+      ...(options.brokerOptions !== undefined
+        ? { brokerOptions: options.brokerOptions }
+        : {}),
+      ...(options.executionMode !== undefined
+        ? { executionMode: options.executionMode }
+        : {}),
+      enableSkipTickFastPath: this.enableSkipTickFastPath,
+      batchFastMode: false,
+    });
+    this.executionMode = this.engine.executionMode;
+
+    const resolveBudget = (code: SecurityCode, period: number): number => {
+      const exact = options.windowBudgetBySecurityAndPeriod?.get(
+        seriesLookupKey(code, period),
+      );
+      if (exact !== undefined && Number.isFinite(exact) && exact >= 1) {
+        return Math.trunc(exact);
+      }
+      const byPeriod = options.windowBudgets?.[period];
+      if (
+        byPeriod !== undefined &&
+        Number.isFinite(byPeriod) &&
+        byPeriod >= 1
+      ) {
+        return Math.trunc(byPeriod);
+      }
+      return DEFAULT_SERIES_WINDOW_BUDGET;
+    };
+
+    // 1. 注册引擎步进流（decisionPeriods ∪ exitSurveillancePeriods）
+    const enginePeriodSet = new Set<number>([
+      ...this.decisionPeriods,
+      ...this.exitSurveillancePeriods,
+    ]);
+    const sortedEnginePeriods = [...enginePeriodSet].sort((a, b) => a - b);
+    const streamsByTickBuilder = new Map<EngineTickKind, EngineStreamSpec[]>();
+
+    for (const period of sortedEnginePeriods) {
+      const tickKind = mapPeriodToTickKind(period);
+      const tickPriority = getTickPriority(tickKind);
+      const expectedCodes = this.resolveExpectedTradableCodesForPeriod(
+        period,
+        tickKind,
+        options.expectedTradableCodesByPeriod,
+      );
+
+      let list = streamsByTickBuilder.get(tickKind);
+      if (!list) {
+        list = [];
+        streamsByTickBuilder.set(tickKind, list);
+      }
+
+      for (const code of expectedCodes) {
+        const lookupKey = this.windowStore.registerWindow({
+          securityCode: code,
+          period,
+          budget: resolveBudget(code, period),
+        });
+        const spec: EngineStreamSpec = Object.freeze({
+          lookupKey,
+          securityCode: code,
+          period,
+          tickKind,
+          tickPriority,
+        });
+        this.engineStreamByKey.set(lookupKey, spec);
+        list.push(spec);
+      }
+    }
+
+    for (const [tickKind, list] of streamsByTickBuilder) {
+      this.engineStreamsByTickKind.set(tickKind, Object.freeze(list));
+    }
+    this.orderedEngineTickKinds = Object.freeze(
+      [...this.engineStreamsByTickKind.keys()].sort(
+        (a, b) => getTickPriority(a) - getTickPriority(b),
+      ),
+    );
+
+    // 2. 注册背景板 / 纯外部上下文流（仅更新滑窗，绝不进入 tradableMask 或生成交易指令）
+    const bgByPeriodBuilder = new Map<number, BackgroundStreamSpec[]>();
+    const registerBackgroundStream = (
+      code: SecurityCode,
+      period: number,
+      budget: number,
+      exposeGlobally: boolean,
+      isExternalContext: boolean,
+    ): void => {
+      const lookupKey = this.windowStore.registerWindow({
+        securityCode: code,
+        period,
+        budget,
+        exposeGlobally,
+      });
+      if (this.engineStreamByKey.has(lookupKey)) {
+        return;
+      }
+      if (this.backgroundStreamByKey.has(lookupKey)) {
+        return;
+      }
+      const spec: BackgroundStreamSpec = Object.freeze({
+        lookupKey,
+        securityCode: code,
+        period,
+        isTradable: this.tradableCodeSet.has(code),
+        isExternalContext,
+      });
+      this.backgroundStreamByKey.set(lookupKey, spec);
+      let list = bgByPeriodBuilder.get(period);
+      if (!list) {
+        list = [];
+        bgByPeriodBuilder.set(period, list);
+      }
+      list.push(spec);
+    };
+
+    const explicitExternalCodes = new Set<SecurityCode>();
+    for (const target of options.externalContextTargets ?? []) {
+      assertValidSecurityCode(target.securityCode);
+      if (!Number.isSafeInteger(target.period) || target.period <= 0) {
+        throw new InvalidPortfolioEngineConfigError(
+          `externalContextTargets period must be a positive safe integer, got ${String(target.period)}`,
+        );
+      }
+      explicitExternalCodes.add(target.securityCode);
+      const budget =
+        target.windowBudget !== undefined &&
+        Number.isFinite(target.windowBudget) &&
+        target.windowBudget >= 1
+          ? Math.trunc(target.windowBudget)
+          : resolveBudget(target.securityCode, target.period);
+      registerBackgroundStream(
+        target.securityCode,
+        target.period,
+        budget,
+        true,
+        true,
+      );
+    }
+
+    const defaultContextPeriods =
+      this.contextPeriods.length > 0
+        ? this.contextPeriods
+        : this.decisionPeriods;
+    for (const ctxCode of this.contextSecurityCodes) {
+      if (explicitExternalCodes.has(ctxCode)) {
+        continue;
+      }
+      for (const period of defaultContextPeriods) {
+        registerBackgroundStream(
+          ctxCode,
+          period,
+          resolveBudget(ctxCode, period),
+          true,
+          true,
+        );
+      }
+    }
+
+    for (const period of this.contextPeriods) {
+      for (const tradableCode of this.tradableSecurityCodes) {
+        registerBackgroundStream(
+          tradableCode,
+          period,
+          resolveBudget(tradableCode, period),
+          false,
+          false,
+        );
+      }
+    }
+
+    for (const [period, list] of bgByPeriodBuilder) {
+      this.backgroundStreamsByPeriod.set(period, Object.freeze(list));
+    }
+  }
+
+  /**
+   * 两段式无损重放水合：
+   * - 仅允许在首次实时事件消费前调用一次（重复调用或实时消费后调用显式抛错）；
+   * - `effectiveMs < activeFromEffectiveMs`：仅填充有界滑窗、同步券商前收基准、触发 `onPrewarmBar` 与有状态 Alpha 静默预热，严禁 `engine.step()`；
+   * - `effectiveMs >= activeFromEffectiveMs`（省略时全量活跃）：严格按同源顺序驱动 `engine.step()` 完整重建账本、止损、冷却锁与挂单状态。
+   */
+  async hydrate(
+    input: RealtimeHydrationInput,
+  ): Promise<RealtimeHydrationSummary> {
+    if (this.hydrated || this.hydrating) {
+      throw new InvalidPortfolioEngineConfigError(
+        'RealtimePortfolioRuntime.hydrate() can only be called once',
+      );
+    }
+    if (this.hasConsumedRealtimeEvent) {
+      throw new InvalidPortfolioEngineConfigError(
+        'RealtimePortfolioRuntime.hydrate() cannot be called after realtime ingestion has started',
+      );
+    }
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      typeof input.events?.[Symbol.iterator] !== 'function'
+    ) {
+      throw new InvalidPortfolioEngineConfigError(
+        'RealtimeHydrationInput.events must be an Iterable<RealtimeBarEvent>',
+      );
+    }
+    if (
+      input.activeFromEffectiveMs !== undefined &&
+      (typeof input.activeFromEffectiveMs !== 'number' ||
+        !Number.isFinite(input.activeFromEffectiveMs))
+    ) {
+      throw new InvalidPortfolioEngineConfigError(
+        `activeFromEffectiveMs must be a finite number, got ${String(input.activeFromEffectiveMs)}`,
+      );
+    }
+
+    this.hydrating = true;
+    try {
+      const classifiedEvents: ClassifiedRealtimeBarEvent[] = [];
+      const seenInHydration = new Set<string>();
+
+      for (const rawEvent of input.events) {
+        const classified = this.validateAndClassifyEvent(rawEvent);
+        if (classified === null) {
+          this.ignoredCount += 1;
+          continue;
+        }
+        if (seenInHydration.has(classified.idempotencyKey)) {
+          this.duplicateCount += 1;
+          continue;
+        }
+        seenInHydration.add(classified.idempotencyKey);
+        classifiedEvents.push(classified);
+      }
+
+      classifiedEvents.sort(comparePanelBarEvents);
+
+      const activeFrom = input.activeFromEffectiveMs;
+      const prewarmEvents: ClassifiedRealtimeBarEvent[] = [];
+      const activeEvents: ClassifiedRealtimeBarEvent[] = [];
+
+      for (const ev of classifiedEvents) {
+        if (activeFrom !== undefined && ev.effectiveMs < activeFrom) {
+          prewarmEvents.push(ev);
+        } else {
+          activeEvents.push(ev);
+        }
+      }
+
+      if (activeFrom !== undefined) {
+        this.prewarmBoundaryEffectiveMs = activeFrom;
+      }
+
+      let prewarmCount = 0;
+      const prewarmedDecisionKeys = new Set<string>();
+
+      for (const ev of prewarmEvents) {
+        this.processedIdempotencyKeys.add(ev.idempotencyKey);
+        prewarmCount += 1;
+        this.prewarmEventCount += 1;
+        this.lastPrewarmEffectiveMs = ev.effectiveMs;
+
+        if (ev.status !== REALTIME_BAR_STATUS_DISCARDED) {
+          const pushed = this.windowStore.pushBarByKey(ev.lookupKey, ev.bar);
+          if (pushed) {
+            if (ev.isTradable && this.decisionPeriodSet.has(ev.period)) {
+              prewarmedDecisionKeys.add(ev.lookupKey);
+            }
+            if (
+              ev.isTradable &&
+              (ev.period === DAILY_PERIOD_MINUTES ||
+                this.decisionPeriodSet.has(ev.period))
+            ) {
+              this.observePrewarmBarOnBroker(ev);
+            }
+          }
+          if (this.onPrewarmBar !== undefined) {
+            await this.onPrewarmBar(ev.rawEvent);
+          }
+        }
+      }
+
+      if (prewarmedDecisionKeys.size > 0) {
+        await this.runSilentPrewarmForDecisionFlowPlugins(
+          prewarmedDecisionKeys,
+        );
+      }
+
+      let activeCount = 0;
+      let hydrationSteps = 0;
+      let cursor = 0;
+
+      while (cursor < activeEvents.length) {
+        const cur = activeEvents[cursor];
+        if (!cur.isEngineTick) {
+          const bgEffectiveMs = cur.effectiveMs;
+          while (
+            cursor < activeEvents.length &&
+            activeEvents[cursor].effectiveMs === bgEffectiveMs &&
+            !activeEvents[cursor].isEngineTick
+          ) {
+            const item = activeEvents[cursor];
+            cursor += 1;
+            this.processedIdempotencyKeys.add(item.idempotencyKey);
+            activeCount += 1;
+            this.activeHydrationEventCount += 1;
+            if (item.status !== REALTIME_BAR_STATUS_DISCARDED) {
+              this.windowStore.pushBarByKey(item.lookupKey, item.bar);
+            }
+          }
+          this.committedBucketCount += 1;
+          this.advanceWatermark(bgEffectiveMs, BACKGROUND_TICK_PRIORITY);
+          continue;
+        }
+
+        const tickEffectiveMs = cur.effectiveMs;
+        const tickKind = cur.tickKind!;
+        const tickPriority = cur.tickPriority;
+        const tickBars = new Map<SecurityCode, StrategyBar>();
+
+        while (
+          cursor < activeEvents.length &&
+          activeEvents[cursor].effectiveMs === tickEffectiveMs &&
+          activeEvents[cursor].tickKind === tickKind
+        ) {
+          const item = activeEvents[cursor];
+          cursor += 1;
+          this.processedIdempotencyKeys.add(item.idempotencyKey);
+          activeCount += 1;
+          this.activeHydrationEventCount += 1;
+          if (item.status !== REALTIME_BAR_STATUS_DISCARDED) {
+            this.windowStore.pushBarByKey(item.lookupKey, item.bar);
+            tickBars.set(item.securityCode, item.bar);
+          }
+        }
+
+        if (tickBars.size > 0) {
+          const slice = assemblePanelSlice({
+            effectiveMs: tickEffectiveMs,
+            tickKind,
+            barsBySecurity: tickBars,
+            windowStore: this.windowStore,
+          });
+          await this.engine.step(slice);
+          hydrationSteps += 1;
+          this.stepCount += 1;
+        }
+
+        this.committedBucketCount += 1;
+        this.advanceWatermark(tickEffectiveMs, tickPriority);
+      }
+
+      this.hydrated = true;
+
+      return Object.freeze({
+        prewarmEventCount: prewarmCount,
+        activeEventCount: activeCount,
+        stepCount: hydrationSteps,
+        lastCommittedEffectiveMs: this.lastCommittedEffectiveMs,
+        fillCount: this.engine.getFills().length,
+        ledgerSnapshot: this.getLedgerSnapshot(),
+        activeLockoutCount: this.engine.lockoutRegistry.getActiveLocks().length,
+        hasPendingNextBarBatch: this.engine.hasPendingNextBarBatch(),
+      });
+    } finally {
+      this.hydrating = false;
+    }
+  }
+
+  /**
+   * 增量喂入单根实时 Bar 事件：
+   * 1. 先检查精确幂等键 `${securityCode}:${period}:${barTimestampMs}`；
+   * 2. 再检查已提交高水位与预热边界乱序守卫；
+   * 3. 合规事件入缓冲池，若满足横截面凑齐且无更早/同刻更高优未释放桶则立即按严格顺序释放。
+   */
+  async ingestBar(event: RealtimeBarEvent): Promise<RealtimeIngestResult> {
+    this.hasConsumedRealtimeEvent = true;
+
+    const classified = this.validateAndClassifyEvent(event);
+    if (classified === null) {
+      const fallbackKey = buildRealtimeBarIdempotencyKey(
+        event.securityCode,
+        event.period,
+        event.barTimestampMs,
+      );
+      this.ignoredCount += 1;
+      return Object.freeze({
+        status: REALTIME_INGEST_STATUS_IGNORED,
+        idempotencyKey: fallbackKey,
+        steps: EMPTY_STEPS,
+        reason: `Unregistered stream (${event.securityCode}, period=${event.period})`,
+      });
+    }
+
+    if (this.processedIdempotencyKeys.has(classified.idempotencyKey)) {
+      this.duplicateCount += 1;
+      return Object.freeze({
+        status: REALTIME_INGEST_STATUS_DUPLICATE,
+        idempotencyKey: classified.idempotencyKey,
+        steps: EMPTY_STEPS,
+      });
+    }
+
+    const outOfOrderReason = this.checkOutOfOrderReason(
+      classified.effectiveMs,
+      classified.tickPriority,
+    );
+    if (outOfOrderReason !== null) {
+      this.outOfOrderCount += 1;
+      return Object.freeze({
+        status: REALTIME_INGEST_STATUS_OUT_OF_ORDER,
+        idempotencyKey: classified.idempotencyKey,
+        steps: EMPTY_STEPS,
+        reason: outOfOrderReason,
+      });
+    }
+
+    this.processedIdempotencyKeys.add(classified.idempotencyKey);
+    this.ingestedCount += 1;
+    this.bufferClassifiedEvent(classified);
+
+    const drained = await this.drainReadyBuckets();
+    if (drained.committedBucketCount > 0) {
+      return Object.freeze({
+        status: REALTIME_INGEST_STATUS_COMMITTED,
+        idempotencyKey: classified.idempotencyKey,
+        steps:
+          drained.steps.length === 0
+            ? EMPTY_STEPS
+            : Object.freeze(drained.steps),
+        committedBucketCount: drained.committedBucketCount,
+      });
+    }
+
+    return Object.freeze({
+      status: REALTIME_INGEST_STATUS_BUFFERED,
+      idempotencyKey: classified.idempotencyKey,
+      steps: EMPTY_STEPS,
+      committedBucketCount: 0,
+    });
+  }
+
+  /**
+   * 显式超时/水位强制推进：按严格顺序释放全部 `effectiveMs <= targetEffectiveMs` 的未凑齐桶，
+   * 随后自动排空因早刻阻塞解除而现已完全凑齐的后续桶。
+   */
+  async flushUpTo(effectiveMs: number): Promise<RealtimeFlushResult> {
+    if (typeof effectiveMs !== 'number' || !Number.isFinite(effectiveMs)) {
+      throw new InvalidPortfolioEngineConfigError(
+        `flushUpTo effectiveMs must be a finite number, got ${String(effectiveMs)}`,
+      );
+    }
+    this.hasConsumedRealtimeEvent = true;
+
+    const steps: PortfolioStepResult[] = [];
+    let flushedBucketCount = 0;
+
+    const targetTimestamps = [...this.pendingByEffectiveMs.keys()]
+      .filter((ts) => ts <= effectiveMs)
+      .sort((a, b) => a - b);
+
+    for (const ts of targetTimestamps) {
+      const slot = this.pendingByEffectiveMs.get(ts);
+      if (slot === undefined) {
+        continue;
+      }
+      const slotOutcome = await this.forceFlushSlot(slot);
+      flushedBucketCount += slotOutcome.committedBucketCount;
+      steps.push(...slotOutcome.steps);
+      this.pendingByEffectiveMs.delete(ts);
+    }
+
+    const subsequent = await this.drainReadyBuckets();
+    flushedBucketCount += subsequent.committedBucketCount;
+    steps.push(...subsequent.steps);
+
+    return Object.freeze({
+      flushedBucketCount,
+      steps: steps.length === 0 ? EMPTY_STEPS : Object.freeze(steps),
+      lastCommittedEffectiveMs: this.lastCommittedEffectiveMs,
+    });
+  }
+
+  /**
+   * 强制排空全部挂起缓冲区（按 `effectiveMs ASC -> 背景窗口 Bar -> BAR_CLOSE_5M -> BAR_CLOSE_30M -> MARKET_CLOSE_1500`）。
+   */
+  async flushPending(): Promise<RealtimeFlushResult> {
+    this.hasConsumedRealtimeEvent = true;
+
+    if (this.pendingByEffectiveMs.size === 0) {
+      return Object.freeze({
+        flushedBucketCount: 0,
+        steps: EMPTY_STEPS,
+        lastCommittedEffectiveMs: this.lastCommittedEffectiveMs,
+      });
+    }
+
+    let maxPendingMs = Number.NEGATIVE_INFINITY;
+    for (const ts of this.pendingByEffectiveMs.keys()) {
+      if (ts > maxPendingMs) {
+        maxPendingMs = ts;
+      }
+    }
+    return this.flushUpTo(maxPendingMs);
+  }
+
+  getLedgerSnapshot(): PortfolioLedgerSnapshot {
+    if (this.lastCommittedEffectiveMs !== null) {
+      return this.engine.ledger.snapshot(
+        new Date(this.lastCommittedEffectiveMs),
+      );
+    }
+    return this.engine.ledger.snapshot();
+  }
+
+  getRuntimeStats(): RealtimeRuntimeStats {
+    let pendingBucketCount = 0;
+    let pendingEventCount = 0;
+    for (const slot of this.pendingByEffectiveMs.values()) {
+      if (slot.backgroundEvents.size > 0) {
+        pendingBucketCount += 1;
+        pendingEventCount += slot.backgroundEvents.size;
+      }
+      for (const bucket of slot.engineBuckets.values()) {
+        if (bucket.entries.size > 0) {
+          pendingBucketCount += 1;
+          pendingEventCount += bucket.entries.size;
+        }
+      }
+    }
+
+    return Object.freeze({
+      hydrated: this.hydrated,
+      ingestedCount: this.ingestedCount,
+      prewarmEventCount: this.prewarmEventCount,
+      activeHydrationEventCount: this.activeHydrationEventCount,
+      committedBucketCount: this.committedBucketCount,
+      stepCount: this.stepCount,
+      duplicateCount: this.duplicateCount,
+      outOfOrderCount: this.outOfOrderCount,
+      ignoredCount: this.ignoredCount,
+      pendingBucketCount,
+      pendingEventCount,
+      lastCommittedEffectiveMs: this.lastCommittedEffectiveMs,
+      lastCommittedTickPriority: this.lastCommittedTickPriority,
+      activeLockoutCount: this.engine.lockoutRegistry.getActiveLocks().length,
+      hasPendingNextBarBatch: this.engine.hasPendingNextBarBatch(),
+      deferredSellCount: this.engine.broker.getDeferredSellOrders().length,
+      skippedTickCount: this.engine.getSkippedTickCount(),
+    });
+  }
+
+  getAllFills(): readonly BrokerFillRecord[] {
+    return this.engine.getFills();
+  }
+
+  getAllRejections(): readonly BrokerRejectionRecord[] {
+    return this.engine.getRejections();
+  }
+
+  getDailyNav(): readonly DailyNavPointLi[] {
+    return this.engine.getDailyNavSeries();
+  }
+
+  private resolveExpectedTradableCodesForPeriod(
+    period: number,
+    tickKind: EngineTickKind,
+    explicitByPeriod:
+      | Readonly<Record<number, readonly SecurityCode[]>>
+      | undefined,
+  ): readonly SecurityCode[] {
+    const explicit = explicitByPeriod?.[period];
+    if (explicit !== undefined) {
+      const normalized = normalizeUniqueSecurityCodes(
+        explicit,
+        `expectedTradableCodesByPeriod[${period}]`,
+        true,
+      );
+      for (const code of normalized) {
+        if (!this.tradableCodeSet.has(code)) {
+          throw new InvalidPortfolioEngineConfigError(
+            `expectedTradableCodesByPeriod[${period}] contains non-tradable securityCode: ${code}`,
+          );
+        }
+      }
+      return normalized;
+    }
+
+    const derived = new Set<SecurityCode>();
+    for (const cfg of this.strategies) {
+      const subscribed =
+        cfg.schedule.decisionTicks.includes(tickKind) ||
+        cfg.schedule.exitTicks.includes(tickKind);
+      if (!subscribed) {
+        continue;
+      }
+      if (cfg.universeCodes === undefined) {
+        for (const code of this.tradableSecurityCodes) {
+          derived.add(code);
+        }
+      } else {
+        for (const code of cfg.universeCodes) {
+          if (this.tradableCodeSet.has(code)) {
+            derived.add(code);
+          }
+        }
+      }
+    }
+
+    if (derived.size === 0) {
+      return this.tradableSecurityCodes;
+    }
+    return Object.freeze(
+      this.tradableSecurityCodes.filter((code) => derived.has(code)),
+    );
+  }
+
+  private validateAndClassifyEvent(
+    event: RealtimeBarEvent,
+  ): ClassifiedRealtimeBarEvent | null {
+    if (!event || typeof event !== 'object') {
+      throw new InvalidPortfolioEngineConfigError(
+        'RealtimeBarEvent must be a non-null object',
+      );
+    }
+    assertValidSecurityCode(event.securityCode);
+    if (
+      typeof event.period !== 'number' ||
+      !Number.isSafeInteger(event.period) ||
+      event.period <= 0
+    ) {
+      throw new InvalidPortfolioEngineConfigError(
+        `RealtimeBarEvent.period must be a positive safe integer, got ${String(event.period)}`,
+      );
+    }
+    if (
+      typeof event.barTimestampMs !== 'number' ||
+      !Number.isFinite(event.barTimestampMs)
+    ) {
+      throw new InvalidPortfolioEngineConfigError(
+        `RealtimeBarEvent.barTimestampMs must be a finite number, got ${String(event.barTimestampMs)}`,
+      );
+    }
+    if (
+      typeof event.effectiveMs !== 'number' ||
+      !Number.isFinite(event.effectiveMs)
+    ) {
+      throw new InvalidPortfolioEngineConfigError(
+        `RealtimeBarEvent.effectiveMs must be a finite number, got ${String(event.effectiveMs)}`,
+      );
+    }
+
+    const status: RealtimeBarStatus =
+      event.status ?? REALTIME_BAR_STATUS_CLOSED;
+    if (
+      status !== REALTIME_BAR_STATUS_CLOSED &&
+      status !== REALTIME_BAR_STATUS_DISCARDED
+    ) {
+      throw new InvalidPortfolioEngineConfigError(
+        `Unsupported RealtimeBarEvent.status: ${String(status)}`,
+      );
+    }
+
+    if (status === REALTIME_BAR_STATUS_CLOSED) {
+      if (!event.bar || typeof event.bar !== 'object') {
+        throw new InvalidPortfolioEngineConfigError(
+          'RealtimeBarEvent.bar must be a non-null StrategyBar when status is closed',
+        );
+      }
+      if (event.bar.securityCode !== event.securityCode) {
+        throw new InvalidPortfolioEngineConfigError(
+          `RealtimeBarEvent.bar.securityCode (${event.bar.securityCode}) must match event.securityCode (${event.securityCode})`,
+        );
+      }
+      if (
+        !(event.bar.timestamp instanceof Date) ||
+        Number.isNaN(event.bar.timestamp.getTime())
+      ) {
+        throw new InvalidPortfolioEngineConfigError(
+          'RealtimeBarEvent.bar.timestamp must be a valid Date',
+        );
+      }
+    }
+
+    const lookupKey = seriesLookupKey(event.securityCode, event.period);
+    const idempotencyKey = buildRealtimeBarIdempotencyKey(
+      event.securityCode,
+      event.period,
+      event.barTimestampMs,
+    );
+
+    const engineSpec = this.engineStreamByKey.get(lookupKey);
+    if (engineSpec !== undefined) {
+      return {
+        rawEvent: event,
+        idempotencyKey,
+        lookupKey,
+        securityCode: event.securityCode,
+        period: event.period,
+        bar: event.bar,
+        barTimeMs: event.barTimestampMs,
+        effectiveMs: event.effectiveMs,
+        status,
+        isEngineTick: true,
+        isTradable: true,
+        tickKind: engineSpec.tickKind,
+        tickPriority: engineSpec.tickPriority,
+      };
+    }
+
+    const bgSpec = this.backgroundStreamByKey.get(lookupKey);
+    if (bgSpec !== undefined) {
+      return {
+        rawEvent: event,
+        idempotencyKey,
+        lookupKey,
+        securityCode: event.securityCode,
+        period: event.period,
+        bar: event.bar,
+        barTimeMs: event.barTimestampMs,
+        effectiveMs: event.effectiveMs,
+        status,
+        isEngineTick: false,
+        isTradable: bgSpec.isTradable,
+        tickPriority: BACKGROUND_TICK_PRIORITY,
+      };
+    }
+
+    return null;
+  }
+
+  private checkOutOfOrderReason(
+    effectiveMs: number,
+    tickPriority: number,
+  ): string | null {
+    if (
+      this.prewarmBoundaryEffectiveMs !== null &&
+      effectiveMs < this.prewarmBoundaryEffectiveMs
+    ) {
+      return `effectiveMs (${effectiveMs}) precedes active hydration boundary (${this.prewarmBoundaryEffectiveMs})`;
+    }
+    if (
+      this.lastPrewarmEffectiveMs !== null &&
+      effectiveMs <= this.lastPrewarmEffectiveMs
+    ) {
+      return `effectiveMs (${effectiveMs}) does not advance past prewarm watermark (${this.lastPrewarmEffectiveMs})`;
+    }
+    if (this.lastCommittedEffectiveMs !== null) {
+      if (effectiveMs < this.lastCommittedEffectiveMs) {
+        return `effectiveMs (${effectiveMs}) precedes committed watermark (${this.lastCommittedEffectiveMs})`;
+      }
+      if (
+        effectiveMs === this.lastCommittedEffectiveMs &&
+        this.lastCommittedTickPriority !== null &&
+        tickPriority <= this.lastCommittedTickPriority
+      ) {
+        return `tickPriority (${tickPriority}) at effectiveMs (${effectiveMs}) <= committed tickPriority (${this.lastCommittedTickPriority})`;
+      }
+    }
+    return null;
+  }
+
+  private isPhaseCommitted(effectiveMs: number, tickPriority: number): boolean {
+    if (this.lastCommittedEffectiveMs === null) {
+      return false;
+    }
+    if (effectiveMs < this.lastCommittedEffectiveMs) {
+      return true;
+    }
+    if (
+      effectiveMs === this.lastCommittedEffectiveMs &&
+      this.lastCommittedTickPriority !== null &&
+      tickPriority <= this.lastCommittedTickPriority
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private advanceWatermark(effectiveMs: number, tickPriority: number): void {
+    if (
+      this.lastCommittedEffectiveMs === null ||
+      effectiveMs > this.lastCommittedEffectiveMs
+    ) {
+      this.lastCommittedEffectiveMs = effectiveMs;
+      this.lastCommittedTickPriority = tickPriority;
+      return;
+    }
+    if (
+      effectiveMs === this.lastCommittedEffectiveMs &&
+      (this.lastCommittedTickPriority === null ||
+        tickPriority > this.lastCommittedTickPriority)
+    ) {
+      this.lastCommittedTickPriority = tickPriority;
+    }
+  }
+
+  private bufferClassifiedEvent(ev: ClassifiedRealtimeBarEvent): void {
+    let slot = this.pendingByEffectiveMs.get(ev.effectiveMs);
+    if (slot === undefined) {
+      slot = {
+        effectiveMs: ev.effectiveMs,
+        backgroundEvents: new Map<string, ClassifiedRealtimeBarEvent>(),
+        engineBuckets: new Map<EngineTickKind, PendingEngineBucket>(),
+      };
+      this.pendingByEffectiveMs.set(ev.effectiveMs, slot);
+    }
+
+    if (!ev.isEngineTick) {
+      slot.backgroundEvents.set(ev.lookupKey, ev);
+      return;
+    }
+
+    const tickKind = ev.tickKind!;
+    let bucket = slot.engineBuckets.get(tickKind);
+    if (bucket === undefined) {
+      bucket = {
+        tickKind,
+        tickPriority: ev.tickPriority,
+        entries: new Map<string, ClassifiedRealtimeBarEvent>(),
+      };
+      slot.engineBuckets.set(tickKind, bucket);
+    }
+    bucket.entries.set(ev.lookupKey, ev);
+  }
+
+  private collectExpectedBackgroundKeysAt(
+    effectiveMs: number,
+    slot: PendingTimeSlot,
+  ): ReadonlySet<string> {
+    const presentPeriods = new Set<number>();
+    for (const ev of slot.backgroundEvents.values()) {
+      presentPeriods.add(ev.period);
+    }
+
+    const expected = new Set<string>();
+    for (const [period, specs] of this.backgroundStreamsByPeriod) {
+      if (
+        presentPeriods.has(period) ||
+        isPeriodExpectedAtEffectiveMs(period, effectiveMs)
+      ) {
+        for (const spec of specs) {
+          expected.add(spec.lookupKey);
+        }
+      }
+    }
+    return expected;
+  }
+
+  private collectExpectedEngineKeysForTickAt(
+    tickKind: EngineTickKind,
+    effectiveMs: number,
+    bucket: PendingEngineBucket | undefined,
+  ): ReadonlySet<string> {
+    const specs = this.engineStreamsByTickKind.get(tickKind);
+    if (specs === undefined || specs.length === 0) {
+      return new Set<string>();
+    }
+
+    const presentPeriods = new Set<number>();
+    if (bucket !== undefined) {
+      for (const ev of bucket.entries.values()) {
+        presentPeriods.add(ev.period);
+      }
+    }
+
+    const expected = new Set<string>();
+    for (const spec of specs) {
+      if (
+        presentPeriods.has(spec.period) ||
+        isPeriodExpectedAtEffectiveMs(spec.period, effectiveMs)
+      ) {
+        expected.add(spec.lookupKey);
+      }
+    }
+    return expected;
+  }
+
+  private async drainReadyBuckets(): Promise<{
+    readonly committedBucketCount: number;
+    readonly steps: PortfolioStepResult[];
+  }> {
+    const steps: PortfolioStepResult[] = [];
+    let committedBucketCount = 0;
+
+    while (this.pendingByEffectiveMs.size > 0) {
+      let earliestMs = Number.POSITIVE_INFINITY;
+      for (const ts of this.pendingByEffectiveMs.keys()) {
+        if (ts < earliestMs) {
+          earliestMs = ts;
+        }
+      }
+      const slot = this.pendingByEffectiveMs.get(earliestMs)!;
+      let progressed = false;
+
+      // 1. 优先检查背景窗口 Bar 阶段（tickPriority = 0）
+      if (!this.isPhaseCommitted(earliestMs, BACKGROUND_TICK_PRIORITY)) {
+        const expectedBgKeys = this.collectExpectedBackgroundKeysAt(
+          earliestMs,
+          slot,
+        );
+        if (expectedBgKeys.size > 0) {
+          const allBgArrived = this.areAllKeysPresent(
+            expectedBgKeys,
+            slot.backgroundEvents,
+          );
+          if (!allBgArrived) {
+            break;
+          }
+          this.commitBackgroundEvents(earliestMs, slot.backgroundEvents);
+          slot.backgroundEvents.clear();
+          committedBucketCount += 1;
+          progressed = true;
+        }
+      }
+
+      // 2. 按严格优先级依次检查同刻各引擎 Tick 桶（BAR_CLOSE_5M -> BAR_CLOSE_30M -> MARKET_CLOSE_1500）
+      let maxBufferedPriority = -1;
+      for (const bucket of slot.engineBuckets.values()) {
+        if (
+          bucket.entries.size > 0 &&
+          bucket.tickPriority > maxBufferedPriority
+        ) {
+          maxBufferedPriority = bucket.tickPriority;
+        }
+      }
+
+      let blockedInSlot = false;
+      for (const tickKind of this.orderedEngineTickKinds) {
+        const tickPriority = getTickPriority(tickKind);
+        if (this.isPhaseCommitted(earliestMs, tickPriority)) {
+          continue;
+        }
+        const bucket = slot.engineBuckets.get(tickKind);
+        const hasBuffered = bucket !== undefined && bucket.entries.size > 0;
+        const expectedKeys = this.collectExpectedEngineKeysForTickAt(
+          tickKind,
+          earliestMs,
+          bucket,
+        );
+
+        if (!hasBuffered) {
+          // 若存在更高优先级且本刻预期闭合的桶尚未到达，阻断低优先级同刻桶提前释放
+          if (maxBufferedPriority > tickPriority && expectedKeys.size > 0) {
+            blockedInSlot = true;
+            break;
+          }
+          continue;
+        }
+
+        const allArrived =
+          expectedKeys.size > 0 &&
+          this.areAllKeysPresent(expectedKeys, bucket.entries);
+        if (!allArrived) {
+          blockedInSlot = true;
+          break;
+        }
+
+        const stepResult = await this.commitEngineBucket(
+          earliestMs,
+          tickKind,
+          tickPriority,
+          bucket.entries,
+        );
+        slot.engineBuckets.delete(tickKind);
+        committedBucketCount += 1;
+        progressed = true;
+        if (stepResult !== null) {
+          steps.push(stepResult);
+        }
+      }
+
+      if (slot.backgroundEvents.size === 0 && slot.engineBuckets.size === 0) {
+        this.pendingByEffectiveMs.delete(earliestMs);
+      }
+
+      if (blockedInSlot || !progressed) {
+        break;
+      }
+    }
+
+    return { committedBucketCount, steps };
+  }
+
+  private async forceFlushSlot(slot: PendingTimeSlot): Promise<{
+    readonly committedBucketCount: number;
+    readonly steps: PortfolioStepResult[];
+  }> {
+    const steps: PortfolioStepResult[] = [];
+    let committedBucketCount = 0;
+
+    if (slot.backgroundEvents.size > 0) {
+      this.commitBackgroundEvents(slot.effectiveMs, slot.backgroundEvents);
+      slot.backgroundEvents.clear();
+      committedBucketCount += 1;
+    }
+
+    const sortedBuckets = [...slot.engineBuckets.values()].sort(
+      (a, b) => a.tickPriority - b.tickPriority,
+    );
+    for (const bucket of sortedBuckets) {
+      if (bucket.entries.size === 0) {
+        continue;
+      }
+      const stepResult = await this.commitEngineBucket(
+        slot.effectiveMs,
+        bucket.tickKind,
+        bucket.tickPriority,
+        bucket.entries,
+      );
+      committedBucketCount += 1;
+      if (stepResult !== null) {
+        steps.push(stepResult);
+      }
+    }
+    slot.engineBuckets.clear();
+
+    return { committedBucketCount, steps };
+  }
+
+  private areAllKeysPresent(
+    expectedKeys: ReadonlySet<string>,
+    arrivedMap: ReadonlyMap<string, ClassifiedRealtimeBarEvent>,
+  ): boolean {
+    for (const key of expectedKeys) {
+      if (!arrivedMap.has(key)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private commitBackgroundEvents(
+    effectiveMs: number,
+    eventsMap: ReadonlyMap<string, ClassifiedRealtimeBarEvent>,
+  ): void {
+    const ordered = [...eventsMap.values()].sort(comparePanelBarEvents);
+    for (const ev of ordered) {
+      if (ev.status !== REALTIME_BAR_STATUS_DISCARDED) {
+        this.windowStore.pushBarByKey(ev.lookupKey, ev.bar);
+      }
+    }
+    this.committedBucketCount += 1;
+    this.advanceWatermark(effectiveMs, BACKGROUND_TICK_PRIORITY);
+  }
+
+  private async commitEngineBucket(
+    effectiveMs: number,
+    tickKind: EngineTickKind,
+    tickPriority: number,
+    entriesMap: ReadonlyMap<string, ClassifiedRealtimeBarEvent>,
+  ): Promise<PortfolioStepResult | null> {
+    const ordered = [...entriesMap.values()].sort(comparePanelBarEvents);
+    const tickBars = new Map<SecurityCode, StrategyBar>();
+
+    for (const ev of ordered) {
+      if (ev.status !== REALTIME_BAR_STATUS_DISCARDED) {
+        this.windowStore.pushBarByKey(ev.lookupKey, ev.bar);
+        tickBars.set(ev.securityCode, ev.bar);
+      }
+    }
+
+    let stepResult: PortfolioStepResult | null = null;
+    if (tickBars.size > 0) {
+      const slice = assemblePanelSlice({
+        effectiveMs,
+        tickKind,
+        barsBySecurity: tickBars,
+        windowStore: this.windowStore,
+      });
+      stepResult = await this.engine.step(slice);
+      this.stepCount += 1;
+    }
+
+    this.committedBucketCount += 1;
+    this.advanceWatermark(effectiveMs, tickPriority);
+    return stepResult;
+  }
+
+  private observePrewarmBarOnBroker(ev: ClassifiedRealtimeBarEvent): void {
+    const prewarmSlice: PanelSlice = {
+      effectiveTime: new Date(ev.effectiveMs),
+      tickKind: mapPeriodToTickKind(ev.period),
+      barsBySecurity: new Map([[ev.securityCode, ev.bar]]),
+      tradableMask: new Map([[ev.securityCode, ev.bar.isSuspended !== true]]),
+      blackboard: EMPTY_FROZEN_BLACKBOARD,
+    };
+    this.engine.broker.observeSliceBars(prewarmSlice);
+  }
+
+  private async runSilentPrewarmForDecisionFlowPlugins(
+    prewarmedDecisionKeys: ReadonlySet<string>,
+  ): Promise<void> {
+    const prewarmAttributes = this.windowStore.buildAttributesSnapshot();
+
+    for (const cfg of this.strategies) {
+      if (!cfg.timeSeriesPlugins || cfg.timeSeriesPlugins.length === 0) {
+        continue;
+      }
+      const targetCodes = cfg.universeCodes ?? this.tradableSecurityCodes;
+
+      for (const entry of cfg.timeSeriesPlugins) {
+        if (!(entry.plugin instanceof DecisionFlowAlphaPlugin)) {
+          continue;
+        }
+        for (const code of targetCodes) {
+          for (const period of this.decisionPeriods) {
+            const tickKind = mapPeriodToTickKind(period);
+            if (!cfg.schedule.decisionTicks.includes(tickKind)) {
+              continue;
+            }
+            const lookupKey = seriesLookupKey(code, period);
+            if (!prewarmedDecisionKeys.has(lookupKey)) {
+              continue;
+            }
+            const series = this.windowStore.readSeriesByKey(lookupKey);
+            const lastBar = series[series.length - 1]?.rawBar;
+            if (!lastBar) {
+              continue;
+            }
+            const effectiveTime = availabilityKey({
+              period,
+              timestamp: lastBar.timestamp,
+            });
+            await entry.plugin.evaluateSilent({
+              securityCode: code,
+              timestamp: effectiveTime,
+              period,
+              attributes: new Map(prewarmAttributes),
+            });
+          }
+        }
+      }
+    }
+  }
+}
