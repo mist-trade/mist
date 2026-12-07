@@ -1,0 +1,1231 @@
+import type { StrategyBar } from '@app/market-data';
+import {
+  ORDER_SIDES,
+  applySlippageLi,
+  recomputeNextBarOpenBuyQuantity,
+  yuanToLi,
+  type FactorPlugin,
+} from '@app/strategy';
+import {
+  AllInSingleAssetSizer,
+  CrossSectionalWeightOptimizer,
+  InMemoryExitStateStore,
+  InMemoryRiskLockoutRegistry,
+  InvalidPortfolioEngineConfigError,
+  MultiAssetBroker,
+  PassThroughEventOptimizer,
+  PortfolioEngine,
+  PortfolioLedger,
+  PriorityCappedAllocator,
+  PriorityStrategyBudgetArbiter,
+  SlotCappedCtaOptimizer,
+  TargetWeightDiffRebalancer,
+  TickBlackboard,
+  createContextKey,
+  createEntryAnchorEnvelope,
+  type CrossSectionalPlugin,
+  type EngineTickKind,
+  type PanelSlice,
+  type PositionExitPlugin,
+} from '@app/portfolio-engine';
+
+function makeBar(
+  securityCode: string,
+  ohlc: { open: number; high: number; low: number; close: number },
+  timestamp: Date,
+  options: { period?: number; isSuspended?: boolean } = {},
+): StrategyBar {
+  return {
+    securityCode,
+    source: 'qmt',
+    period: options.period ?? 1440,
+    timestamp,
+    type: 'complete',
+    open: ohlc.open,
+    high: ohlc.high,
+    low: ohlc.low,
+    close: ohlc.close,
+    volume: options.isSuspended ? '0' : '1000000',
+    amount: options.isSuspended ? '0' : '10000000',
+    ...(options.isSuspended !== undefined
+      ? { isSuspended: options.isSuspended }
+      : {}),
+  };
+}
+
+function makeSlice(params: {
+  effectiveTime: Date;
+  tickKind: EngineTickKind;
+  bars: readonly StrategyBar[];
+  tradableOverrides?: Record<string, boolean>;
+  blackboard?: TickBlackboard;
+}): PanelSlice {
+  const barsBySecurity = new Map<string, StrategyBar>();
+  const tradableMask = new Map<string, boolean>();
+  for (const b of params.bars) {
+    barsBySecurity.set(b.securityCode, b);
+    tradableMask.set(
+      b.securityCode,
+      params.tradableOverrides?.[b.securityCode] ?? b.isSuspended !== true,
+    );
+  }
+  return {
+    effectiveTime: params.effectiveTime,
+    tickKind: params.tickKind,
+    barsBySecurity,
+    tradableMask,
+    blackboard: params.blackboard ?? new TickBlackboard(),
+  };
+}
+
+describe('PortfolioEngine [0] -> [7] end-to-end integration', () => {
+  const anchor = (priceLi: bigint, pluginId = 'plugin.test') =>
+    createEntryAnchorEnvelope({
+      signalAnchorPriceLi: priceLi,
+      initialDefensePriceLi: priceLi - 100n,
+      originPluginId: pluginId,
+    });
+
+  describe('Scenario 1: Suspended / limit-down sell deferred -> [7] real cash shortfall triggers PRO_RATA_SCALE vs PRIORITY_TRUNCATE', () => {
+    const day1 = new Date('2026-06-01T06:50:00.000Z');
+    const day1Close = new Date('2026-06-01T07:00:00.000Z');
+    const day2 = new Date('2026-06-02T06:50:00.000Z');
+    const day3 = new Date('2026-06-03T06:50:00.000Z');
+
+    it('triggers PRO_RATA_SCALE on TargetWeightDiffRebalancer when suspended sell cannot release cash, then settles deferred sell on resume', async () => {
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: 1_000_000_000n, // 1,000,000 yuan
+      });
+      // Seed 600,000 yuan position in 510050.SH -> 400,000 yuan real cash left
+      ledger.recordBuyFill({
+        strategyId: 'cs-rot',
+        securityCode: '510050.SH',
+        shares: 60_000,
+        priceLi: 10_000n,
+        effectiveTime: day1,
+        entryAnchors: anchor(10_000n),
+        feesLi: 0n,
+      });
+      ledger.settleDayClose(day1Close);
+
+      const csPlugin: CrossSectionalPlugin = {
+        id: 'plugin.cs.rotation',
+        evaluate: ({ strategyId, slice }) => [
+          {
+            strategyId,
+            securityCode: '510300.SH',
+            effectiveTime: slice.effectiveTime,
+            source: 'ALPHA',
+            mode: 'WEIGHT',
+            priorityScore: 90,
+          },
+          {
+            strategyId,
+            securityCode: '510500.SH',
+            effectiveTime: slice.effectiveTime,
+            source: 'ALPHA',
+            mode: 'WEIGHT',
+            priorityScore: 80,
+          },
+        ],
+      };
+
+      const engine = new PortfolioEngine({
+        ledger,
+        rebalancer: new TargetWeightDiffRebalancer({ feeEnabled: false }),
+        broker: new MultiAssetBroker({ feeEnabled: false }),
+        strategies: [
+          {
+            strategyId: 'cs-rot',
+            schedule: {
+              strategyId: 'cs-rot',
+              decisionTicks: ['EOD_SENTINEL_1450'],
+              exitTicks: [],
+            },
+            crossSectionalPlugin: csPlugin,
+            optimizer: new CrossSectionalWeightOptimizer({ topK: 2 }),
+          },
+        ],
+      });
+
+      // Day 2: 510050.SH is suspended -> optimizer locks 510050.SH? No, let's test direct limit-down!
+      // On one-word limit-down (not suspended), optimizer tries to liquidate 510050.SH (targetWeight: 0),
+      // broker defers sell in [6] -> cash remains 400,000 yuan -> [7] PRO_RATA_SCALE scales 510300 & 510500 equally!
+      engine.broker.registerSecurity('510050.SH', { preClose: 10.0 });
+
+      const day2Slice = makeSlice({
+        effectiveTime: day2,
+        tickKind: 'EOD_SENTINEL_1450',
+        bars: [
+          // 10% one-word limit down at 9.000
+          makeBar(
+            '510050.SH',
+            { open: 9.0, high: 9.0, low: 9.0, close: 9.0 },
+            day2,
+          ),
+          makeBar(
+            '510300.SH',
+            { open: 10.0, high: 10.0, low: 10.0, close: 10.0 },
+            day2,
+          ),
+          makeBar(
+            '510500.SH',
+            { open: 10.0, high: 10.0, low: 10.0, close: 10.0 },
+            day2,
+          ),
+        ],
+      });
+
+      const step2 = await engine.step(day2Slice);
+      expect(step2.sellFills).toHaveLength(0);
+      expect(step2.deferredSells).toHaveLength(1);
+      expect(step2.deferredSells[0].reason).toBe('SELL_BLOCKED_LIMIT_DOWN');
+
+      // Both 510300.SH and 510500.SH bought via PRO_RATA_SCALE using ONLY the 400,000 yuan real cash!
+      expect(step2.buyFills).toHaveLength(2);
+      const shares300 = step2.buyFills.find(
+        (f) => f.securityCode === '510300.SH',
+      )!.shares;
+      const shares500 = step2.buyFills.find(
+        (f) => f.securityCode === '510500.SH',
+      )!.shares;
+      expect(shares300).toBe(20_000); // 200,000 yuan each (scaled from 470k down to 200k!)
+      expect(shares500).toBe(20_000);
+      expect(step2.ledgerSnapshot.totalPhysicalCashLi).toBe(0n);
+
+      // Day 3: 510050.SH opens off limit-down -> deferred sell auto-executes and releases cash!
+      const day3Slice = makeSlice({
+        effectiveTime: day3,
+        tickKind: 'MARKET_CLOSE_1500',
+        bars: [
+          makeBar(
+            '510050.SH',
+            { open: 9.1, high: 9.2, low: 9.05, close: 9.15 },
+            day3,
+          ),
+          makeBar(
+            '510300.SH',
+            { open: 10.0, high: 10.0, low: 10.0, close: 10.0 },
+            day3,
+          ),
+          makeBar(
+            '510500.SH',
+            { open: 10.0, high: 10.0, low: 10.0, close: 10.0 },
+            day3,
+          ),
+        ],
+      });
+      const step3 = await engine.step(day3Slice);
+      expect(step3.sellFills).toHaveLength(1);
+      expect(step3.sellFills[0].securityCode).toBe('510050.SH');
+      expect(step3.sellFills[0].shares).toBe(60_000);
+      expect(step3.deferredSells).toHaveLength(0);
+      expect(step3.ledgerSnapshot.totalPhysicalCashLi).toBe(60_000n * 9150n);
+    });
+
+    it('triggers PRIORITY_TRUNCATE on PriorityCappedAllocator when limit-down sell defers cash', async () => {
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: 1_000_000_000n,
+      });
+      // Holding 510050.SH worth 550,000 yuan -> real cash = 450,000 yuan
+      ledger.recordBuyFill({
+        strategyId: 'cta-funnel',
+        securityCode: '510050.SH',
+        shares: 55_000,
+        priceLi: 10_000n,
+        effectiveTime: day1,
+        entryAnchors: anchor(10_000n),
+        feesLi: 0n,
+      });
+      ledger.settleDayClose(day1Close);
+
+      const ctaPlugin: CrossSectionalPlugin = {
+        id: 'plugin.cta.funnel',
+        evaluate: ({ strategyId, slice }) => [
+          {
+            strategyId,
+            securityCode: '510050.SH',
+            effectiveTime: slice.effectiveTime,
+            source: 'ALPHA',
+            mode: 'EVENT',
+            targetWeight: 0,
+            priorityScore: 100,
+          },
+          {
+            strategyId,
+            securityCode: '512480.SH',
+            effectiveTime: slice.effectiveTime,
+            source: 'ALPHA',
+            mode: 'EVENT',
+            targetWeight: 1,
+            priorityScore: 95,
+            entryAnchors: anchor(10_000n),
+          },
+          {
+            strategyId,
+            securityCode: '515030.SH',
+            effectiveTime: slice.effectiveTime,
+            source: 'ALPHA',
+            mode: 'EVENT',
+            targetWeight: 1,
+            priorityScore: 70,
+            entryAnchors: anchor(10_000n),
+          },
+        ],
+      };
+
+      const engine = new PortfolioEngine({
+        ledger,
+        rebalancer: new PriorityCappedAllocator({ feeEnabled: false }),
+        broker: new MultiAssetBroker({
+          feeEnabled: false,
+          securityMetadata: { '510050.SH': { preClose: 10.0 } },
+        }),
+        strategies: [
+          {
+            strategyId: 'cta-funnel',
+            schedule: {
+              strategyId: 'cta-funnel',
+              decisionTicks: ['EOD_SENTINEL_1450'],
+              exitTicks: [],
+            },
+            crossSectionalPlugin: ctaPlugin,
+            // 3 slots total, 1 held -> 2 empty slots -> each new slot gets ~0.333 of equity (~315k each -> 630k needed, only 450k real cash!)
+            optimizer: new SlotCappedCtaOptimizer({ maxSlots: 3 }),
+          },
+        ],
+      });
+
+      const day2Slice = makeSlice({
+        effectiveTime: day2,
+        tickKind: 'EOD_SENTINEL_1450',
+        bars: [
+          makeBar(
+            '510050.SH',
+            { open: 9.0, high: 9.0, low: 9.0, close: 9.0 },
+            day2,
+          ),
+          makeBar(
+            '512480.SH',
+            { open: 10.0, high: 10.0, low: 10.0, close: 10.0 },
+            day2,
+          ),
+          makeBar(
+            '515030.SH',
+            { open: 10.0, high: 10.0, low: 10.0, close: 10.0 },
+            day2,
+          ),
+        ],
+      });
+
+      const step2 = await engine.step(day2Slice);
+      expect(step2.deferredSells).toHaveLength(1);
+      // PRIORITY_TRUNCATE fills high-priority 512480.SH full and drops weak tail 515030.SH!
+      expect(step2.buyFills).toHaveLength(1);
+      expect(step2.buyFills[0].securityCode).toBe('512480.SH');
+    });
+  });
+
+  describe('Scenario 2: Clock isolation — BAR_CLOSE_5M wakes ONLY [4] stop-loss, never EOD_SENTINEL_1450 [1] Alpha', () => {
+    it('isolates intraday 5m exit from EOD 14:50 alpha, freezes [0] blackboard, updates ExitStateStore and writes lockout', async () => {
+      const REGIME_KEY = createContextKey<string>('regime.self');
+      const alphaCalls: string[] = [];
+      const exitCalls: string[] = [];
+
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'ISOLATED',
+        initialCashByStrategyLi: { 'broad-cta': 1_000_000_000n },
+      });
+      const day1 = new Date('2026-06-01T06:50:00.000Z');
+      ledger.recordBuyFill({
+        strategyId: 'broad-cta',
+        securityCode: '510300.SH',
+        shares: 10_000,
+        priceLi: 4000n,
+        effectiveTime: day1,
+        entryAnchors: anchor(4000n),
+        feesLi: 0n,
+      });
+      ledger.settleDayClose(day1);
+
+      const exitStateStore = new InMemoryExitStateStore();
+      exitStateStore.set(
+        { strategyId: 'broad-cta', securityCode: '510300.SH' },
+        {
+          mode: 'MULTI_LOT',
+          lots: [
+            {
+              lotId: 'lot-1',
+              openedAtIso: day1.toISOString(),
+              remainingShares: 6000,
+              entryAnchors: anchor(4000n),
+            },
+            {
+              lotId: 'lot-2',
+              openedAtIso: day1.toISOString(),
+              remainingShares: 4000,
+              entryAnchors: anchor(4000n),
+            },
+          ],
+        },
+      );
+
+      const tsPlugin: FactorPlugin = {
+        id: 'plugin.alpha.eod',
+        name: 'EOD Alpha',
+        category: 'TACTICAL',
+        description: 'EOD test alpha',
+        version: '1.0.0',
+        evaluate: async (ctx) => {
+          alphaCalls.push(`${ctx.securityCode}@${ctx.timestamp.toISOString()}`);
+          return {
+            action: 'BUY',
+            reason: 'eod_buy',
+            evidence: {
+              entryAnchors: anchor(3900n, 'plugin.alpha.eod'),
+            },
+          };
+        },
+      };
+
+      const intradayExitPlugin: PositionExitPlugin = {
+        id: 'plugin.exit.5m-stop',
+        evaluateExit: ({ slice, position }) => {
+          exitCalls.push(`${position.securityCode}@${slice.tickKind}`);
+          // Verify [0] blackboard value is readable and frozen
+          expect(slice.blackboard.get(REGIME_KEY)).toBe('BEAR');
+          // Verify StrategyPositionView never leaks actualAvgCostLi or cash
+          expect('actualAvgCostLi' in position).toBe(false);
+          expect('availableCashLi' in position).toBe(false);
+
+          const bar = slice.barsBySecurity.get(position.securityCode)!;
+          if (bar.close <= 3.85) {
+            return {
+              overrideIntent: {
+                strategyId: position.strategyId,
+                securityCode: position.securityCode,
+                effectiveTime: slice.effectiveTime,
+                source: 'RISK_EXIT',
+                mode: 'EVENT',
+                scaleCurrentPosition: 0.5, // cut half position -> scaleLotsProRata(0.5)!
+                urgentRiskCut: true,
+                reason: '5m_hard_stop_half',
+              },
+            };
+          }
+          return {};
+        },
+      };
+
+      const engine = new PortfolioEngine({
+        ledger,
+        exitStateStore,
+        rebalancer: new AllInSingleAssetSizer(0.95),
+        broker: new MultiAssetBroker({ feeEnabled: false }),
+        contextEvaluators: [
+          {
+            id: 'ctx.regime',
+            evaluate: (board) => {
+              board.set(REGIME_KEY, 'BEAR');
+            },
+          },
+        ],
+        strategies: [
+          {
+            strategyId: 'broad-cta',
+            schedule: {
+              strategyId: 'broad-cta',
+              decisionTicks: ['EOD_SENTINEL_1450'],
+              exitTicks: ['BAR_CLOSE_5M', 'EOD_SENTINEL_1450'],
+            },
+            timeSeriesPlugins: [{ plugin: tsPlugin }],
+            optimizer: new PassThroughEventOptimizer(),
+            exitPlugins: [intradayExitPlugin],
+            exitLockoutRule: {
+              kind: 'SAME_DAY_ONLY',
+              reason: 'intraday_stop_lockout',
+            },
+          },
+        ],
+      });
+
+      // Intraday 5m bar at 10:05: triggers [4] partial stop-loss (half), MUST NOT wake [1] EOD Alpha
+      const day2Intraday = new Date('2026-06-02T02:05:00.000Z');
+      const step5m = await engine.step(
+        makeSlice({
+          effectiveTime: day2Intraday,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              '510300.SH',
+              { open: 3.9, high: 3.92, low: 3.82, close: 3.84 },
+              day2Intraday,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+
+      expect(step5m.awakenedDecisionStrategies).toEqual([]);
+      expect(step5m.awakenedExitStrategies).toEqual(['broad-cta']);
+      expect(alphaCalls).toEqual([]); // [1] NEVER awakened on BAR_CLOSE_5M!
+      expect(exitCalls).toEqual(['510300.SH@BAR_CLOSE_5M']);
+      expect(step5m.sellFills).toHaveLength(1);
+      expect(step5m.sellFills[0].shares).toBe(5000);
+
+      // Verify ExitStateStore MULTI_LOT was scaled pro-rata (6000->3000, 4000->2000)
+      const postExitState = exitStateStore.get({
+        strategyId: 'broad-cta',
+        securityCode: '510300.SH',
+      });
+      expect(postExitState?.mode).toBe('MULTI_LOT');
+      if (postExitState?.mode === 'MULTI_LOT') {
+        expect(postExitState.lots.map((l) => l.remainingShares)).toEqual([
+          3000, 2000,
+        ]);
+      }
+
+      // Same day 14:50 EOD tick: [1] wakes up, emits BUY, but SAME_DAY_ONLY lockout blocks re-entry!
+      const day2Eod = new Date('2026-06-02T06:50:00.000Z');
+      const stepEod = await engine.step(
+        makeSlice({
+          effectiveTime: day2Eod,
+          tickKind: 'EOD_SENTINEL_1450',
+          bars: [
+            makeBar(
+              '510300.SH',
+              { open: 3.88, high: 3.95, low: 3.86, close: 3.92 },
+              day2Eod,
+            ),
+          ],
+        }),
+      );
+      expect(stepEod.awakenedDecisionStrategies).toEqual(['broad-cta']);
+      expect(alphaCalls).toHaveLength(1);
+      expect(stepEod.buyFills).toHaveLength(0); // blocked by SAME_DAY_ONLY lockout!
+    });
+  });
+
+  describe('Scenario 3: Cross-strategy FREEZE_NEW_ONLY & INTERNAL_NETTING virtual T+1 isolation', () => {
+    const day1 = new Date('2026-06-01T06:50:00.000Z');
+    const day2 = new Date('2026-06-02T06:50:00.000Z');
+    const day2Close = new Date('2026-06-02T07:00:00.000Z');
+    const day3 = new Date('2026-06-03T06:50:00.000Z');
+
+    it('FREEZE_NEW_ONLY blocks low-priority strategy new entries when high-priority CTA triggers without liquidating old holdings', async () => {
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: 1_000_000_000n,
+      });
+      // Low-priority sector strategy already holds 512480.SH (300,000 yuan)
+      ledger.recordBuyFill({
+        strategyId: 'sector-cta',
+        securityCode: '512480.SH',
+        shares: 30_000,
+        priceLi: 10_000n,
+        effectiveTime: day1,
+        entryAnchors: anchor(10_000n),
+        feesLi: 0n,
+      });
+      ledger.settleDayClose(day1);
+
+      const broadPlugin: CrossSectionalPlugin = {
+        id: 'plugin.broad.cta',
+        evaluate: ({ strategyId, slice }) => [
+          {
+            strategyId,
+            securityCode: '510300.SH',
+            effectiveTime: slice.effectiveTime,
+            source: 'ALPHA',
+            mode: 'EVENT',
+            targetWeight: 1.0,
+            priorityScore: 100,
+            entryAnchors: anchor(4000n, 'plugin.broad.cta'),
+          },
+        ],
+      };
+
+      const sectorPlugin: CrossSectionalPlugin = {
+        id: 'plugin.sector.cta',
+        evaluate: ({ strategyId, slice }) => [
+          {
+            strategyId,
+            securityCode: '515030.SH', // tries to open new position
+            effectiveTime: slice.effectiveTime,
+            source: 'ALPHA',
+            mode: 'EVENT',
+            targetWeight: 1.0,
+            priorityScore: 90,
+            entryAnchors: anchor(5000n, 'plugin.sector.cta'),
+          },
+        ],
+      };
+
+      const engine = new PortfolioEngine({
+        ledger,
+        arbiter: new PriorityStrategyBudgetArbiter({
+          preemptionMode: 'FREEZE_NEW_ONLY',
+          rules: [
+            { strategyId: 'broad-cta', priority: 100, maxBudgetRatio: 1.0 },
+            { strategyId: 'sector-cta', priority: 50, maxBudgetRatio: 1.0 },
+          ],
+        }),
+        rebalancer: new PriorityCappedAllocator({ feeEnabled: false }),
+        broker: new MultiAssetBroker({ feeEnabled: false }),
+        strategies: [
+          {
+            strategyId: 'broad-cta',
+            schedule: {
+              strategyId: 'broad-cta',
+              decisionTicks: ['EOD_SENTINEL_1450'],
+              exitTicks: [],
+            },
+            crossSectionalPlugin: broadPlugin,
+            optimizer: new PassThroughEventOptimizer(),
+            rebalancer: new AllInSingleAssetSizer(0.95),
+          },
+          {
+            strategyId: 'sector-cta',
+            schedule: {
+              strategyId: 'sector-cta',
+              decisionTicks: ['EOD_SENTINEL_1450'],
+              exitTicks: [],
+            },
+            crossSectionalPlugin: sectorPlugin,
+            optimizer: new SlotCappedCtaOptimizer({ maxSlots: 2 }),
+          },
+        ],
+      });
+
+      const step2 = await engine.step(
+        makeSlice({
+          effectiveTime: day2,
+          tickKind: 'EOD_SENTINEL_1450',
+          bars: [
+            makeBar(
+              '510300.SH',
+              { open: 4.0, high: 4.0, low: 4.0, close: 4.0 },
+              day2,
+            ),
+            makeBar(
+              '512480.SH',
+              { open: 10.0, high: 10.0, low: 10.0, close: 10.0 },
+              day2,
+            ),
+            makeBar(
+              '515030.SH',
+              { open: 5.0, high: 5.0, low: 5.0, close: 5.0 },
+              day2,
+            ),
+          ],
+        }),
+      );
+
+      // Arbiter freezes new entries for sector-cta, does NOT force-liquidate
+      expect(step2.directives.get('sector-cta')?.allowNewEntries).toBe(false);
+      expect(step2.directives.get('sector-cta')?.forceLiquidateNonLocked).toBe(
+        false,
+      );
+      // broad-cta buys 510300.SH; sector-cta does NOT open 515030.SH AND keeps its 30,000 shares of 512480.SH!
+      expect(step2.sellFills).toHaveLength(0);
+      expect(step2.buyFills).toHaveLength(1);
+      expect(step2.buyFills[0].strategyId).toBe('broad-cta');
+      expect(
+        ledger.getLogicalPosition({
+          strategyId: 'sector-cta',
+          securityCode: '512480.SH',
+        })?.shares,
+      ).toBe(30_000);
+      expect(
+        ledger.getLogicalPosition({
+          strategyId: 'sector-cta',
+          securityCode: '515030.SH',
+        }),
+      ).toBeUndefined();
+    });
+
+    it('executes INTERNAL_NETTING across strategies with zero external fees and enforces buyer virtual T+1 isolation', async () => {
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'ISOLATED',
+        initialCashByStrategyLi: {
+          'strat-a': 500_000_000n,
+          'strat-b': 500_000_000n,
+        },
+        nettingMode: 'INTERNAL_NETTING',
+      });
+      ledger.recordBuyFill({
+        strategyId: 'strat-a',
+        securityCode: '510300.SH',
+        shares: 10_000,
+        priceLi: 4000n,
+        effectiveTime: day1,
+        entryAnchors: anchor(4000n),
+        feesLi: 0n,
+      });
+      ledger.settleDayClose(day1);
+
+      const exitStateStore = new InMemoryExitStateStore();
+      exitStateStore.set(
+        { strategyId: 'strat-a', securityCode: '510300.SH' },
+        { mode: 'MERGED', highestCloseSinceEntryLi: 4200n },
+      );
+
+      let dayNumber = 2;
+      const stratAPlugin: CrossSectionalPlugin = {
+        id: 'plugin.a',
+        evaluate: ({ strategyId, slice }) =>
+          dayNumber === 2
+            ? [
+                {
+                  strategyId,
+                  securityCode: '510300.SH',
+                  effectiveTime: slice.effectiveTime,
+                  source: 'ALPHA',
+                  mode: 'EVENT',
+                  targetWeight: 0, // sell all 10,000
+                  priorityScore: 10,
+                },
+              ]
+            : [],
+      };
+
+      const stratBPlugin: CrossSectionalPlugin = {
+        id: 'plugin.b',
+        evaluate: ({ strategyId, slice }) =>
+          dayNumber === 2
+            ? [
+                {
+                  strategyId,
+                  securityCode: '510300.SH',
+                  effectiveTime: slice.effectiveTime,
+                  source: 'ALPHA',
+                  mode: 'WEIGHT',
+                  targetWeight: 0.05, // 5% of 500k = 25k yuan -> 6,200 shares at 4.0
+                  priorityScore: 10,
+                  entryAnchors: anchor(4000n, 'plugin.b'),
+                },
+              ]
+            : [],
+      };
+
+      const stratBIntradayExit: PositionExitPlugin = {
+        id: 'plugin.b.exit',
+        evaluateExit: ({ slice, position }) => ({
+          overrideIntent: {
+            strategyId: position.strategyId,
+            securityCode: position.securityCode,
+            effectiveTime: slice.effectiveTime,
+            source: 'RISK_EXIT',
+            mode: 'EVENT',
+            targetWeight: 0,
+            reason: 'same_day_sell_attempt',
+          },
+        }),
+      };
+
+      const engine = new PortfolioEngine({
+        ledger,
+        exitStateStore,
+        arbiter: new PriorityStrategyBudgetArbiter({
+          rules: [
+            {
+              strategyId: 'strat-a',
+              priority: 100,
+              maxBudgetRatio: 0.5,
+              exclusiveOnActive: false,
+            },
+            {
+              strategyId: 'strat-b',
+              priority: 90,
+              maxBudgetRatio: 0.5,
+              exclusiveOnActive: false,
+            },
+          ],
+        }),
+        rebalancer: new TargetWeightDiffRebalancer({ feeEnabled: false }),
+        broker: new MultiAssetBroker({
+          nettingMode: 'INTERNAL_NETTING',
+          feeEnabled: false,
+        }),
+        strategies: [
+          {
+            strategyId: 'strat-a',
+            schedule: {
+              strategyId: 'strat-a',
+              decisionTicks: ['EOD_SENTINEL_1450'],
+              exitTicks: [],
+            },
+            crossSectionalPlugin: stratAPlugin,
+            optimizer: new PassThroughEventOptimizer(),
+          },
+          {
+            strategyId: 'strat-b',
+            schedule: {
+              strategyId: 'strat-b',
+              decisionTicks: ['EOD_SENTINEL_1450'],
+              exitTicks: ['MARKET_CLOSE_1500'],
+            },
+            crossSectionalPlugin: stratBPlugin,
+            optimizer: new CrossSectionalWeightOptimizer({
+              topK: 1,
+              maxWeightPerAsset: 0.05,
+            }),
+            exitPlugins: [stratBIntradayExit],
+          },
+        ],
+      });
+
+      // Day 2 14:50: strat-a sells 10,000, strat-b buys 6,200 -> 6,200 netted internally (0 fees), only 3,800 sold externally!
+      const step2 = await engine.step(
+        makeSlice({
+          effectiveTime: day2,
+          tickKind: 'EOD_SENTINEL_1450',
+          bars: [
+            makeBar(
+              '510300.SH',
+              { open: 4.0, high: 4.0, low: 4.0, close: 4.0 },
+              day2,
+            ),
+          ],
+        }),
+      );
+
+      expect(step2.nettingFills).toHaveLength(1);
+      expect(step2.nettingFills[0].shares).toBe(6200);
+      expect(step2.nettingFills[0].externalFeesLi).toBe(0n);
+      expect(step2.sellFills).toHaveLength(1);
+      expect(step2.sellFills[0].shares).toBe(3800);
+      expect(step2.buyFills).toHaveLength(0);
+      // strat-a fully closed -> ExitStateStore cleaned up!
+      expect(
+        exitStateStore.get({
+          strategyId: 'strat-a',
+          securityCode: '510300.SH',
+        }),
+      ).toBeUndefined();
+
+      // Same day 15:00: strat-b tries to sell its netted 6,200 shares -> REJECTED by virtual T+1!
+      dayNumber = 2;
+      const step2Close = await engine.step(
+        makeSlice({
+          effectiveTime: day2Close,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              '510300.SH',
+              { open: 4.0, high: 4.0, low: 4.0, close: 4.0 },
+              day2Close,
+            ),
+          ],
+        }),
+      );
+      expect(step2Close.sellFills).toHaveLength(0);
+      expect(step2Close.rejections).toHaveLength(1);
+      expect(step2Close.rejections[0].reason).toBe('T1_LOCKED_SHARES');
+
+      // After MARKET_CLOSE_1500 settlement, day 3 strat-b virtualT1FrozenShares is 0 (unlocked!)
+      dayNumber = 3;
+      const step3 = await engine.step(
+        makeSlice({
+          effectiveTime: day3,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              '510300.SH',
+              { open: 4.1, high: 4.1, low: 4.1, close: 4.1 },
+              day3,
+            ),
+          ],
+        }),
+      );
+      expect(step3.sellFills).toHaveLength(1);
+      expect(step3.sellFills[0].shares).toBe(6200);
+    });
+
+    it('supports PREEMPT_LIQUIDATE while respecting T+1 locked floor and preserves UNTIL_SIGNAL_RESETS across sleeping intraday ticks', async () => {
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: 1_000_000_000n,
+      });
+      // sector-cta holds 512480.SH (unlocked, 20k) + 515030.SH (T+1 frozen today, 20k)
+      ledger.recordBuyFill({
+        strategyId: 'sector-cta',
+        securityCode: '512480.SH',
+        shares: 20_000,
+        priceLi: 10_000n,
+        effectiveTime: day1,
+        entryAnchors: anchor(10_000n),
+        feesLi: 0n,
+      });
+      ledger.settleDayClose(day1);
+      ledger.recordBuyFill({
+        strategyId: 'sector-cta',
+        securityCode: '515030.SH',
+        shares: 20_000,
+        priceLi: 10_000n,
+        effectiveTime: day2,
+        entryAnchors: anchor(10_000n),
+        feesLi: 0n,
+      });
+
+      const lockoutRegistry = new InMemoryRiskLockoutRegistry();
+      lockoutRegistry.lock(
+        { strategyId: 'broad-cta', securityCode: '510300.SH' },
+        { kind: 'UNTIL_SIGNAL_RESETS', reason: 'wait_reset' },
+        day1,
+      );
+
+      let broadSignalActive = false;
+      const broadPlugin: CrossSectionalPlugin = {
+        id: 'plugin.broad.preempt',
+        evaluate: ({ strategyId, slice }) =>
+          broadSignalActive
+            ? [
+                {
+                  strategyId,
+                  securityCode: '510300.SH',
+                  effectiveTime: slice.effectiveTime,
+                  source: 'ALPHA',
+                  mode: 'EVENT',
+                  targetWeight: 1.0,
+                  priorityScore: 100,
+                  entryAnchors: anchor(4000n),
+                },
+              ]
+            : [],
+      };
+
+      const engine = new PortfolioEngine({
+        ledger,
+        lockoutRegistry,
+        arbiter: new PriorityStrategyBudgetArbiter({
+          preemptionMode: 'PREEMPT_LIQUIDATE',
+          rules: [
+            { strategyId: 'broad-cta', priority: 100, maxBudgetRatio: 1.0 },
+            { strategyId: 'sector-cta', priority: 50, maxBudgetRatio: 1.0 },
+          ],
+        }),
+        rebalancer: new TargetWeightDiffRebalancer({ feeEnabled: false }),
+        broker: new MultiAssetBroker({ feeEnabled: false }),
+        strategies: [
+          {
+            strategyId: 'broad-cta',
+            schedule: {
+              strategyId: 'broad-cta',
+              decisionTicks: ['EOD_SENTINEL_1450'],
+              exitTicks: [],
+            },
+            crossSectionalPlugin: broadPlugin,
+            optimizer: new PassThroughEventOptimizer(),
+          },
+          {
+            strategyId: 'sector-cta',
+            schedule: {
+              strategyId: 'sector-cta',
+              decisionTicks: ['EOD_SENTINEL_1450'],
+              exitTicks: [],
+            },
+            optimizer: new SlotCappedCtaOptimizer({ maxSlots: 2 }),
+          },
+        ],
+      });
+
+      // Intraday 5m tick where broad-cta is sleeping -> UNTIL_SIGNAL_RESETS lock MUST stay intact!
+      const day2Morning = new Date('2026-06-02T02:00:00.000Z');
+      await engine.step(
+        makeSlice({
+          effectiveTime: day2Morning,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              '510300.SH',
+              { open: 4.0, high: 4.0, low: 4.0, close: 4.0 },
+              day2Morning,
+              { period: 5 },
+            ),
+            makeBar(
+              '512480.SH',
+              { open: 10.0, high: 10.0, low: 10.0, close: 10.0 },
+              day2Morning,
+              { period: 5 },
+            ),
+            makeBar(
+              '515030.SH',
+              { open: 10.0, high: 10.0, low: 10.0, close: 10.0 },
+              day2Morning,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      expect(
+        lockoutRegistry.isBuyBlocked(
+          { strategyId: 'broad-cta', securityCode: '510300.SH' },
+          day2Morning,
+        ),
+      ).toBe(true);
+
+      // EOD 14:50 with broadSignalActive = false -> broad-cta wakes and signal is absent -> UNTIL_SIGNAL_RESETS unlocks!
+      await engine.step(
+        makeSlice({
+          effectiveTime: day2,
+          tickKind: 'EOD_SENTINEL_1450',
+          bars: [
+            makeBar(
+              '510300.SH',
+              { open: 4.0, high: 4.0, low: 4.0, close: 4.0 },
+              day2,
+            ),
+            makeBar(
+              '512480.SH',
+              { open: 10.0, high: 10.0, low: 10.0, close: 10.0 },
+              day2,
+            ),
+            makeBar(
+              '515030.SH',
+              { open: 10.0, high: 10.0, low: 10.0, close: 10.0 },
+              day2,
+            ),
+          ],
+        }),
+      );
+      expect(
+        lockoutRegistry.isBuyBlocked(
+          { strategyId: 'broad-cta', securityCode: '510300.SH' },
+          day2,
+        ),
+      ).toBe(false);
+
+      // Now broadSignalActive = true on same day -> PREEMPT_LIQUIDATE sells unlocked 512480.SH while preserving T+1 locked 515030.SH!
+      broadSignalActive = true;
+      const stepPreempt = await engine.step(
+        makeSlice({
+          effectiveTime: day2,
+          tickKind: 'EOD_SENTINEL_1450',
+          bars: [
+            makeBar(
+              '510300.SH',
+              { open: 4.0, high: 4.0, low: 4.0, close: 4.0 },
+              day2,
+            ),
+            makeBar(
+              '512480.SH',
+              { open: 10.0, high: 10.0, low: 10.0, close: 10.0 },
+              day2,
+            ),
+            makeBar(
+              '515030.SH',
+              { open: 10.0, high: 10.0, low: 10.0, close: 10.0 },
+              day2,
+            ),
+          ],
+        }),
+      );
+      expect(
+        stepPreempt.directives.get('sector-cta')?.forceLiquidateNonLocked,
+      ).toBe(true);
+      expect(
+        stepPreempt.sellFills.some((f) => f.securityCode === '512480.SH'),
+      ).toBe(true);
+      expect(
+        ledger.getLogicalPosition({
+          strategyId: 'sector-cta',
+          securityCode: '515030.SH',
+        })?.shares,
+      ).toBe(20_000);
+    });
+  });
+
+  describe('Scenario 4: AllInSingleAssetSizer(0.95) in next_bar_open gap-up & gap-down parity + daily Li NAV', () => {
+    it('matches recomputeNextBarOpenBuyQuantity() to the exact Li on gap-up and emits daily Li NAV series', async () => {
+      const day1 = new Date('2026-06-01T06:50:00.000Z');
+      const day2 = new Date('2026-06-02T01:30:00.000Z');
+      const day3 = new Date('2026-06-03T01:30:00.000Z');
+      const day4 = new Date('2026-06-04T01:30:00.000Z');
+
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'ISOLATED',
+        initialCashByStrategyLi: { 'cys-cyc': 1_000_000_000n },
+      });
+
+      const signalPlugin: FactorPlugin = {
+        id: 'plugin.tactical.cyc-breakthrough',
+        name: 'CYC Breakthrough',
+        category: 'TACTICAL',
+        description: 'CYC test breakout',
+        version: '2.0.0',
+        evaluate: async (ctx) => {
+          if (ctx.timestamp.getTime() === day1.getTime()) {
+            return {
+              action: 'BUY',
+              reason: 'cyc_breakout',
+              evidence: {
+                entryAnchors: anchor(4000n, 'plugin.tactical.cyc-breakthrough'),
+              },
+            };
+          }
+          if (ctx.timestamp.getTime() === day3.getTime()) {
+            return { action: 'SELL', reason: 'cyc_exit' };
+          }
+          return { action: 'NEUTRAL', reason: 'idle' };
+        },
+      };
+
+      const engine = new PortfolioEngine({
+        ledger,
+        executionMode: 'next_bar_open',
+        rebalancer: new AllInSingleAssetSizer(0.95),
+        broker: new MultiAssetBroker({
+          executionMode: 'next_bar_open',
+          slippageRatio: 0.001,
+          feeEnabled: true,
+          lotSize: 100,
+        }),
+        lockoutRegistry: new InMemoryRiskLockoutRegistry(),
+        strategies: [
+          {
+            strategyId: 'cys-cyc',
+            schedule: {
+              strategyId: 'cys-cyc',
+              decisionTicks: ['EOD_SENTINEL_1450', 'MARKET_OPEN_0930'],
+              exitTicks: ['EOD_SENTINEL_1450', 'MARKET_OPEN_0930'],
+            },
+            timeSeriesPlugins: [{ plugin: signalPlugin }],
+            optimizer: new PassThroughEventOptimizer({
+              pluginPriority: ['plugin.tactical.cyc-breakthrough'],
+            }),
+          },
+        ],
+      });
+
+      const runResult = await engine.run([
+        // Day 1: signal close = 4.000 -> queues CASH_BUFFER_RATIO(0.95, requestedQuantity=237_500)
+        makeSlice({
+          effectiveTime: day1,
+          tickKind: 'EOD_SENTINEL_1450',
+          bars: [
+            makeBar(
+              '510300.SH',
+              { open: 3.95, high: 4.02, low: 3.94, close: 4.0 },
+              day1,
+            ),
+          ],
+        }),
+        // Day 2: gaps UP to open = 4.500 -> broker recomputes via recomputeNextBarOpenBuyQuantity()
+        makeSlice({
+          effectiveTime: day2,
+          tickKind: 'MARKET_OPEN_0930',
+          bars: [
+            makeBar(
+              '510300.SH',
+              { open: 4.5, high: 4.6, low: 4.48, close: 4.55 },
+              day2,
+            ),
+          ],
+        }),
+        // Day 3: emits SELL -> queued for Day 4 open
+        makeSlice({
+          effectiveTime: day3,
+          tickKind: 'MARKET_OPEN_0930',
+          bars: [
+            makeBar(
+              '510300.SH',
+              { open: 4.6, high: 4.65, low: 4.58, close: 4.62 },
+              day3,
+            ),
+          ],
+        }),
+        // Day 4: SELL fills at open = 4.700
+        makeSlice({
+          effectiveTime: day4,
+          tickKind: 'MARKET_OPEN_0930',
+          bars: [
+            makeBar(
+              '510300.SH',
+              { open: 4.7, high: 4.72, low: 4.68, close: 4.71 },
+              day4,
+            ),
+          ],
+        }),
+      ]);
+
+      expect(runResult.fills).toHaveLength(2);
+      const buyFill = runResult.fills[0];
+      const sellFill = runResult.fills[1];
+
+      const expectedBuyPriceLi = applySlippageLi(
+        yuanToLi(4.5),
+        ORDER_SIDES.BUY,
+        0.001,
+      );
+      const expectedQty = recomputeNextBarOpenBuyQuantity({
+        cashLi: 1_000_000_000n,
+        fillPriceLi: expectedBuyPriceLi,
+        requestedQuantity: 237_500,
+        cashAllocationRatio: 0.95,
+        lotSize: 100,
+        securityCode: '510300.SH',
+        feeEnabled: true,
+      });
+
+      expect(buyFill.side).toBe('BUY');
+      expect(buyFill.shares).toBe(expectedQty);
+      expect(buyFill.priceLi).toBe(expectedBuyPriceLi);
+      expect(buyFill.effectiveTime.getTime()).toBe(day2.getTime());
+
+      expect(sellFill.side).toBe('SELL');
+      expect(sellFill.shares).toBe(expectedQty);
+      expect(sellFill.priceLi).toBe(
+        applySlippageLi(yuanToLi(4.7), ORDER_SIDES.SELL, 0.001),
+      );
+      expect(sellFill.effectiveTime.getTime()).toBe(day4.getTime());
+
+      // Daily Li NAV series covers all 4 trading days with strict bigint conservation
+      expect(runResult.dailyNav.map((p) => p.tradingDay)).toEqual([
+        '2026-06-01',
+        '2026-06-02',
+        '2026-06-03',
+        '2026-06-04',
+      ]);
+      for (const point of runResult.dailyNav) {
+        expect(point.cashLi + point.marketValueLi).toBe(point.totalEquityLi);
+      }
+      expect(runResult.dailyNav[3].marketValueLi).toBe(0n);
+      expect(runResult.dailyNav[3].totalEquityLi).toBeGreaterThan(
+        1_000_000_000n,
+      );
+    });
+
+    it('rejects invalid engine construction options fail-closed', () => {
+      expect(
+        () =>
+          new PortfolioEngine({
+            strategies: [],
+            ledgerOptions: {
+              cashPoolMode: 'SHARED_POOL',
+              initialCashLi: 1_000_000_000n,
+            },
+          }),
+      ).toThrow(InvalidPortfolioEngineConfigError);
+
+      expect(
+        () =>
+          new PortfolioEngine({
+            strategies: [
+              {
+                strategyId: 's1',
+                schedule: {
+                  strategyId: 's1',
+                  decisionTicks: ['EOD_SENTINEL_1450'],
+                  exitTicks: [],
+                },
+                optimizer: new PassThroughEventOptimizer(),
+              },
+            ],
+          }),
+      ).toThrow(InvalidPortfolioEngineConfigError);
+    });
+  });
+});

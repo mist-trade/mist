@@ -99,3 +99,21 @@ export class InvalidExitStateError extends PortfolioEngineError {
     super('INVALID_EXIT_STATE', message);
   }
 }
+
+export class InvalidRebalancerConfigError extends PortfolioEngineError {
+  constructor(message: string) {
+    super('INVALID_REBALANCER_CONFIG', message);
+  }
+}
+
+export class InvalidBrokerOrderError extends PortfolioEngineError {
+  constructor(message: string) {
+    super('INVALID_BROKER_ORDER', message);
+  }
+}
+
+export class InvalidPortfolioEngineConfigError extends PortfolioEngineError {
+  constructor(message: string) {
+    super('INVALID_PORTFOLIO_ENGINE_CONFIG', message);
+  }
+}

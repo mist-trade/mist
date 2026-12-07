@@ -1,0 +1,470 @@
+import type { StrategyBar } from '@app/market-data';
+import {
+  MarketRiskRegime,
+  createAllInWithBuffer,
+  yuanToLi,
+} from '@app/strategy';
+import {
+  AllInSingleAssetSizer,
+  InvalidRebalancerConfigError,
+  PortfolioLedger,
+  PriorityCappedAllocator,
+  TargetWeightDiffRebalancer,
+  TickBlackboard,
+  createEntryAnchorEnvelope,
+  type PanelSlice,
+  type TargetIntent,
+} from '@app/portfolio-engine';
+
+function makeBar(
+  securityCode: string,
+  close: number,
+  timestamp: Date,
+  overrides: Partial<StrategyBar> = {},
+): StrategyBar {
+  return {
+    securityCode,
+    source: 'qmt',
+    period: 1440,
+    timestamp,
+    type: 'complete',
+    open: overrides.open ?? close,
+    high: overrides.high ?? close,
+    low: overrides.low ?? close,
+    close,
+    volume: overrides.volume ?? '1000000',
+    amount: overrides.amount ?? '10000000',
+    ...(overrides.isSuspended !== undefined
+      ? { isSuspended: overrides.isSuspended }
+      : {}),
+  };
+}
+
+function makeSlice(
+  bars: readonly StrategyBar[],
+  effectiveTime = new Date('2026-06-01T06:50:00.000Z'),
+): PanelSlice {
+  const barsBySecurity = new Map<string, StrategyBar>();
+  const tradableMask = new Map<string, boolean>();
+  for (const bar of bars) {
+    barsBySecurity.set(bar.securityCode, bar);
+    tradableMask.set(bar.securityCode, bar.isSuspended !== true);
+  }
+  return {
+    effectiveTime,
+    tickKind: 'EOD_SENTINEL_1450',
+    barsBySecurity,
+    tradableMask,
+    blackboard: new TickBlackboard().freeze(),
+  };
+}
+
+describe('Two-phase real-cash rebalancers ([5] & [7])', () => {
+  const t1 = new Date('2026-06-01T06:50:00.000Z');
+  const anchor = (priceLi: bigint, pluginId = 'plugin.test') =>
+    createEntryAnchorEnvelope({
+      signalAnchorPriceLi: priceLi,
+      originPluginId: pluginId,
+    });
+
+  describe('AllInSingleAssetSizer(0.95)', () => {
+    it('outputs CASH_BUFFER_RATIO using createAllInWithBuffer(0.95) instead of totalEquity * targetWeight', () => {
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'ISOLATED',
+        initialCashByStrategyLi: { 'cys-cyc': 1_000_000_000n },
+      });
+      const slice = makeSlice([makeBar('510300.SH', 4.0, t1)], t1);
+      const sizer = new AllInSingleAssetSizer(0.95);
+
+      const buyIntent: TargetIntent = {
+        strategyId: 'cys-cyc',
+        securityCode: '510300.SH',
+        effectiveTime: t1,
+        source: 'ALPHA',
+        mode: 'EVENT',
+        targetWeight: 0.5, // 离散 BUY 绝不按 0.5 * totalEquity 反算
+        priorityScore: 100,
+        entryAnchors: anchor(4000n, 'plugin.tactical.cyc-breakthrough'),
+      };
+
+      expect(
+        sizer.planSellOrders({
+          slice,
+          finalIntents: [buyIntent],
+          ledger: ledger.snapshot(t1),
+        }),
+      ).toEqual([]);
+
+      const buyOrders = sizer.planBuyOrders({
+        slice,
+        finalIntents: [buyIntent],
+        ledgerAfterSells: ledger.snapshot(t1),
+      });
+
+      const expectedQty = createAllInWithBuffer(0.95)({
+        cashLi: 1_000_000_000n,
+        priceLi: yuanToLi(4.0),
+        lotSize: 100,
+      }).quantity;
+
+      expect(buyOrders).toHaveLength(1);
+      expect(buyOrders[0].sizing).toEqual({
+        kind: 'CASH_BUFFER_RATIO',
+        bufferRatio: 0.95,
+        requestedQuantity: expectedQty, // 237_500, NOT 125_000
+      });
+      expect(buyOrders[0].entryAnchors?.originPluginId).toBe(
+        'plugin.tactical.cyc-breakthrough',
+      );
+    });
+
+    it('halves buffer under ELEVATED_RISK macroRegime and consolidates same-key exit over buy', () => {
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'ISOLATED',
+        initialCashByStrategyLi: { 'cys-cyc': 1_000_000_000n },
+      });
+      const slice = makeSlice([makeBar('510300.SH', 4.0, t1)], t1);
+      const sizer = new AllInSingleAssetSizer({
+        bufferRatio: 0.95,
+        macroRegime: {
+          regime: MarketRiskRegime.ELEVATED_RISK,
+          marketAtrPercentile: 0.9,
+          isLiquidityFrozen: false,
+        },
+      });
+
+      const buyIntent: TargetIntent = {
+        strategyId: 'cys-cyc',
+        securityCode: '510300.SH',
+        effectiveTime: t1,
+        source: 'ALPHA',
+        mode: 'EVENT',
+        targetWeight: 1.0,
+        priorityScore: 100,
+        entryAnchors: anchor(4000n),
+      };
+      const buyOrders = sizer.planBuyOrders({
+        slice,
+        finalIntents: [buyIntent],
+        ledgerAfterSells: ledger.snapshot(t1),
+      });
+      const expectedQty = createAllInWithBuffer(0.95)({
+        cashLi: 1_000_000_000n,
+        priceLi: 4000n,
+        lotSize: 100,
+        macroRegime: {
+          regime: MarketRiskRegime.ELEVATED_RISK,
+          marketAtrPercentile: 0.9,
+          isLiquidityFrozen: false,
+        },
+      }).quantity;
+      expect(buyOrders[0].sizing).toEqual({
+        kind: 'CASH_BUFFER_RATIO',
+        bufferRatio: 0.95,
+        requestedQuantity: expectedQty,
+      });
+
+      // Open position, unlock T+1, test same-key exit overrides buy & partial scale
+      ledger.recordBuyFill({
+        strategyId: 'cys-cyc',
+        securityCode: '510300.SH',
+        shares: 1000,
+        priceLi: 4000n,
+        effectiveTime: t1,
+        entryAnchors: anchor(4000n),
+        feesLi: 0n,
+      });
+      ledger.settleDayClose(t1);
+
+      const exitIntent: TargetIntent = {
+        strategyId: 'cys-cyc',
+        securityCode: '510300.SH',
+        effectiveTime: t1,
+        source: 'RISK_EXIT',
+        mode: 'EVENT',
+        scaleCurrentPosition: 0.4, // sell 600 shares
+        urgentRiskCut: true,
+        reason: 'atr_defense',
+      };
+
+      const sells = sizer.planSellOrders({
+        slice,
+        finalIntents: [buyIntent, exitIntent],
+        ledger: ledger.snapshot(t1),
+      });
+      expect(sells).toHaveLength(1);
+      expect(sells[0].side).toBe('SELL');
+      expect(sells[0].sizing).toEqual({ kind: 'EXACT_SHARES', shares: 600 });
+      expect(sells[0].urgentRiskCut).toBe(true);
+      expect(sells[0].intentSource).toBe('RISK_EXIT');
+
+      // Same-key exit suppresses buy in planBuyOrders
+      const buysAfterConflict = sizer.planBuyOrders({
+        slice,
+        finalIntents: [buyIntent, exitIntent],
+        ledgerAfterSells: ledger.snapshot(t1),
+      });
+      expect(buysAfterConflict).toHaveLength(0);
+    });
+  });
+
+  describe('TargetWeightDiffRebalancer', () => {
+    it('enforces rebalance tolerance for drifts while bypassing tolerance for full exit / RISK_EXIT', () => {
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: 1_000_000_000n,
+      });
+      ledger.recordBuyFill({
+        strategyId: 'cs-rot',
+        securityCode: '510300.SH',
+        shares: 50_000, // 500,000 yuan at 10.0 = 50% equity
+        priceLi: 10_000n,
+        effectiveTime: t1,
+        entryAnchors: anchor(10_000n),
+        feesLi: 0n,
+      });
+      ledger.settleDayClose(t1);
+
+      const slice = makeSlice([makeBar('510300.SH', 10.0, t1)], t1);
+      const rebalancer = new TargetWeightDiffRebalancer({
+        rebalanceToleranceWeight: 0.03,
+        feeEnabled: false,
+      });
+
+      // Drift 50% -> 48% (diff 2% <= 3% tolerance): no sell
+      const minorTrim: TargetIntent = {
+        strategyId: 'cs-rot',
+        securityCode: '510300.SH',
+        effectiveTime: t1,
+        source: 'ALPHA',
+        mode: 'WEIGHT',
+        targetWeight: 0.48,
+      };
+      expect(
+        rebalancer.planSellOrders({
+          slice,
+          finalIntents: [minorTrim],
+          ledger: ledger.snapshot(t1),
+        }),
+      ).toEqual([]);
+
+      // Drift 50% -> 52% (diff 2% <= 3% tolerance): no buy
+      const minorAdd: TargetIntent = {
+        ...minorTrim,
+        targetWeight: 0.52,
+      };
+      expect(
+        rebalancer.planBuyOrders({
+          slice,
+          finalIntents: [minorAdd],
+          ledgerAfterSells: ledger.snapshot(t1),
+        }),
+      ).toEqual([]);
+
+      // Full liquidation targetWeight = 0 ALWAYS bypasses tolerance
+      const fullExit: TargetIntent = {
+        ...minorTrim,
+        targetWeight: 0,
+      };
+      const sells = rebalancer.planSellOrders({
+        slice,
+        finalIntents: [fullExit],
+        ledger: ledger.snapshot(t1),
+      });
+      expect(sells).toHaveLength(1);
+      expect(sells[0].sizing).toEqual({ kind: 'EXACT_SHARES', shares: 50_000 });
+    });
+
+    it('applies PRO_RATA_SCALE on real cash shortfall and skips orders scaled below 100 shares', () => {
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: 1_000_000_000n, // 1,000,000 yuan
+      });
+      // Holding X worth 800,000 yuan (sell deferred -> real cash only 200,000 yuan!)
+      ledger.recordBuyFill({
+        strategyId: 'cs-rot',
+        securityCode: '510050.SH',
+        shares: 80_000,
+        priceLi: 10_000n,
+        effectiveTime: t1,
+        entryAnchors: anchor(10_000n),
+        feesLi: 0n,
+      });
+      ledger.settleDayClose(t1);
+
+      // Buy A (price 10.0, target 0.4 -> wants 400k), B (price 10.0, target 0.4 -> wants 400k),
+      // C (price 500.0, target 0.06 -> wants 60k = 100 shares, scaled 200/860 ~ 13.9k < 50k = 1 lot -> skipped!)
+      const slice = makeSlice(
+        [
+          makeBar('510050.SH', 10.0, t1),
+          makeBar('510300.SH', 10.0, t1),
+          makeBar('510500.SH', 10.0, t1),
+          makeBar('600519.SH', 500.0, t1),
+        ],
+        t1,
+      );
+
+      const rebalancer = new TargetWeightDiffRebalancer({
+        feeEnabled: false,
+      });
+      expect(rebalancer.cashShortfallPolicy).toBe('PRO_RATA_SCALE');
+
+      const intents: TargetIntent[] = [
+        {
+          strategyId: 'cs-rot',
+          securityCode: '510300.SH',
+          effectiveTime: t1,
+          source: 'ALPHA',
+          mode: 'WEIGHT',
+          targetWeight: 0.4,
+          priorityScore: 90,
+          entryAnchors: anchor(10_000n),
+        },
+        {
+          strategyId: 'cs-rot',
+          securityCode: '510500.SH',
+          effectiveTime: t1,
+          source: 'ALPHA',
+          mode: 'WEIGHT',
+          targetWeight: 0.4,
+          priorityScore: 80,
+          entryAnchors: anchor(10_000n),
+        },
+        {
+          strategyId: 'cs-rot',
+          securityCode: '600519.SH',
+          effectiveTime: t1,
+          source: 'ALPHA',
+          mode: 'WEIGHT',
+          targetWeight: 0.06,
+          priorityScore: 70,
+          entryAnchors: anchor(500_000n),
+        },
+      ];
+
+      // Real cash in ledgerAfterSells is 200,000 yuan (200_000_000n Li)
+      const buys = rebalancer.planBuyOrders({
+        slice,
+        finalIntents: intents,
+        ledgerAfterSells: ledger.snapshot(t1),
+      });
+
+      // C (600519.SH) scales below 100 shares -> skipped; A & B both scaled down pro-rata
+      expect(buys.map((b) => b.securityCode)).toEqual([
+        '510300.SH',
+        '510500.SH',
+      ]);
+      const sharesA =
+        buys[0].sizing.kind === 'EXACT_SHARES' ? buys[0].sizing.shares : 0;
+      const sharesB =
+        buys[1].sizing.kind === 'EXACT_SHARES' ? buys[1].sizing.shares : 0;
+      expect(sharesA).toBe(sharesB);
+      expect(sharesA % 100).toBe(0);
+      expect(sharesA).toBeGreaterThan(0);
+      expect(sharesA).toBeLessThan(40_000);
+      // Total spend strictly <= real available cash (200,000 yuan)
+      expect(BigInt(sharesA + sharesB) * 10_000n).toBeLessThanOrEqual(
+        200_000_000n,
+      );
+    });
+  });
+
+  describe('PriorityCappedAllocator', () => {
+    it('defaults to PRIORITY_TRUNCATE: buys highest-priority full and abandons tail weak signals', () => {
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: 1_000_000_000n,
+      });
+      // Holding blocked asset worth 500,000 yuan -> real cash = 500,000 yuan
+      ledger.recordBuyFill({
+        strategyId: 'cta-sector',
+        securityCode: '510050.SH',
+        shares: 50_000,
+        priceLi: 10_000n,
+        effectiveTime: t1,
+        entryAnchors: anchor(10_000n),
+        feesLi: 0n,
+      });
+
+      const slice = makeSlice(
+        [
+          makeBar('510050.SH', 10.0, t1),
+          makeBar('512480.SH', 10.0, t1),
+          makeBar('515030.SH', 10.0, t1),
+          makeBar('512010.SH', 10.0, t1),
+        ],
+        t1,
+      );
+
+      const allocator = new PriorityCappedAllocator({ feeEnabled: false });
+      expect(allocator.cashShortfallPolicy).toBe('PRIORITY_TRUNCATE');
+
+      const intents: TargetIntent[] = [
+        {
+          strategyId: 'cta-sector',
+          securityCode: '512010.SH',
+          effectiveTime: t1,
+          source: 'ALPHA',
+          mode: 'EVENT',
+          targetWeight: 0.35, // wants 350k
+          priorityScore: 60,
+          entryAnchors: anchor(10_000n),
+        },
+        {
+          strategyId: 'cta-sector',
+          securityCode: '512480.SH',
+          effectiveTime: t1,
+          source: 'ALPHA',
+          mode: 'EVENT',
+          targetWeight: 0.4, // wants 400k (fits in 500k -> bought FULL!)
+          priorityScore: 95,
+          entryAnchors: anchor(10_000n),
+        },
+        {
+          strategyId: 'cta-sector',
+          securityCode: '515030.SH',
+          effectiveTime: t1,
+          source: 'ALPHA',
+          mode: 'EVENT',
+          targetWeight: 0.35, // wants 350k (> remaining 100k -> truncated!)
+          priorityScore: 80,
+          entryAnchors: anchor(10_000n),
+        },
+      ];
+
+      const buys = allocator.planBuyOrders({
+        slice,
+        finalIntents: intents,
+        ledgerAfterSells: ledger.snapshot(t1),
+      });
+
+      expect(buys).toHaveLength(1);
+      expect(buys[0].securityCode).toBe('512480.SH');
+      expect(buys[0].sizing).toEqual({
+        kind: 'EXACT_SHARES',
+        shares: 40_000,
+      });
+    });
+
+    it('rejects invalid configuration parameters fail-closed', () => {
+      expect(() => new AllInSingleAssetSizer(0)).toThrow(
+        InvalidRebalancerConfigError,
+      );
+      expect(() => new AllInSingleAssetSizer({ lotSize: -100 })).toThrow(
+        InvalidRebalancerConfigError,
+      );
+      expect(
+        () =>
+          new TargetWeightDiffRebalancer({
+            rebalanceToleranceLi: -1n,
+          }),
+      ).toThrow(InvalidRebalancerConfigError);
+      expect(
+        () =>
+          new PriorityCappedAllocator({
+            maxNotionalPerOrderLi: 0n,
+          }),
+      ).toThrow(InvalidRebalancerConfigError);
+    });
+  });
+});

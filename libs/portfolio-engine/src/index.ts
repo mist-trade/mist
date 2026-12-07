@@ -8,3 +8,6 @@ export * from './lockout';
 export * from './arbiter';
 export * from './optimizer';
 export * from './exit';
+export * from './rebalancer';
+export * from './broker';
+export * from './engine';

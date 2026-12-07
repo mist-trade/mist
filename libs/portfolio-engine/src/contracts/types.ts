@@ -406,6 +406,8 @@ export type OrderSizingSpec =
 
 export type PortfolioOrderSide = 'BUY' | 'SELL';
 
+export type PortfolioOrderType = 'MARKET' | 'LIMIT' | 'STOP';
+
 export interface OrderRequest {
   readonly strategyId: StrategyId;
   readonly securityCode: SecurityCode;
@@ -413,6 +415,10 @@ export interface OrderRequest {
   readonly sizing: OrderSizingSpec;
   readonly priorityScore: number;
   readonly urgentRiskCut?: boolean;
+  readonly intentSource?: TargetIntentSource;
+  readonly orderType?: PortfolioOrderType;
+  readonly stopPriceLi?: Li;
+  readonly limitPriceLi?: Li;
   readonly entryAnchors?: EntryAnchorEnvelope;
   readonly reason?: string;
 }

@@ -1,0 +1,1299 @@
+import { yuanToLi, type Li } from '@app/strategy';
+import { validateCrossSectionalIntents } from '../adapter/cross-sectional-plugin';
+import { DefaultTimeSeriesPluginAdapter } from '../adapter/time-series-plugin.adapter';
+import {
+  PriorityStrategyBudgetArbiter,
+  computeStrategyLockedMinWeights,
+  type StrategyArbiterRule,
+} from '../arbiter/strategy-budget-arbiter';
+import {
+  TickBlackboard,
+  createContextKey,
+  type ReadonlyTickBlackboard,
+} from '../blackboard/tick-blackboard';
+import type {
+  BrokerExecutionMode,
+  BrokerFillRecord,
+  BrokerRejectionRecord,
+  DeferredSellOrder,
+} from '../broker/broker.types';
+import { MultiAssetBroker } from '../broker/multi-asset-broker';
+import {
+  assertValidStrategyId,
+  decodeStrategySecurityKey,
+  encodeStrategySecurityKey,
+  type EntryAnchorEnvelope,
+  type OrderRequest,
+  type PanelSlice,
+  type PortfolioLedgerSnapshot,
+  type PortfolioRebalancer,
+  type SecurityCode,
+  type StrategyBudgetArbiter,
+  type StrategyId,
+  type TargetAllocation,
+  type TargetIntent,
+  type TimeSeriesPluginAdapter,
+} from '../contracts/types';
+import { createEntryAnchorEnvelope } from '../envelope/entry-anchor-envelope';
+import { applyPositionExits } from '../exit/exit-orchestrator';
+import { InMemoryExitStateStore } from '../exit/exit-state-store';
+import type { InternalNettingReceipt } from '../ledger/ledger.types';
+import { PortfolioLedger } from '../ledger/portfolio-ledger';
+import {
+  InMemoryRiskLockoutRegistry,
+  mergeLockoutIntoBuyableMask,
+} from '../lockout/risk-lockout-registry';
+import { InvalidPortfolioEngineConfigError } from '../portfolio-engine.errors';
+import { AllInSingleAssetSizer } from '../rebalancer/all-in-single-asset.sizer';
+import {
+  compareOrderRequestsDeterministic,
+  computeTotalPortfolioEquityLi,
+  formatShanghaiTradingDay,
+} from '../rebalancer/rebalancer-shared';
+import { TargetWeightDiffRebalancer } from '../rebalancer/target-weight-diff.rebalancer';
+import type {
+  ContextBlackboardEvaluator,
+  DailyNavPointLi,
+  PortfolioEngineOptions,
+  PortfolioRunResult,
+  PortfolioStepResult,
+  RegisteredStrategyConfig,
+} from './engine.types';
+
+interface PendingNextBarBatch {
+  readonly signalTime: Date;
+  readonly finalIntents: readonly TargetIntent[];
+  readonly sellOrders: readonly OrderRequest[];
+  readonly presizedCashBufferBuys: readonly OrderRequest[];
+  readonly presizedBuyKeys: ReadonlySet<string>;
+}
+
+interface ExecutionRoundOutput {
+  readonly sellOrders: readonly OrderRequest[];
+  readonly buyOrders: readonly OrderRequest[];
+  readonly nettingFills: readonly InternalNettingReceipt[];
+  readonly sellFills: readonly BrokerFillRecord[];
+  readonly buyFills: readonly BrokerFillRecord[];
+  readonly rejections: readonly BrokerRejectionRecord[];
+  readonly deferredSells: readonly DeferredSellOrder[];
+}
+
+function isPositiveAlphaIntent(intent: TargetIntent): boolean {
+  if (intent.source !== 'ALPHA' || intent.urgentRiskCut === true) {
+    return false;
+  }
+  if (intent.targetWeight !== undefined) {
+    return intent.targetWeight > 0;
+  }
+  return intent.priorityScore !== undefined;
+}
+
+function isExplicitAlphaExitIntent(intent: TargetIntent): boolean {
+  return (
+    intent.urgentRiskCut === true ||
+    intent.targetWeight === 0 ||
+    intent.scaleCurrentPosition !== undefined
+  );
+}
+
+/**
+ * 统一组合引擎主循环（`PortfolioEngine`）：
+ *
+ * 严格串联单时点 `[0] → [7]` 9 步冻结流水线与交易日切换/日终结算：
+ * 1. `[0]` 预求值 context 插件写入 `TickBlackboard` 并强制 `freeze()`；
+ * 2. `[1]` 仅按各策略 `decisionTicks` 唤醒 Alpha 插件（`DefaultTimeSeriesPluginAdapter` / `CrossSectionalPlugin`）；
+ * 3. `[2]` 推进 `InMemoryRiskLockoutRegistry` 并叠加至 `buyableMask`；
+ * 4. `[3A]` 调用 `StrategyBudgetArbiter` 下发 `maxBudgetRatio` / `allowNewEntries` / `forceLiquidateNonLocked`；
+ * 5. `[3B]` 注入 `computeStrategyLockedMinWeights` 调用各策略 `PortfolioOptimizer` 产出 `TargetAllocation[]`；
+ * 6. `[4]` 仅按各策略 `exitTicks` 唤醒 `PositionExitPlugin`（只读注入 `StrategyPositionView`），行使一票否决权并更新 `ExitStateStore` 与 `[2]` 冷却锁；
+ * 7. `[5]` 调用 `PortfolioRebalancer.planSellOrders()` 汇总全市场卖单（不提前按预计回款算买单）；
+ * 8. `[6]` 调用 `MultiAssetBroker.executeSells()` 真实结算卖单释放现金，同步清理已清仓或 `scaleLotsProRata()` 缩减 `ExitStateStore`；
+ * 9. `[7]` 基于 `[6]` 结算后的 `ledgerAfterSells` 调用 `PortfolioRebalancer.planBuyOrders()` → `MultiAssetBroker.executeBuys()`；
+ * 10. 交易日切换与 `MARKET_CLOSE_1500` 触发 `ledger.settleDayClose()`、`broker.settleDayClose()` 与 `lockoutRegistry.onTick(..., isNewTradingDay)`，
+ *     持续产出逐笔成交明细与逐日整数厘净值序列。
+ */
+export class PortfolioEngine {
+  readonly ledger: PortfolioLedger;
+  readonly lockoutRegistry: InMemoryRiskLockoutRegistry;
+  readonly arbiter: StrategyBudgetArbiter;
+  readonly exitStateStore: InMemoryExitStateStore;
+  readonly broker: MultiAssetBroker;
+  readonly executionMode: BrokerExecutionMode;
+
+  private readonly strategies: readonly RegisteredStrategyConfig[];
+  private readonly strategyById = new Map<
+    StrategyId,
+    RegisteredStrategyConfig
+  >();
+  private readonly adapterByStrategy = new Map<
+    StrategyId,
+    TimeSeriesPluginAdapter
+  >();
+  private readonly rebalancerByStrategy = new Map<
+    StrategyId,
+    PortfolioRebalancer
+  >();
+  private readonly defaultRebalancer: PortfolioRebalancer;
+  private readonly contextEvaluators: readonly ContextBlackboardEvaluator[];
+
+  private currentTradingDay: string | null = null;
+  private lastSettledTradingDay: string | null = null;
+  private pendingNextBarBatch: PendingNextBarBatch | null = null;
+
+  private readonly allFills: BrokerFillRecord[] = [];
+  private readonly allNettingFills: InternalNettingReceipt[] = [];
+  private readonly allRejections: BrokerRejectionRecord[] = [];
+  private readonly dailyNavByDay = new Map<string, DailyNavPointLi>();
+
+  constructor(options: PortfolioEngineOptions) {
+    if (!options || typeof options !== 'object') {
+      throw new InvalidPortfolioEngineConfigError(
+        'PortfolioEngine options must be a non-null object',
+      );
+    }
+    if (!Array.isArray(options.strategies) || options.strategies.length === 0) {
+      throw new InvalidPortfolioEngineConfigError(
+        'PortfolioEngine requires at least one registered strategy',
+      );
+    }
+
+    const validatedStrategies: RegisteredStrategyConfig[] = [];
+    for (let i = 0; i < options.strategies.length; i += 1) {
+      const cfg = options.strategies[i];
+      if (!cfg || typeof cfg !== 'object') {
+        throw new InvalidPortfolioEngineConfigError(
+          `strategies[${i}] must be a non-null object`,
+        );
+      }
+      assertValidStrategyId(cfg.strategyId);
+      if (this.strategyById.has(cfg.strategyId)) {
+        throw new InvalidPortfolioEngineConfigError(
+          `Duplicate strategyId registered: ${cfg.strategyId}`,
+        );
+      }
+      if (!cfg.schedule || cfg.schedule.strategyId !== cfg.strategyId) {
+        throw new InvalidPortfolioEngineConfigError(
+          `Strategy ${cfg.strategyId} schedule.strategyId must match strategyId`,
+        );
+      }
+      if (!cfg.optimizer || typeof cfg.optimizer.optimize !== 'function') {
+        throw new InvalidPortfolioEngineConfigError(
+          `Strategy ${cfg.strategyId} requires a valid PortfolioOptimizer`,
+        );
+      }
+      validatedStrategies.push(cfg);
+      this.strategyById.set(cfg.strategyId, cfg);
+    }
+    this.strategies = Object.freeze(validatedStrategies);
+
+    if (options.ledger) {
+      this.ledger = options.ledger;
+    } else if (options.ledgerOptions) {
+      this.ledger = new PortfolioLedger(options.ledgerOptions);
+    } else {
+      throw new InvalidPortfolioEngineConfigError(
+        'PortfolioEngine requires either ledger or ledgerOptions',
+      );
+    }
+
+    this.lockoutRegistry =
+      options.lockoutRegistry ?? new InMemoryRiskLockoutRegistry();
+    this.exitStateStore =
+      options.exitStateStore ?? new InMemoryExitStateStore();
+    this.defaultRebalancer =
+      options.rebalancer ?? new TargetWeightDiffRebalancer();
+    this.contextEvaluators = Object.freeze([
+      ...(options.contextEvaluators ?? []),
+    ]);
+
+    if (options.arbiter) {
+      this.arbiter = options.arbiter;
+    } else {
+      const rules: StrategyArbiterRule[] = this.strategies.map((cfg) => ({
+        strategyId: cfg.strategyId,
+        ...cfg.arbiterRule,
+      }));
+      this.arbiter = new PriorityStrategyBudgetArbiter({
+        rules,
+        ...options.arbiterOptions,
+      });
+    }
+
+    if (options.broker) {
+      this.broker = options.broker;
+    } else {
+      this.broker = new MultiAssetBroker({
+        nettingMode: this.ledger.nettingMode,
+        ...(options.executionMode !== undefined
+          ? { executionMode: options.executionMode }
+          : {}),
+        ...options.brokerOptions,
+      });
+    }
+
+    this.executionMode = options.executionMode ?? this.broker.executionMode;
+
+    for (const cfg of this.strategies) {
+      this.adapterByStrategy.set(
+        cfg.strategyId,
+        cfg.timeSeriesAdapter ?? new DefaultTimeSeriesPluginAdapter(),
+      );
+      this.rebalancerByStrategy.set(
+        cfg.strategyId,
+        cfg.rebalancer ?? this.defaultRebalancer,
+      );
+    }
+  }
+
+  getFills(): readonly BrokerFillRecord[] {
+    return Object.freeze([...this.allFills]);
+  }
+
+  getNettingFills(): readonly InternalNettingReceipt[] {
+    return Object.freeze([...this.allNettingFills]);
+  }
+
+  getRejections(): readonly BrokerRejectionRecord[] {
+    return Object.freeze([...this.allRejections]);
+  }
+
+  getDailyNavSeries(): readonly DailyNavPointLi[] {
+    return Object.freeze([...this.dailyNavByDay.values()]);
+  }
+
+  /**
+   * 批量推进完整时间切片序列。
+   */
+  async run(
+    slices: Iterable<PanelSlice> | AsyncIterable<PanelSlice>,
+  ): Promise<PortfolioRunResult> {
+    const steps: PortfolioStepResult[] = [];
+    for await (const slice of slices) {
+      const stepResult = await this.step(slice);
+      steps.push(stepResult);
+    }
+
+    return Object.freeze({
+      steps: Object.freeze(steps),
+      fills: this.getFills(),
+      nettingFills: this.getNettingFills(),
+      rejections: this.getRejections(),
+      deferredSells: this.broker.getDeferredSellOrders(),
+      dailyNav: this.getDailyNavSeries(),
+      finalLedgerSnapshot: this.ledger.snapshot(),
+    });
+  }
+
+  /**
+   * 单时点推进：严格执行 `[0] → [7]` 9 步流水线与交易日结算。
+   */
+  async step(slice: PanelSlice): Promise<PortfolioStepResult> {
+    if (!slice || typeof slice !== 'object') {
+      throw new InvalidPortfolioEngineConfigError(
+        'PanelSlice must be a non-null object',
+      );
+    }
+    if (
+      !(slice.effectiveTime instanceof Date) ||
+      Number.isNaN(slice.effectiveTime.getTime())
+    ) {
+      throw new InvalidPortfolioEngineConfigError(
+        'PanelSlice.effectiveTime must be a valid Date',
+      );
+    }
+
+    const tradingDay = formatShanghaiTradingDay(slice.effectiveTime);
+    const isNewTradingDay =
+      this.currentTradingDay !== null && tradingDay !== this.currentTradingDay;
+
+    // 交易日切换时若上一交易日尚未执行日终解锁，则先行结算 T+1 与昨日收盘价
+    if (
+      isNewTradingDay &&
+      this.currentTradingDay !== null &&
+      this.lastSettledTradingDay !== this.currentTradingDay
+    ) {
+      this.ledger.settleDayClose();
+      this.broker.settleDayClose();
+      this.lastSettledTradingDay = this.currentTradingDay;
+    }
+    this.currentTradingDay = tradingDay;
+
+    // [0] 预求值 context 插件写入 TickBlackboard 并强制 freeze()
+    const frozenSlice = await this.prepareFrozenSlice(slice);
+    this.broker.observeSliceBars(frozenSlice);
+
+    const stepSellOrders: OrderRequest[] = [];
+    const stepBuyOrders: OrderRequest[] = [];
+    const stepNettingFills: InternalNettingReceipt[] = [];
+    const stepSellFills: BrokerFillRecord[] = [];
+    const stepBuyFills: BrokerFillRecord[] = [];
+    const stepRejections: BrokerRejectionRecord[] = [];
+
+    // next_bar_open 模式：本 Bar 开盘先行结算上一切片挂起的委托及历史顺延卖单
+    if (
+      this.executionMode === 'next_bar_open' &&
+      (this.pendingNextBarBatch !== null ||
+        this.broker.getDeferredSellOrders().length > 0)
+    ) {
+      const pending = this.pendingNextBarBatch;
+      this.pendingNextBarBatch = null;
+      const openExec = this.executePendingNextBarBatch(frozenSlice, pending);
+      stepSellOrders.push(...openExec.sellOrders);
+      stepBuyOrders.push(...openExec.buyOrders);
+      stepNettingFills.push(...openExec.nettingFills);
+      stepSellFills.push(...openExec.sellFills);
+      stepBuyFills.push(...openExec.buyFills);
+      stepRejections.push(...openExec.rejections);
+    }
+
+    // [1] 仅按各策略 decisionTicks 唤醒 Alpha 插件；未订阅策略完全休眠不误清仓
+    const awakenedDecisionStrategies: StrategyId[] = [];
+    const alphaIntentsByStrategy = new Map<
+      StrategyId,
+      readonly TargetIntent[]
+    >();
+
+    for (const cfg of this.strategies) {
+      if (!cfg.schedule.decisionTicks.includes(frozenSlice.tickKind)) {
+        continue;
+      }
+      awakenedDecisionStrategies.push(cfg.strategyId);
+      const intents = await this.evaluateAlphaPlugins(cfg, frozenSlice);
+      alphaIntentsByStrategy.set(cfg.strategyId, intents);
+    }
+
+    // [2] 推进冷却锁并叠加至 buyableMask（不破坏休眠策略的 UNTIL_SIGNAL_RESETS 锁）
+    const activeAlphaKeys = this.collectActiveAlphaKeys(
+      awakenedDecisionStrategies,
+      alphaIntentsByStrategy,
+    );
+    this.lockoutRegistry.onTick(
+      frozenSlice.effectiveTime,
+      activeAlphaKeys,
+      isNewTradingDay,
+    );
+
+    const buyableMaskByStrategy = new Map<
+      StrategyId,
+      ReadonlyMap<SecurityCode, boolean>
+    >();
+    for (const strategyId of awakenedDecisionStrategies) {
+      buyableMaskByStrategy.set(
+        strategyId,
+        mergeLockoutIntoBuyableMask(
+          this.lockoutRegistry,
+          strategyId,
+          frozenSlice.tradableMask,
+          frozenSlice.effectiveTime,
+        ),
+      );
+    }
+
+    // [3A] 跨策略资金仲裁
+    const ledgerBeforeSells = this.ledger.snapshot(frozenSlice.effectiveTime);
+    const directives = this.arbiter.arbitrate({
+      slice: frozenSlice,
+      tickKind: frozenSlice.tickKind,
+      alphaIntentsByStrategy,
+      ledger: ledgerBeforeSells,
+    });
+
+    // [3B] 策略内组合优化（注入 T+1/停牌不可卖底仓下界 lockedMinWeights）
+    const finalIntentsByKey = new Map<string, TargetIntent>();
+
+    for (const cfg of this.strategies) {
+      const directive = directives.get(cfg.strategyId);
+      const isAwakened = awakenedDecisionStrategies.includes(cfg.strategyId);
+      const currentHeldCodes = this.getHeldCodesForStrategy(
+        cfg.strategyId,
+        ledgerBeforeSells,
+      );
+      const lockedMinWeights = computeStrategyLockedMinWeights(
+        cfg.strategyId,
+        frozenSlice,
+        ledgerBeforeSells,
+      );
+
+      // PREEMPT_LIQUIDATE：高优策略抢占清仓低优策略非锁定老持仓
+      if (directive?.forceLiquidateNonLocked === true) {
+        for (const heldCode of currentHeldCodes) {
+          const lockedFloor = lockedMinWeights.get(heldCode) ?? 0;
+          const intent: TargetIntent = Object.freeze({
+            strategyId: cfg.strategyId,
+            securityCode: heldCode,
+            effectiveTime: new Date(frozenSlice.effectiveTime.getTime()),
+            source: 'ALPHA',
+            mode: 'WEIGHT',
+            targetWeight: lockedFloor,
+            priorityScore: 0,
+            reason: directive.reason,
+          });
+          finalIntentsByKey.set(
+            encodeStrategySecurityKey({
+              strategyId: cfg.strategyId,
+              securityCode: heldCode,
+            }),
+            intent,
+          );
+        }
+        continue;
+      }
+
+      if (!isAwakened) {
+        continue;
+      }
+
+      const rawAlphaIntents = alphaIntentsByStrategy.get(cfg.strategyId) ?? [];
+
+      // FREEZE_NEW_ONLY / regime_blocked：禁止新开仓且不强砍老持仓，仅放行显式卖出意图
+      if (directive !== undefined && !directive.allowNewEntries) {
+        for (const alphaIntent of rawAlphaIntents) {
+          if (
+            isExplicitAlphaExitIntent(alphaIntent) &&
+            currentHeldCodes.has(alphaIntent.securityCode)
+          ) {
+            finalIntentsByKey.set(
+              encodeStrategySecurityKey({
+                strategyId: cfg.strategyId,
+                securityCode: alphaIntent.securityCode,
+              }),
+              alphaIntent,
+            );
+          }
+        }
+        continue;
+      }
+
+      const buyableMask =
+        buyableMaskByStrategy.get(cfg.strategyId) ?? frozenSlice.tradableMask;
+      const tickExposureCap =
+        cfg.schedule.exposureCapByTick?.[frozenSlice.tickKind];
+      let grossExposureCap = directive?.maxBudgetRatio ?? 1.0;
+      if (tickExposureCap !== undefined) {
+        grossExposureCap = Math.min(grossExposureCap, tickExposureCap);
+      }
+      grossExposureCap = Math.min(1, Math.max(0, grossExposureCap));
+
+      const allocations = cfg.optimizer.optimize({
+        strategyId: cfg.strategyId,
+        slice: frozenSlice,
+        tickKind: frozenSlice.tickKind,
+        alphaIntents: rawAlphaIntents,
+        buyableMask,
+        currentHeldCodes,
+        lockedMinWeights,
+        grossExposureCap,
+      });
+
+      for (const allocation of allocations) {
+        const intent = this.allocationToTargetIntent(
+          allocation,
+          frozenSlice,
+          currentHeldCodes,
+        );
+        finalIntentsByKey.set(
+          encodeStrategySecurityKey({
+            strategyId: intent.strategyId,
+            securityCode: intent.securityCode,
+          }),
+          intent,
+        );
+      }
+    }
+
+    // [4] 独立风控出场层（仅按各策略 exitTicks 唤醒，只读注入 StrategyPositionView，拥一票否决权）
+    const awakenedExitStrategies: StrategyId[] = [];
+
+    for (const cfg of this.strategies) {
+      if (
+        !cfg.schedule.exitTicks.includes(frozenSlice.tickKind) ||
+        !cfg.exitPlugins ||
+        cfg.exitPlugins.length === 0
+      ) {
+        continue;
+      }
+      awakenedExitStrategies.push(cfg.strategyId);
+
+      const heldCodes = [
+        ...this.getHeldCodesForStrategy(cfg.strategyId, ledgerBeforeSells),
+      ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+      for (const securityCode of heldCodes) {
+        const key = { strategyId: cfg.strategyId, securityCode };
+        const positionView = this.ledger.getStrategyPositionView(key);
+        const exitResult = applyPositionExits({
+          slice: frozenSlice,
+          position: positionView,
+          plugins: cfg.exitPlugins,
+          exitStateStore: this.exitStateStore,
+          lockoutRegistry: this.lockoutRegistry,
+        });
+
+        if (exitResult.overrideIntent !== undefined) {
+          finalIntentsByKey.set(
+            encodeStrategySecurityKey(key),
+            exitResult.overrideIntent,
+          );
+          if (cfg.exitLockoutRule !== undefined) {
+            this.lockoutRegistry.lock(
+              key,
+              cfg.exitLockoutRule,
+              frozenSlice.effectiveTime,
+            );
+          }
+        }
+      }
+    }
+
+    const finalIntents = Object.freeze([...finalIntentsByKey.values()]);
+
+    // [5] -> [6] -> [7]：按撮合口径立即执行（same_bar_close）或挂起至下一根 Bar 开盘（next_bar_open）
+    if (this.executionMode === 'same_bar_close') {
+      const round = this.executeTwoPhaseSameBar(
+        frozenSlice,
+        finalIntents,
+        ledgerBeforeSells,
+      );
+      stepSellOrders.push(...round.sellOrders);
+      stepBuyOrders.push(...round.buyOrders);
+      stepNettingFills.push(...round.nettingFills);
+      stepSellFills.push(...round.sellFills);
+      stepBuyFills.push(...round.buyFills);
+      stepRejections.push(...round.rejections);
+    } else if (finalIntents.length > 0) {
+      const queuedSellOrders = this.planSellOrdersAcrossStrategies(
+        frozenSlice,
+        finalIntents,
+        ledgerBeforeSells,
+      );
+      const { presizedBuys, presizedKeys } =
+        this.presizeCashBufferBuysForNextBar(
+          frozenSlice,
+          finalIntents,
+          ledgerBeforeSells,
+        );
+      this.pendingNextBarBatch = {
+        signalTime: new Date(frozenSlice.effectiveTime.getTime()),
+        finalIntents,
+        sellOrders: queuedSellOrders,
+        presizedCashBufferBuys: presizedBuys,
+        presizedBuyKeys: presizedKeys,
+      };
+    }
+
+    const allStepFills = Object.freeze([...stepSellFills, ...stepBuyFills]);
+    this.allFills.push(...allStepFills);
+    this.allNettingFills.push(...stepNettingFills);
+    this.allRejections.push(...stepRejections);
+
+    // 收盘时触发日终结算（物理与逻辑 T+1 解冻 + 滚存昨日收盘价）
+    if (frozenSlice.tickKind === 'MARKET_CLOSE_1500') {
+      this.ledger.settleDayClose(frozenSlice.effectiveTime);
+      this.broker.settleDayClose();
+      this.lastSettledTradingDay = tradingDay;
+    }
+
+    const postLedgerSnapshot = this.ledger.snapshot(frozenSlice.effectiveTime);
+    const navPoint = this.computeDailyNavPoint(
+      tradingDay,
+      frozenSlice,
+      postLedgerSnapshot,
+    );
+    this.dailyNavByDay.set(tradingDay, navPoint);
+
+    return Object.freeze({
+      effectiveTime: new Date(frozenSlice.effectiveTime.getTime()),
+      tickKind: frozenSlice.tickKind,
+      tradingDay,
+      awakenedDecisionStrategies: Object.freeze(awakenedDecisionStrategies),
+      awakenedExitStrategies: Object.freeze(awakenedExitStrategies),
+      directives,
+      finalIntents,
+      sellOrders: Object.freeze(stepSellOrders),
+      buyOrders: Object.freeze(stepBuyOrders),
+      nettingFills: Object.freeze(stepNettingFills),
+      sellFills: Object.freeze(stepSellFills),
+      buyFills: Object.freeze(stepBuyFills),
+      fills: allStepFills,
+      rejections: Object.freeze(stepRejections),
+      deferredSells: this.broker.getDeferredSellOrders(),
+      ledgerSnapshot: postLedgerSnapshot,
+      navPoint,
+    });
+  }
+
+  private async prepareFrozenSlice(slice: PanelSlice): Promise<PanelSlice> {
+    if (
+      slice.blackboard instanceof TickBlackboard &&
+      !slice.blackboard.isFrozen()
+    ) {
+      for (const evaluator of this.contextEvaluators) {
+        await evaluator.evaluate(slice.blackboard, slice);
+      }
+      const frozenBoard = slice.blackboard.freeze();
+      return Object.freeze({
+        ...slice,
+        blackboard: frozenBoard,
+      });
+    }
+
+    if (this.contextEvaluators.length === 0) {
+      return Object.freeze({ ...slice });
+    }
+
+    const writable = new TickBlackboard();
+    this.copyReadonlyBlackboardEntries(slice.blackboard, writable, slice);
+    for (const evaluator of this.contextEvaluators) {
+      await evaluator.evaluate(writable, slice);
+    }
+    const frozenBoard = writable.freeze();
+    return Object.freeze({
+      ...slice,
+      blackboard: frozenBoard,
+    });
+  }
+
+  private copyReadonlyBlackboardEntries(
+    source: ReadonlyTickBlackboard,
+    target: TickBlackboard,
+    slice: PanelSlice,
+  ): void {
+    const globalKeys = source.keys?.() ?? [];
+    for (const keyId of globalKeys) {
+      const ctxKey = createContextKey<unknown>(keyId);
+      if (source.has(ctxKey)) {
+        target.set(ctxKey, source.get(ctxKey));
+      }
+    }
+
+    const scopedCodes = new Set<SecurityCode>(slice.barsBySecurity.keys());
+    if (source instanceof TickBlackboard) {
+      for (const code of source.scopedSecurities()) {
+        scopedCodes.add(code);
+      }
+    }
+
+    for (const code of scopedCodes) {
+      const keys = source.keys?.(code) ?? [];
+      for (const keyId of keys) {
+        const ctxKey = createContextKey<unknown>(keyId);
+        if (source.has(ctxKey, code)) {
+          target.set(ctxKey, source.get(ctxKey, code), code);
+        }
+      }
+    }
+  }
+
+  private async evaluateAlphaPlugins(
+    cfg: RegisteredStrategyConfig,
+    slice: PanelSlice,
+  ): Promise<readonly TargetIntent[]> {
+    const intents: TargetIntent[] = [];
+
+    if (cfg.crossSectionalPlugin !== undefined) {
+      const raw = await cfg.crossSectionalPlugin.evaluate({
+        strategyId: cfg.strategyId,
+        slice,
+        ...(cfg.crossSectionalParams !== undefined
+          ? { params: cfg.crossSectionalParams }
+          : {}),
+      });
+      const validated = validateCrossSectionalIntents(
+        cfg.strategyId,
+        slice,
+        raw,
+      );
+      intents.push(...validated);
+    }
+
+    if (cfg.timeSeriesPlugins && cfg.timeSeriesPlugins.length > 0) {
+      const adapter = this.adapterByStrategy.get(cfg.strategyId)!;
+      const universe = cfg.universeCodes
+        ? [...cfg.universeCodes]
+        : [...slice.barsBySecurity.keys()].sort((a, b) =>
+            a < b ? -1 : a > b ? 1 : 0,
+          );
+
+      for (const securityCode of universe) {
+        const ctx = adapter.adaptSliceToFactorContext(slice, securityCode);
+        for (const entry of cfg.timeSeriesPlugins) {
+          const opinion = await entry.plugin.evaluate(ctx, entry.params);
+          if (
+            opinion.action === 'NEUTRAL' &&
+            entry.signalIntent !== 'RISK_CUT'
+          ) {
+            continue;
+          }
+          const mapped =
+            adapter instanceof DefaultTimeSeriesPluginAdapter
+              ? adapter.mapOpinionToTargetIntent(
+                  cfg.strategyId,
+                  securityCode,
+                  opinion,
+                  entry.signalIntent,
+                  {
+                    effectiveTime: slice.effectiveTime,
+                    originPluginId: entry.plugin.id,
+                  },
+                )
+              : adapter.mapOpinionToTargetIntent(
+                  cfg.strategyId,
+                  securityCode,
+                  opinion,
+                  entry.signalIntent,
+                );
+          intents.push(mapped);
+        }
+      }
+    }
+
+    return Object.freeze(intents);
+  }
+
+  private collectActiveAlphaKeys(
+    awakenedDecisionStrategies: readonly StrategyId[],
+    alphaIntentsByStrategy: ReadonlyMap<StrategyId, readonly TargetIntent[]>,
+  ): ReadonlySet<string> {
+    const activeKeys = new Set<string>();
+    const awakenedSet = new Set(awakenedDecisionStrategies);
+
+    for (const [strategyId, intents] of alphaIntentsByStrategy) {
+      for (const intent of intents) {
+        if (isPositiveAlphaIntent(intent)) {
+          activeKeys.add(
+            encodeStrategySecurityKey({
+              strategyId,
+              securityCode: intent.securityCode,
+            }),
+          );
+        }
+      }
+    }
+
+    // 休眠策略的 UNTIL_SIGNAL_RESETS 锁不得因未唤醒而被误释放
+    for (const lock of this.lockoutRegistry.getActiveLocks()) {
+      if (lock.rule.kind !== 'UNTIL_SIGNAL_RESETS') {
+        continue;
+      }
+      const decoded = decodeStrategySecurityKey(lock.encodedKey);
+      if (!awakenedSet.has(decoded.strategyId)) {
+        activeKeys.add(lock.encodedKey);
+      }
+    }
+
+    return activeKeys;
+  }
+
+  private getHeldCodesForStrategy(
+    strategyId: StrategyId,
+    ledger: PortfolioLedgerSnapshot,
+  ): ReadonlySet<SecurityCode> {
+    const held = new Set<SecurityCode>();
+    for (const logical of ledger.logicalPositions.values()) {
+      if (
+        logical.strategyId === strategyId &&
+        logical.lifecycleState === 'OPENED' &&
+        logical.shares > 0
+      ) {
+        held.add(logical.securityCode);
+      }
+    }
+    return held;
+  }
+
+  private allocationToTargetIntent(
+    allocation: TargetAllocation,
+    slice: PanelSlice,
+    currentHeldCodes: ReadonlySet<SecurityCode>,
+  ): TargetIntent {
+    let entryAnchors: EntryAnchorEnvelope | undefined = allocation.entryAnchors;
+    if (
+      entryAnchors === undefined &&
+      allocation.targetWeight > 0 &&
+      !currentHeldCodes.has(allocation.securityCode)
+    ) {
+      const bar = slice.barsBySecurity.get(allocation.securityCode);
+      if (bar !== undefined && Number.isFinite(bar.close) && bar.close > 0) {
+        entryAnchors = createEntryAnchorEnvelope({
+          signalAnchorPriceLi: yuanToLi(bar.close),
+          originPluginId: allocation.originPluginId ?? allocation.strategyId,
+        });
+      }
+    }
+
+    return Object.freeze({
+      strategyId: allocation.strategyId,
+      securityCode: allocation.securityCode,
+      effectiveTime: new Date(slice.effectiveTime.getTime()),
+      source: 'ALPHA',
+      mode: allocation.mode,
+      targetWeight: allocation.targetWeight,
+      priorityScore: allocation.priorityScore,
+      ...(allocation.originPluginId !== undefined
+        ? { originPluginId: allocation.originPluginId }
+        : {}),
+      ...(allocation.reason !== undefined ? { reason: allocation.reason } : {}),
+      ...(entryAnchors !== undefined ? { entryAnchors } : {}),
+    });
+  }
+
+  private executeTwoPhaseSameBar(
+    slice: PanelSlice,
+    finalIntents: readonly TargetIntent[],
+    ledgerBeforeSells: PortfolioLedgerSnapshot,
+  ): ExecutionRoundOutput {
+    const preSellSharesByKey = this.captureOpenSharesByKey(ledgerBeforeSells);
+
+    // [5] 仅汇总全市场卖单（严禁按预计回款提前算买单）
+    const plannedSellOrders = this.planSellOrdersAcrossStrategies(
+      slice,
+      finalIntents,
+      ledgerBeforeSells,
+    );
+
+    let sellOrdersForExternal = plannedSellOrders;
+    let nettingFills: readonly InternalNettingReceipt[] = Object.freeze([]);
+    const nettedSellSharesByKey = new Map<string, number>();
+    const nettedBuySharesByKey = new Map<string, number>();
+    let residualNettedBuyOrders: readonly OrderRequest[] | null = null;
+    const nettingCandidateCodes = new Set<SecurityCode>();
+
+    // 可选 INTERNAL_NETTING：仅对与卖单同标的的跨策略买单基于现有真现金先行内部相抵
+    if (
+      this.broker.nettingMode === 'INTERNAL_NETTING' &&
+      this.ledger.nettingMode === 'INTERNAL_NETTING' &&
+      plannedSellOrders.length > 0
+    ) {
+      for (const sell of plannedSellOrders) {
+        nettingCandidateCodes.add(sell.securityCode);
+      }
+      const oppositeBuyIntents = finalIntents.filter(
+        (intent) =>
+          nettingCandidateCodes.has(intent.securityCode) &&
+          intent.source === 'ALPHA' &&
+          !intent.urgentRiskCut &&
+          intent.targetWeight !== undefined &&
+          intent.targetWeight > 0,
+      );
+
+      if (oppositeBuyIntents.length > 0) {
+        const nettingBuyOrders = this.planBuyOrdersAcrossStrategies(
+          slice,
+          oppositeBuyIntents,
+          ledgerBeforeSells,
+        );
+        if (nettingBuyOrders.length > 0) {
+          const nettingResult = this.broker.executeInternalNetting({
+            slice,
+            sellOrders: plannedSellOrders,
+            buyOrders: nettingBuyOrders,
+            ledger: this.ledger,
+            executionModeOverride: 'same_bar_close',
+          });
+          nettingFills = nettingResult.nettingFills;
+          sellOrdersForExternal = nettingResult.remainingSellOrders;
+          residualNettedBuyOrders = nettingResult.remainingBuyOrders;
+          for (const [k, v] of nettingResult.nettedSellSharesByKey) {
+            nettedSellSharesByKey.set(k, v);
+          }
+          for (const [k, v] of nettingResult.nettedBuySharesByKey) {
+            nettedBuySharesByKey.set(k, v);
+          }
+        }
+      }
+    }
+
+    // [6] 结算全部卖单，真实释放现金，同步更新 ExitStateStore
+    const sellResult = this.broker.executeSells({
+      slice,
+      orders: sellOrdersForExternal,
+      ledger: this.ledger,
+      executionModeOverride: 'same_bar_close',
+    });
+
+    this.syncExitStateStoreAfterSells(
+      preSellSharesByKey,
+      nettedSellSharesByKey,
+      sellResult.fills,
+    );
+
+    // [7] 仅基于 [6] 结算后的 ledgerAfterSells 真实可用现金规划并撮合买单
+    const ledgerAfterSells = this.ledger.snapshot(slice.effectiveTime);
+    const buyOrders = this.buildPostSellBuyOrders({
+      slice,
+      finalIntents,
+      ledgerAfterSells,
+      nettedBuySharesByKey,
+      residualNettedBuyOrders,
+    });
+
+    const buyResult = this.broker.executeBuys({
+      slice,
+      orders: buyOrders,
+      ledger: this.ledger,
+      executionModeOverride: 'same_bar_close',
+    });
+
+    return {
+      sellOrders: plannedSellOrders,
+      buyOrders,
+      nettingFills,
+      sellFills: sellResult.fills,
+      buyFills: buyResult.fills,
+      rejections: [...sellResult.rejections, ...buyResult.rejections],
+      deferredSells: sellResult.deferredSells,
+    };
+  }
+
+  private executePendingNextBarBatch(
+    slice: PanelSlice,
+    pending: PendingNextBarBatch | null,
+  ): ExecutionRoundOutput {
+    const ledgerBeforeSells = this.ledger.snapshot(slice.effectiveTime);
+    const preSellSharesByKey = this.captureOpenSharesByKey(ledgerBeforeSells);
+    const plannedSellOrders = pending?.sellOrders ?? Object.freeze([]);
+
+    let sellOrdersForExternal = plannedSellOrders;
+    let nettingFills: readonly InternalNettingReceipt[] = Object.freeze([]);
+    const nettedSellSharesByKey = new Map<string, number>();
+    const nettedBuySharesByKey = new Map<string, number>();
+    let residualNettedBuyOrders: readonly OrderRequest[] | null = null;
+
+    if (
+      pending !== null &&
+      this.broker.nettingMode === 'INTERNAL_NETTING' &&
+      this.ledger.nettingMode === 'INTERNAL_NETTING' &&
+      plannedSellOrders.length > 0
+    ) {
+      const sellCodes = new Set(plannedSellOrders.map((s) => s.securityCode));
+      const oppositeIntents = pending.finalIntents.filter(
+        (intent) =>
+          sellCodes.has(intent.securityCode) &&
+          intent.source === 'ALPHA' &&
+          !intent.urgentRiskCut &&
+          intent.targetWeight !== undefined &&
+          intent.targetWeight > 0,
+      );
+      if (oppositeIntents.length > 0) {
+        const candidateBuys = this.planBuyOrdersAcrossStrategies(
+          slice,
+          oppositeIntents,
+          ledgerBeforeSells,
+        );
+        if (candidateBuys.length > 0) {
+          const nettingResult = this.broker.executeInternalNetting({
+            slice,
+            sellOrders: plannedSellOrders,
+            buyOrders: candidateBuys,
+            ledger: this.ledger,
+            executionModeOverride: 'next_bar_open',
+          });
+          nettingFills = nettingResult.nettingFills;
+          sellOrdersForExternal = nettingResult.remainingSellOrders;
+          residualNettedBuyOrders = nettingResult.remainingBuyOrders;
+          for (const [k, v] of nettingResult.nettedSellSharesByKey) {
+            nettedSellSharesByKey.set(k, v);
+          }
+          for (const [k, v] of nettingResult.nettedBuySharesByKey) {
+            nettedBuySharesByKey.set(k, v);
+          }
+        }
+      }
+    }
+
+    // [6] 次根开盘结算卖单（含历史顺延卖单）并同步 ExitStateStore
+    const sellResult = this.broker.executeSells({
+      slice,
+      orders: sellOrdersForExternal,
+      ledger: this.ledger,
+      executionModeOverride: 'next_bar_open',
+    });
+
+    this.syncExitStateStoreAfterSells(
+      preSellSharesByKey,
+      nettedSellSharesByKey,
+      sellResult.fills,
+    );
+
+    // [7] 基于 [6] 结算后的真实可用现金执行买单（CASH_BUFFER_RATIO 直通 recomputeNextBarOpenBuyQuantity）
+    const ledgerAfterSells = this.ledger.snapshot(slice.effectiveTime);
+    const buyOrders: OrderRequest[] = [];
+
+    if (pending !== null) {
+      for (const presized of pending.presizedCashBufferBuys) {
+        const encoded = encodeStrategySecurityKey({
+          strategyId: presized.strategyId,
+          securityCode: presized.securityCode,
+        });
+        if ((nettedBuySharesByKey.get(encoded) ?? 0) > 0) {
+          const residual = residualNettedBuyOrders?.find(
+            (o) =>
+              o.strategyId === presized.strategyId &&
+              o.securityCode === presized.securityCode,
+          );
+          if (residual) {
+            buyOrders.push(residual);
+          }
+        } else {
+          buyOrders.push(presized);
+        }
+      }
+
+      const dynamicIntents = pending.finalIntents.filter(
+        (intent) =>
+          !pending.presizedBuyKeys.has(
+            encodeStrategySecurityKey({
+              strategyId: intent.strategyId,
+              securityCode: intent.securityCode,
+            }),
+          ),
+      );
+      if (dynamicIntents.length > 0) {
+        const dynamicBuys = this.buildPostSellBuyOrders({
+          slice,
+          finalIntents: dynamicIntents,
+          ledgerAfterSells,
+          nettedBuySharesByKey,
+          residualNettedBuyOrders,
+        });
+        buyOrders.push(...dynamicBuys);
+      }
+    }
+
+    buyOrders.sort(compareOrderRequestsDeterministic);
+
+    const buyResult = this.broker.executeBuys({
+      slice,
+      orders: buyOrders,
+      ledger: this.ledger,
+      executionModeOverride: 'next_bar_open',
+    });
+
+    return {
+      sellOrders: plannedSellOrders,
+      buyOrders: Object.freeze(buyOrders),
+      nettingFills,
+      sellFills: sellResult.fills,
+      buyFills: buyResult.fills,
+      rejections: [...sellResult.rejections, ...buyResult.rejections],
+      deferredSells: sellResult.deferredSells,
+    };
+  }
+
+  private presizeCashBufferBuysForNextBar(
+    slice: PanelSlice,
+    finalIntents: readonly TargetIntent[],
+    ledger: PortfolioLedgerSnapshot,
+  ): {
+    readonly presizedBuys: readonly OrderRequest[];
+    readonly presizedKeys: ReadonlySet<string>;
+  } {
+    const allInIntents: TargetIntent[] = [];
+    for (const intent of finalIntents) {
+      const rebalancer =
+        this.rebalancerByStrategy.get(intent.strategyId) ??
+        this.defaultRebalancer;
+      if (rebalancer instanceof AllInSingleAssetSizer) {
+        allInIntents.push(intent);
+      }
+    }
+    if (allInIntents.length === 0) {
+      return { presizedBuys: Object.freeze([]), presizedKeys: new Set() };
+    }
+
+    const presizedBuys = this.planBuyOrdersAcrossStrategies(
+      slice,
+      allInIntents,
+      ledger,
+    );
+    const presizedKeys = new Set<string>(
+      presizedBuys.map((o) =>
+        encodeStrategySecurityKey({
+          strategyId: o.strategyId,
+          securityCode: o.securityCode,
+        }),
+      ),
+    );
+    return { presizedBuys, presizedKeys };
+  }
+
+  private buildPostSellBuyOrders(params: {
+    readonly slice: PanelSlice;
+    readonly finalIntents: readonly TargetIntent[];
+    readonly ledgerAfterSells: PortfolioLedgerSnapshot;
+    readonly nettedBuySharesByKey: ReadonlyMap<string, number>;
+    readonly residualNettedBuyOrders: readonly OrderRequest[] | null;
+  }): readonly OrderRequest[] {
+    const {
+      slice,
+      finalIntents,
+      ledgerAfterSells,
+      nettedBuySharesByKey,
+      residualNettedBuyOrders,
+    } = params;
+
+    if (nettedBuySharesByKey.size === 0) {
+      return this.planBuyOrdersAcrossStrategies(
+        slice,
+        finalIntents,
+        ledgerAfterSells,
+      );
+    }
+
+    // 对未参与内部轧差的标的正常用 ledgerAfterSells 规划买单；对已部分轧差的标的仅送剩余净额
+    const unnettedIntents = finalIntents.filter((intent) => {
+      const encoded = encodeStrategySecurityKey({
+        strategyId: intent.strategyId,
+        securityCode: intent.securityCode,
+      });
+      return !nettedBuySharesByKey.has(encoded);
+    });
+
+    const orders: OrderRequest[] = [
+      ...this.planBuyOrdersAcrossStrategies(
+        slice,
+        unnettedIntents,
+        ledgerAfterSells,
+      ),
+    ];
+
+    if (residualNettedBuyOrders !== null) {
+      for (const residual of residualNettedBuyOrders) {
+        const encoded = encodeStrategySecurityKey({
+          strategyId: residual.strategyId,
+          securityCode: residual.securityCode,
+        });
+        if (nettedBuySharesByKey.has(encoded)) {
+          orders.push(residual);
+        }
+      }
+    }
+
+    orders.sort(compareOrderRequestsDeterministic);
+    return Object.freeze(orders);
+  }
+
+  private planSellOrdersAcrossStrategies(
+    slice: PanelSlice,
+    finalIntents: readonly TargetIntent[],
+    ledger: PortfolioLedgerSnapshot,
+  ): readonly OrderRequest[] {
+    const grouped = this.groupIntentsByRebalancer(finalIntents);
+    const orders: OrderRequest[] = [];
+    for (const [rebalancer, intents] of grouped) {
+      orders.push(
+        ...rebalancer.planSellOrders({
+          slice,
+          finalIntents: intents,
+          ledger,
+        }),
+      );
+    }
+    orders.sort(compareOrderRequestsDeterministic);
+    return Object.freeze(orders);
+  }
+
+  private planBuyOrdersAcrossStrategies(
+    slice: PanelSlice,
+    finalIntents: readonly TargetIntent[],
+    ledgerAfterSells: PortfolioLedgerSnapshot,
+  ): readonly OrderRequest[] {
+    const grouped = this.groupIntentsByRebalancer(finalIntents);
+    const orders: OrderRequest[] = [];
+    for (const [rebalancer, intents] of grouped) {
+      orders.push(
+        ...rebalancer.planBuyOrders({
+          slice,
+          finalIntents: intents,
+          ledgerAfterSells,
+        }),
+      );
+    }
+    orders.sort(compareOrderRequestsDeterministic);
+    return Object.freeze(orders);
+  }
+
+  private groupIntentsByRebalancer(
+    intents: readonly TargetIntent[],
+  ): ReadonlyMap<PortfolioRebalancer, readonly TargetIntent[]> {
+    const map = new Map<PortfolioRebalancer, TargetIntent[]>();
+    for (const intent of intents) {
+      const rebalancer =
+        this.rebalancerByStrategy.get(intent.strategyId) ??
+        this.defaultRebalancer;
+      const list = map.get(rebalancer) ?? [];
+      list.push(intent);
+      map.set(rebalancer, list);
+    }
+    return map;
+  }
+
+  private captureOpenSharesByKey(
+    ledger: PortfolioLedgerSnapshot,
+  ): ReadonlyMap<string, number> {
+    const map = new Map<string, number>();
+    for (const [encodedKey, logical] of ledger.logicalPositions) {
+      if (logical.lifecycleState === 'OPENED' && logical.shares > 0) {
+        map.set(encodedKey, logical.shares);
+      }
+    }
+    return map;
+  }
+
+  /**
+   * `[6]` 卖单实际成交后同步更新 `ExitStateStore`：
+   * - 已清仓（`shares === 0` 或 `CLOSED`）：删除对应状态；
+   * - 部分减仓（`0 < remainingShares < prevShares`）：按实际留存比例调用 `scaleLotsProRata()`。
+   */
+  private syncExitStateStoreAfterSells(
+    preSellSharesByKey: ReadonlyMap<string, number>,
+    nettedSellSharesByKey: ReadonlyMap<string, number>,
+    sellFills: readonly BrokerFillRecord[],
+  ): void {
+    const affectedKeys = new Set<string>(nettedSellSharesByKey.keys());
+    for (const fill of sellFills) {
+      affectedKeys.add(
+        encodeStrategySecurityKey({
+          strategyId: fill.strategyId,
+          securityCode: fill.securityCode,
+        }),
+      );
+    }
+
+    for (const encodedKey of affectedKeys) {
+      const key = decodeStrategySecurityKey(encodedKey);
+      const prevShares = preSellSharesByKey.get(encodedKey) ?? 0;
+      const postLogical = this.ledger.getLogicalPosition(key);
+      const remainingShares =
+        postLogical !== undefined && postLogical.lifecycleState === 'OPENED'
+          ? postLogical.shares
+          : 0;
+
+      if (remainingShares <= 0) {
+        this.exitStateStore.delete(key);
+      } else if (prevShares > 0 && remainingShares < prevShares) {
+        const remainingRatio = remainingShares / prevShares;
+        this.exitStateStore.scaleLotsProRata(key, remainingRatio);
+      }
+    }
+  }
+
+  private computeDailyNavPoint(
+    tradingDay: string,
+    slice: PanelSlice,
+    ledgerSnapshot: PortfolioLedgerSnapshot,
+  ): DailyNavPointLi {
+    const totalEquityLi = computeTotalPortfolioEquityLi(slice, ledgerSnapshot);
+    const cashLi = ledgerSnapshot.totalPhysicalCashLi;
+    const marketValueLi: Li =
+      totalEquityLi > cashLi ? totalEquityLi - cashLi : 0n;
+    return Object.freeze({
+      tradingDay,
+      effectiveTime: new Date(slice.effectiveTime.getTime()),
+      cashLi,
+      marketValueLi,
+      totalEquityLi,
+      realizedPnlLi: this.ledger.getTotalRealizedPnlLi(),
+    });
+  }
+}

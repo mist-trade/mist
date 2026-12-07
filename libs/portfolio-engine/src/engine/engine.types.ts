@@ -1,0 +1,141 @@
+import type { FactorPlugin, Li, SignalIntent } from '@app/strategy';
+import type { CrossSectionalPlugin } from '../adapter/cross-sectional-plugin';
+import type {
+  PriorityStrategyBudgetArbiterOptions,
+  StrategyArbiterRule,
+} from '../arbiter/strategy-budget-arbiter';
+import type { TickBlackboard } from '../blackboard/tick-blackboard';
+import type {
+  BrokerExecutionMode,
+  BrokerFillRecord,
+  BrokerRejectionRecord,
+  DeferredSellOrder,
+  MultiAssetBrokerOptions,
+} from '../broker/broker.types';
+import type { MultiAssetBroker } from '../broker/multi-asset-broker';
+import type {
+  EngineTickKind,
+  OrderRequest,
+  PanelSlice,
+  PortfolioLedgerSnapshot,
+  PortfolioOptimizer,
+  PortfolioRebalancer,
+  PositionExitPlugin,
+  RiskLockoutRule,
+  SecurityCode,
+  StrategyBudgetArbiter,
+  StrategyBudgetDirective,
+  StrategyId,
+  StrategySchedulePolicy,
+  TargetIntent,
+  TimeSeriesPluginAdapter,
+} from '../contracts/types';
+import type { InMemoryExitStateStore } from '../exit/exit-state-store';
+import type {
+  InternalNettingReceipt,
+  PortfolioLedgerOptions,
+} from '../ledger/ledger.types';
+import type { PortfolioLedger } from '../ledger/portfolio-ledger';
+import type { InMemoryRiskLockoutRegistry } from '../lockout/risk-lockout-registry';
+
+/**
+ * `[0]` 市场背景板与公共特征预求值器：
+ * 仅在 `[0]` 阶段持有可写 `TickBlackboard`，求值结束后引擎强制 `freeze()`。
+ */
+export interface ContextBlackboardEvaluator {
+  readonly id: string;
+  evaluate(blackboard: TickBlackboard, slice: PanelSlice): void | Promise<void>;
+}
+
+/**
+ * 挂载至 `[1]` 纯时序 Alpha 层的单插件声明。
+ */
+export interface TimeSeriesPluginRegistration {
+  readonly plugin: FactorPlugin;
+  readonly params?: Readonly<Record<string, unknown>>;
+  readonly signalIntent?: SignalIntent;
+}
+
+/**
+ * 注册至 `PortfolioEngine` 的单策略完整配置。
+ */
+export interface RegisteredStrategyConfig {
+  readonly strategyId: StrategyId;
+  readonly schedule: StrategySchedulePolicy;
+  /** 纯截面 / 混合漏斗插件（直接消费整张冻结 `PanelSlice`）。 */
+  readonly crossSectionalPlugin?: CrossSectionalPlugin;
+  readonly crossSectionalParams?: Readonly<Record<string, unknown>>;
+  /** 纯时序 Alpha 插件列表（经 `DefaultTimeSeriesPluginAdapter` 隔离单标的窗口）。 */
+  readonly timeSeriesPlugins?: readonly TimeSeriesPluginRegistration[];
+  /** 时序插件评估标的池；省略时遍历当前 `slice.barsBySecurity` 全部标的（按代码升序）。 */
+  readonly universeCodes?: readonly SecurityCode[];
+  readonly timeSeriesAdapter?: TimeSeriesPluginAdapter;
+  /** `[3B]` 策略内组合优化器。 */
+  readonly optimizer: PortfolioOptimizer;
+  /** `[4]` 独立风控出场插件列表（按注册顺序求值，拥一票否决权）。 */
+  readonly exitPlugins?: readonly PositionExitPlugin[];
+  /** 引擎策略级声明式出场冷却规则（`[4]` 产出否决意图时自动写入 `[2]` 冷却锁）。 */
+  readonly exitLockoutRule?: RiskLockoutRule;
+  /** 策略级调仓器覆盖；省略时复用引擎默认 `rebalancer`。 */
+  readonly rebalancer?: PortfolioRebalancer;
+  /** 未显式传入 `arbiter` 实例时用于构造默认 `PriorityStrategyBudgetArbiter` 的规则项。 */
+  readonly arbiterRule?: Omit<StrategyArbiterRule, 'strategyId'>;
+}
+
+export interface PortfolioEngineOptions {
+  readonly strategies: readonly RegisteredStrategyConfig[];
+  readonly ledger?: PortfolioLedger;
+  readonly ledgerOptions?: PortfolioLedgerOptions;
+  readonly contextEvaluators?: readonly ContextBlackboardEvaluator[];
+  readonly lockoutRegistry?: InMemoryRiskLockoutRegistry;
+  readonly arbiter?: StrategyBudgetArbiter;
+  readonly arbiterOptions?: Omit<PriorityStrategyBudgetArbiterOptions, 'rules'>;
+  readonly exitStateStore?: InMemoryExitStateStore;
+  readonly rebalancer?: PortfolioRebalancer;
+  readonly broker?: MultiAssetBroker;
+  readonly brokerOptions?: MultiAssetBrokerOptions;
+  /** 覆盖撮合口径（默认取 `broker.executionMode` 或 `'same_bar_close'`）。 */
+  readonly executionMode?: BrokerExecutionMode;
+}
+
+/**
+ * 逐日整数厘净值快照（零浮点现金误差）。
+ */
+export interface DailyNavPointLi {
+  readonly tradingDay: string;
+  readonly effectiveTime: Date;
+  readonly cashLi: Li;
+  readonly marketValueLi: Li;
+  readonly totalEquityLi: Li;
+  readonly realizedPnlLi: Li;
+}
+
+export interface PortfolioStepResult {
+  readonly effectiveTime: Date;
+  readonly tickKind: EngineTickKind;
+  readonly tradingDay: string;
+  readonly awakenedDecisionStrategies: readonly StrategyId[];
+  readonly awakenedExitStrategies: readonly StrategyId[];
+  readonly directives: ReadonlyMap<StrategyId, StrategyBudgetDirective>;
+  readonly finalIntents: readonly TargetIntent[];
+  readonly sellOrders: readonly OrderRequest[];
+  readonly buyOrders: readonly OrderRequest[];
+  readonly nettingFills: readonly InternalNettingReceipt[];
+  readonly sellFills: readonly BrokerFillRecord[];
+  readonly buyFills: readonly BrokerFillRecord[];
+  readonly fills: readonly BrokerFillRecord[];
+  readonly rejections: readonly BrokerRejectionRecord[];
+  readonly deferredSells: readonly DeferredSellOrder[];
+  readonly ledgerSnapshot: PortfolioLedgerSnapshot;
+  readonly navPoint: DailyNavPointLi;
+}
+
+export interface PortfolioRunResult {
+  readonly steps: readonly PortfolioStepResult[];
+  readonly fills: readonly BrokerFillRecord[];
+  readonly nettingFills: readonly InternalNettingReceipt[];
+  readonly rejections: readonly BrokerRejectionRecord[];
+  readonly deferredSells: readonly DeferredSellOrder[];
+  readonly dailyNav: readonly DailyNavPointLi[];
+  readonly finalLedgerSnapshot: PortfolioLedgerSnapshot;
+}
