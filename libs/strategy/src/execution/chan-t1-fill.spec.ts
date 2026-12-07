@@ -3,15 +3,10 @@ import { StrategyEvaluationKernel } from '../kernel/strategy-evaluation-kernel';
 import { InMemoryFactorPluginRegistry } from '../factor/factor-plugin-registry';
 import { ChanBspFactorPlugin } from '../factor/plugins/chan-bsp.plugin';
 import { SimulatedBroker } from './simulated-broker';
-import {
-  TradingEngine,
-  type SignalGroupInput,
-  type AccountSnapshot,
-  type TradingPositionState,
-} from '../trading-legacy';
+import { createAllInWithBuffer, yuanToLi } from '../trading-shared';
 import type { KernelSignal } from '../kernel/kernel.types';
 import { applySlippage } from './slippage-fee-calculator';
-import { ORDER_SIDES } from '../strategy.constants';
+import { ORDER_SIDES, TRADING_LAYER_DEFAULTS } from '../strategy.constants';
 
 /**
  * chan 回测 T+1 一致性回归守卫（任务 3 后置审计）：
@@ -100,14 +95,10 @@ it('chan T+1 一致性：确认 bar 收盘出信号，同 bar 不成交，次根
 
   const broker = new SimulatedBroker(1_000_000);
   broker.registerSecurity('000001', { name: '上证指数', preClose: 100 });
-  // 交易层引擎接管裁决（组4/组9 迁移）：单信号组 → decide → 指令入待撮合队列
-  const tradingEngine = new TradingEngine({ riskRules: [] });
-
-  const account: AccountSnapshot = {
-    cashLi: 1_000_000_000n,
-    positions: new Map<number, TradingPositionState>(),
-    tradingDay: '',
-  };
+  const sizer = createAllInWithBuffer(
+    TRADING_LAYER_DEFAULTS.DEFAULT_CASH_ALLOCATION_RATIO,
+  );
+  const cashLi = 1_000_000_000n;
   const fills: { price: number; signalTime: Date; fillTime: Date }[] = [];
   const orderSignalTimes = new Map<string, Date>();
   let signalBarIndex = -1;
@@ -116,35 +107,25 @@ it('chan T+1 一致性：确认 bar 收盘出信号，同 bar 不成交，次根
     const signals: readonly KernelSignal[] = await kernel.push(bars[i]);
     if (signals.length > 0) {
       signalBarIndex = i;
-      const group: SignalGroupInput = {
-        securityId: 1,
-        securityCode: '000001',
-        effectiveTime: signals[0].signalTime,
-        tradingDay: bars[i].timestamp.toISOString().slice(0, 10),
-        signals: signals.map((signal) => ({
-          idempotencyKey: `offline-1-${signal.signalTime.getTime()}-${signal.signalKind}`,
-          signal,
-          attribution: {
-            strategyName: 't1-guard',
-            periodLabel: '日线',
-            traceChain: null,
-          },
-        })),
-      };
-      const decision = tradingEngine.decide(group, account);
-      for (const instruction of decision.instructions) {
-        if (!instruction.signal) continue;
+      for (const signal of signals) {
+        const { quantity } = sizer({
+          cashLi,
+          priceLi: yuanToLi(signal.triggerPrice),
+          lotSize: TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE,
+        });
+        if (quantity < TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE) continue;
         const order = broker.submitOrder({
           securityId: 1,
           securityCode: '000001',
-          side: instruction.action,
+          side:
+            signal.signalKind === 'exit' ? ORDER_SIDES.SELL : ORDER_SIDES.BUY,
           orderType: 'MARKET',
-          quantity: instruction.quantity,
-          signalTime: instruction.signal.signalTime,
-          ...(instruction.action === 'BUY'
-            ? { entryReason: instruction.reason }
-            : { exitReason: instruction.reason }),
-          intentId: instruction.idempotencyKey,
+          quantity,
+          signalTime: signal.signalTime,
+          ...(signal.signalKind === 'exit'
+            ? { exitReason: signal.signalType }
+            : { entryReason: signal.signalType }),
+          intentId: `offline-1-${signal.signalTime.getTime()}-${signal.signalKind}`,
         });
         if (order) orderSignalTimes.set(order.orderId, order.signalTime);
       }

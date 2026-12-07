@@ -1,30 +1,28 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
 import * as strategyTopLevel from './index';
-import * as tradingLegacy from './trading-legacy';
 
 /**
- * S2-01 反向边界门禁：
- * 1. `@app/strategy` 顶层入口 (`libs/strategy/src/index.ts`) 不得再导出待退役的
- *    `./position`、`./trading`、`./pipeline` 或 `./trading-legacy`；
- * 2. `@app/strategy` 顶层命名空间不得泄漏单标的交易/撮合/账本/流水线符号；
- * 3. `@app/strategy/trading-legacy` 显式过渡子入口仍完整保留上述符号；
- * 4. 多标的组合引擎复用的纯工具（money/fees/sizing/consolidation）继续由顶层导出。
+ * S2-11 退役防复活门禁（升级自 S2-01）：
+ * 1. `libs/strategy/src/trading-legacy` 目录已物理删除，严禁复活；
+ * 2. `@app/strategy` 顶层入口 (`libs/strategy/src/index.ts`) 不得导出已退役的
+ *    `./position`、`./trading`、`./pipeline` 或 `./trading-legacy`，且不暴露任何
+ *    已退役的单标的交易/撮合/账本/流水线符号；
+ * 3. `tsconfig.json` 与 `package.json` 不得保留 `@app/strategy/trading-legacy` 路径映射；
+ * 4. 全仓源码（`apps/`、`libs/`、`tools/`，除防复活守卫外）严禁出现 `trading-legacy` 引用；
+ * 5. 多标的组合引擎与在线链路复用的 `trading-shared` 纯工具继续由 `@app/strategy` 顶层导出。
  */
-describe('Trading Legacy Isolation Guard (@app/strategy 顶层收口门禁)', () => {
-  const retiredLegacySymbols = [
+describe('Trading Legacy Retirement & Anti-Resurrection Guard (S2-11)', () => {
+  const retiredSingleAssetEngineSymbols = [
     'CapitalLedger',
     'PositionStateMachine',
     'TradingEngine',
     'runTradingPipeline',
-    'groupSignals',
-    'groupKeyOf',
     'foldVirtualFills',
     'createVirtualFillAccumulator',
     'buildTradingManual',
     'formatPeriod',
     'formatYuan',
-    'renderTraceChainOf',
     'createDefaultEntryRules',
     'createDefaultExitRules',
     'createDefaultRiskRules',
@@ -55,9 +53,18 @@ describe('Trading Legacy Isolation Guard (@app/strategy 顶层收口门禁)', ()
     'buildOfflineSignalIdempotencyKey',
     'MarketRiskRegime',
     'resolveIntent',
+    'groupKeyOf',
+    'groupSignals',
+    'renderTraceChainOf',
   ] as const;
 
-  it('1. libs/strategy/src/index.ts 不得再裸 export * ./position / ./trading / ./pipeline / ./trading-legacy', () => {
+  const repoRoot = join(__dirname, '..', '..', '..');
+
+  it('1. libs/strategy/src/trading-legacy 目录已物理删除且不得复活', () => {
+    expect(existsSync(join(__dirname, 'trading-legacy'))).toBe(false);
+  });
+
+  it('2. libs/strategy/src/index.ts 不得导出 ./position / ./trading / ./pipeline / ./trading-legacy', () => {
     const indexPath = join(__dirname, 'index.ts');
     const source = readFileSync(indexPath, 'utf8');
 
@@ -67,42 +74,59 @@ describe('Trading Legacy Isolation Guard (@app/strategy 顶层收口门禁)', ()
     expect(source).not.toMatch(/['"]\.\/trading-legacy['"]/);
   });
 
-  it('2. @app/strategy 顶层入口不得泄漏任何 trading-legacy 单标的撮合/账本符号', () => {
-    const leaked = retiredLegacySymbols.filter(
+  it('3. @app/strategy 顶层入口不得暴露任何已退役的单标的引擎/账本/流水线符号', () => {
+    const leaked = retiredSingleAssetEngineSymbols.filter(
       (sym) => sym in strategyTopLevel,
     );
     expect(leaked).toEqual([]);
   });
 
-  it('3. @app/strategy/trading-legacy 显式子入口完整保留过渡期所需 legacy 符号', () => {
-    const missing = retiredLegacySymbols.filter(
-      (sym) => !(sym in tradingLegacy),
-    );
-    expect(missing).toEqual([]);
-  });
-
-  it('4. trading-shared 纯工具（money / fees / sizing / consolidation）仍在 @app/strategy 顶层可用', () => {
+  it('4. trading-shared 纯工具仍在 @app/strategy 顶层可用', () => {
     const missing = sharedUtilitySymbols.filter(
       (sym) => !(sym in strategyTopLevel),
     );
     expect(missing).toEqual([]);
   });
 
-  it('5. S2-E3 收敛门禁：apps/backtest/src 与 tools/strategy-dev 下严禁出现 trading-legacy 运行/测试依赖', () => {
-    const repoRoot = join(__dirname, '..', '..', '..');
+  it('5. tsconfig.json 与 package.json 不得保留 @app/strategy/trading-legacy 路径映射', () => {
+    const tsconfig = JSON.parse(
+      readFileSync(join(repoRoot, 'tsconfig.json'), 'utf8'),
+    ) as { compilerOptions?: { paths?: Record<string, string[]> } };
+    const pkg = JSON.parse(
+      readFileSync(join(repoRoot, 'package.json'), 'utf8'),
+    ) as { jest?: { moduleNameMapper?: Record<string, string> } };
+
+    expect(
+      tsconfig.compilerOptions?.paths?.['@app/strategy/trading-legacy'],
+    ).toBeUndefined();
+    expect(
+      pkg.jest?.moduleNameMapper?.['^@app/strategy/trading-legacy$'],
+    ).toBeUndefined();
+  });
+
+  it('6. 全仓源码（apps/、libs/、tools/，除防复活守卫外）严禁出现 trading-legacy 引用', () => {
     const scanDirs = [
-      join(repoRoot, 'apps', 'backtest', 'src'),
-      join(repoRoot, 'tools', 'strategy-dev'),
+      join(repoRoot, 'apps'),
+      join(repoRoot, 'libs'),
+      join(repoRoot, 'tools'),
     ];
-    const collectTsFiles = (dir: string): string[] => {
+    const collectSourceFiles = (dir: string): string[] => {
       const entries = readdirSync(dir);
       const out: string[] = [];
       for (const name of entries) {
+        if (name === 'node_modules' || name === 'dist') {
+          continue;
+        }
         const full = join(dir, name);
         const st = statSync(full);
         if (st.isDirectory()) {
-          out.push(...collectTsFiles(full));
-        } else if (full.endsWith('.ts')) {
+          out.push(...collectSourceFiles(full));
+        } else if (
+          full.endsWith('.ts') ||
+          full.endsWith('.js') ||
+          full.endsWith('.mjs') ||
+          full.endsWith('.cjs')
+        ) {
           out.push(full);
         }
       }
@@ -111,10 +135,13 @@ describe('Trading Legacy Isolation Guard (@app/strategy 顶层收口门禁)', ()
 
     const violations: string[] = [];
     for (const dir of scanDirs) {
-      for (const file of collectTsFiles(dir)) {
+      for (const file of collectSourceFiles(dir)) {
+        if (file.endsWith('.guard.spec.ts')) {
+          continue;
+        }
         const text = readFileSync(file, 'utf8');
         if (text.includes('trading-legacy')) {
-          violations.push(relative(repoRoot, file));
+          violations.push(relative(repoRoot, file).split(sep).join('/'));
         }
       }
     }

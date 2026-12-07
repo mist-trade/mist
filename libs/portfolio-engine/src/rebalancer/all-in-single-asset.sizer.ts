@@ -3,6 +3,7 @@ import {
   createAllInWithBuffer,
   type MacroRegimeSnapshot,
 } from '@app/strategy';
+import { MACRO_REGIME_CONTEXT_KEY } from '../blackboard/tick-blackboard';
 import type {
   CashShortfallPolicy,
   OrderRequest,
@@ -174,10 +175,14 @@ export class AllInSingleAssetSizer implements PortfolioRebalancer {
         continue;
       }
 
+      const effectiveMacroRegime =
+        input.slice.blackboard.get(MACRO_REGIME_CONTEXT_KEY) ??
+        this.macroRegime;
+
       const { quantity: requestedQuantity } = sizer({
         cashLi: bucketCashLi,
         priceLi: refPriceLi,
-        macroRegime: this.macroRegime,
+        macroRegime: effectiveMacroRegime,
         lotSize: effectiveLot,
       });
 

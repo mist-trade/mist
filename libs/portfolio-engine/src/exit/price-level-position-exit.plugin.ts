@@ -10,6 +10,7 @@ import {
   type PriceLevelVirtualExitRule,
   type VirtualExitRule,
 } from '@app/strategy';
+import { MACRO_REGIME_CONTEXT_KEY } from '../blackboard/tick-blackboard';
 import type {
   MergedPositionExitState,
   PositionExitEvaluationInput,
@@ -237,6 +238,8 @@ export class PriceLevelPositionExitPlugin implements PositionExitPlugin {
 export interface MacroRegimeRiskExitPluginOptions {
   readonly id?: string;
   readonly macroRegime?: MacroRegimeSnapshot;
+  /** 是否在 `isLiquidityFrozen === true` 时同样触发强平，默认 `true`。 */
+  readonly triggerOnLiquidityFreeze?: boolean;
   readonly lockoutRule?: RiskLockoutRule;
   readonly onExitSignal?: (event: PortfolioExitSignalEvent) => void;
 }
@@ -248,13 +251,15 @@ export interface MacroRegimeRiskExitPluginOptions {
 export class MacroRegimeRiskExitPlugin implements PositionExitPlugin {
   readonly id: string;
   private readonly macroRegime?: MacroRegimeSnapshot;
+  private readonly triggerOnLiquidityFreeze: boolean;
   private readonly lockoutRule?: RiskLockoutRule;
   private readonly onExitSignal?: (event: PortfolioExitSignalEvent) => void;
   private readonly emittedKeys = new Set<string>();
 
-  constructor(options: MacroRegimeRiskExitPluginOptions) {
+  constructor(options: MacroRegimeRiskExitPluginOptions = {}) {
     this.id = options.id ?? 'plugin.exit.macro_regime';
     this.macroRegime = options.macroRegime;
+    this.triggerOnLiquidityFreeze = options.triggerOnLiquidityFreeze !== false;
     this.lockoutRule = options.lockoutRule;
     this.onExitSignal = options.onExitSignal;
   }
@@ -263,9 +268,12 @@ export class MacroRegimeRiskExitPlugin implements PositionExitPlugin {
     input: PositionExitEvaluationInput,
   ): PositionExitEvaluationResult {
     const { slice, position, prevState } = input;
+    const effectiveMacroRegime =
+      slice.blackboard.get(MACRO_REGIME_CONTEXT_KEY) ?? this.macroRegime;
     const triggered =
-      this.macroRegime?.regime === MarketRiskRegime.SYSTEMIC_CRUNCH ||
-      this.macroRegime?.isLiquidityFrozen === true;
+      effectiveMacroRegime?.regime === MarketRiskRegime.SYSTEMIC_CRUNCH ||
+      (this.triggerOnLiquidityFreeze &&
+        effectiveMacroRegime?.isLiquidityFrozen === true);
     if (
       !triggered ||
       position.lifecycleState !== 'OPENED' ||
@@ -276,7 +284,7 @@ export class MacroRegimeRiskExitPlugin implements PositionExitPlugin {
 
     const bar = slice.barsBySecurity.get(position.securityCode);
     const reason =
-      this.macroRegime?.regime === MarketRiskRegime.SYSTEMIC_CRUNCH
+      effectiveMacroRegime?.regime === MarketRiskRegime.SYSTEMIC_CRUNCH
         ? 'SYSTEMIC_CRUNCH'
         : 'LIQUIDITY_FROZEN';
 

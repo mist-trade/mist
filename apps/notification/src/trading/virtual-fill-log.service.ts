@@ -3,10 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { SecurityIdentityMap } from '@app/market-data';
 import { VirtualFillEventEntity } from '@app/shared-data';
-import type {
-  VirtualFillEvent,
-  VirtualFillLogPort,
-} from '@app/strategy/trading-legacy';
+import type { VirtualFillEvent, VirtualFillLogPort } from './fill-log.port';
 import { liToYuan, yuanToLi } from '@app/strategy';
 
 /**

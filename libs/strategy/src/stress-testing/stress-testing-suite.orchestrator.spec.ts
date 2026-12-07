@@ -1,14 +1,11 @@
 import * as riskPerfCore from '../../../indicators/src/risk-performance/risk-performance';
 import { formatShanghaiDateString } from '@app/timezone';
-import {
-  MarketRiskRegime,
-  TradingEngine,
-  yuanToLi,
-  type RiskRule,
-} from '../trading-legacy';
+import { MarketRiskRegime } from '../trading-shared';
 import { SimulatedBroker } from '../execution/simulated-broker';
-import { PositionStateMachine } from '../trading-legacy/position/position-state-machine';
-import { CapitalLedger } from '../trading-legacy/position/capital-ledger';
+import {
+  evaluatePriceLevelRuleSnapshot,
+  PRICE_LEVEL_RULE_KINDS,
+} from '../virtual-exit';
 import {
   ORDER_SIDES,
   ORDER_STATUSES,
@@ -324,31 +321,23 @@ describe('A 股五大历史极端事件压力测试套件 (Stress Testing Suite)
     it('模拟跌停流动性冻结与顺延，验证套件能真实捕获 Liquidity Delay Penalty', async () => {
       const orchestrator = new StressTestingSuiteOrchestrator();
 
-      // 在场景运行器中运行包含 ExecutionRiskArbiter 与 SimulatedBroker 的微观撮合时序
+      // 在场景运行器中运行包含价格防守规则与 SimulatedBroker 的微观撮合时序
       const runner = async (): Promise<StressScenarioRunResult> => {
+        const initialCash = 1_000_000;
         const broker = new SimulatedBroker({
-          initialCash: 1000000,
+          initialCash,
           slippageRatio: 0.002, // 0.2% 滑点
         });
-        const position = new PositionStateMachine(1, '000001');
-        const capitalLedger = new CapitalLedger({ initialCash: 1000000 });
-        // 交易层引擎接管（组9 迁移）：per-bar 风控巡检走 surveilBar。
-        // 2026-11-25 拍板后引擎默认风控仅 systemicCrunch；本场景以依赖注入
-        // 形式显式挂载自定义止损规则（引擎仍支持自定义 RiskRule 注入）。
-        const customStopRule: RiskRule = ({ position, bar }) => {
-          const cost = Number(position.costPriceLi) / 1000;
-          if (cost <= 0) return null;
-          const pnlRatio = (bar.close - cost) / cost;
-          if (pnlRatio > -0.05) return null;
-          return {
-            ruleId: 'custom-stop',
-            quantity: position.holdingQuantity,
-            reason: 'HARD_STOP_LOSS',
-          };
-        };
-        const tradingEngine = new TradingEngine({
-          riskRules: [customStopRule],
-        });
+        const stopRule = {
+          kind: PRICE_LEVEL_RULE_KINDS.STOP,
+          lossRatio: 0.05,
+        } as const;
+
+        let cash = initialCash;
+        let holdingQuantity = 0;
+        let entryPrice = 0;
+        let entryFees = 0;
+        const navSeries: number[] = [];
 
         const day1 = new Date('2015-06-15T09:30:00.000Z');
         const day2 = new Date('2015-06-16T09:30:00.000Z');
@@ -382,12 +371,14 @@ describe('A 股五大历史极端事件压力测试套件 (Stress Testing Suite)
         };
         const fills1 = broker.onBar(bar1);
         expect(fills1).toHaveLength(1);
-        position.onOrderFilled(fills1[0]);
-        capitalLedger.applyFill(fills1[0]);
+        holdingQuantity = fills1[0].filledQuantity;
+        entryPrice = fills1[0].fillPrice;
+        entryFees = fills1[0].fees.totalFees;
+        cash -= fills1[0].turnover + fills1[0].fees.totalFees;
         broker.settleDayClose(formatShanghaiDateString(day1));
-        capitalLedger.onDayClose(bar1, position.getSnapshot());
+        navSeries.push(cash + holdingQuantity * bar1.close);
 
-        // Day 2: 股价下行至 9.20 元 (浮亏 -8%)，裁决器触发硬止损下达卖单
+        // Day 2: 股价下行至 9.20 元 (浮亏 -8%)，触发 -5% 硬止损下达卖单
         const bar2 = {
           securityId: 1,
           securityCode: '000001',
@@ -404,40 +395,26 @@ describe('A 股五大历史极端事件压力测试套件 (Stress Testing Suite)
         };
         broker.onBar(bar2);
 
-        const snap = position.getSnapshot();
-        const riskInstructions = tradingEngine.surveilBar(
-          {
-            securityId: 1,
-            securityCode: '000001',
-            timestamp: bar2.timestamp,
-            close: bar2.close,
-          },
-          {
-            securityId: 1,
-            securityCode: '000001',
-            holdingQuantity: snap.holdingQuantity,
-            costPriceLi: yuanToLi(snap.costPrice),
-            entryTime: snap.entryTime,
-            currentPriceLi: yuanToLi(snap.currentPrice),
-            realizedPnlLi: yuanToLi(snap.realizedPnl),
-          },
+        const stopHit = evaluatePriceLevelRuleSnapshot(
+          stopRule,
+          { entryPrice, peakPrice: entryPrice, barsHeld: 1 },
+          bar2.close,
         );
-        expect(riskInstructions).toHaveLength(1);
-        expect(riskInstructions[0].action).toBe('SELL');
+        expect(stopHit).not.toBeNull();
 
         const sellOrder = broker.submitOrder({
           securityId: 1,
           securityCode: '000001',
           side: 'SELL',
           orderType: 'MARKET',
-          quantity: riskInstructions[0].quantity,
+          quantity: holdingQuantity,
           signalTime: bar2.timestamp,
-          exitReason: riskInstructions[0].reason,
-          intentId: riskInstructions[0].idempotencyKey,
+          exitReason: 'HARD_STOP_LOSS',
+          intentId: `risk-000001-${bar2.timestamp.getTime()}-custom-stop`,
         });
         expect(sellOrder.status).toBe(ORDER_STATUSES.PENDING);
         broker.settleDayClose(formatShanghaiDateString(day2));
-        capitalLedger.onDayClose(bar2, position.getSnapshot());
+        navSeries.push(cash + holdingQuantity * bar2.close);
 
         // Day 3: 次日突发一字跌停暴跌至 8.28 元 (-10%)
         // Next-Bar 撮合：由于是一字跌停，卖单被挂起为 BLOCKED，禁止成交！
@@ -460,7 +437,7 @@ describe('A 股五大历史极端事件压力测试套件 (Stress Testing Suite)
         const openOrders = broker.getOpenOrders();
         expect(openOrders[0].status).toBe(ORDER_STATUSES.BLOCKED);
         broker.settleDayClose(formatShanghaiDateString(day3));
-        capitalLedger.onDayClose(bar3, position.getSnapshot());
+        navSeries.push(cash + holdingQuantity * bar3.close);
 
         // Day 4: 跌停板打开，以 7.80 元成交出清，产生顺延额外滑点亏损
         const bar4 = {
@@ -480,25 +457,28 @@ describe('A 股五大历史极端事件压力测试套件 (Stress Testing Suite)
 
         const fills3 = broker.onBar(bar4);
         expect(fills3).toHaveLength(1);
-        position.onOrderFilled(fills3[0]);
-        capitalLedger.applyFill(fills3[0]);
+        const exitFill = fills3[0];
+        cash += exitFill.turnover - exitFill.fees.totalFees;
+        holdingQuantity -= exitFill.filledQuantity;
         broker.settleDayClose(formatShanghaiDateString(day4));
-        capitalLedger.onDayClose(bar4, position.getSnapshot());
+        navSeries.push(cash + holdingQuantity * bar4.close);
 
-        const navSeries = capitalLedger
-          .getNavHistory()
-          .map((n) => n.totalEquity);
-        // 将包含延迟标记的已平仓交易注入 ClosedTradeInput
-        const trades = position.getClosedTrades().map((t) => ({
-          ...t,
-          isBlockedDelayed: true,
-          slippageLoss: (8.28 - t.exitPrice) * t.quantity, // 顺延导致的额外损失
-        }));
+        const costBasis = entryPrice * exitFill.filledQuantity + entryFees;
+        const realizedPnl =
+          exitFill.turnover - exitFill.fees.totalFees - costBasis;
+        const trades = [
+          {
+            realizedPnl,
+            returnRatio: realizedPnl / costBasis,
+            isBlockedDelayed: true,
+            slippageLoss: (8.28 - exitFill.fillPrice) * exitFill.filledQuantity, // 顺延导致的额外损失
+          },
+        ];
 
         return {
           navSeries,
           trades,
-          initialCash: 1000000,
+          initialCash,
         };
       };
 

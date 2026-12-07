@@ -1,4 +1,4 @@
-import { contextOpinionKey } from '@app/strategy';
+import { contextOpinionKey, type MacroRegimeSnapshot } from '@app/strategy';
 import {
   BlackboardFrozenError,
   InvalidBlackboardKeyError,
@@ -95,6 +95,14 @@ export function createContextOpinionKey<T>(
   const cacheKey = contextOpinionKey(pluginId, params);
   return createContextKey<T>(cacheKey);
 }
+
+/**
+ * 标准全局宏观体制黑板键：
+ * `[0]` 阶段可按切片写入 `MacroRegimeSnapshot`，供 `[3A]` 仲裁、`[4]` 宏观风控出场、
+ * `[5/7]` `AllInSingleAssetSizer` 与 `[6/7]` `MultiAssetBroker` 统一消费。
+ */
+export const MACRO_REGIME_CONTEXT_KEY: ContextKey<MacroRegimeSnapshot> =
+  createContextKey<MacroRegimeSnapshot>('portfolio.macro_regime');
 
 /**
  * 单时点跨层瞬时黑板（A 类数据容器）。

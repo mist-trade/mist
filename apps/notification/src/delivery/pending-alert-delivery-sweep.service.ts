@@ -8,7 +8,7 @@ import {
   StrategyAlertStatus,
   StrategySignal,
 } from '@app/shared-data';
-import { groupKeyOf } from '@app/strategy/trading-legacy';
+import { groupKeyOf } from '@app/strategy';
 import { formatShanghaiDateString } from '@app/timezone';
 import { toErrorMessage } from '@app/utils';
 import type { AlertDeliveryGroupDescriptor } from '@app/contracts';

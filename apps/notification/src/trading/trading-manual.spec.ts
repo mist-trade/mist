@@ -163,4 +163,60 @@ describe('buildTradingManual（REQ-MSG-01..03）', () => {
     expect(formatPeriod(1440)).toBe('日线');
     expect(formatPeriod(undefined)).toBe('');
   });
+
+  describe('isDailyClose header formatting', () => {
+    const emptyDecision: TradingDecision = {
+      instructions: [],
+      rejections: [],
+      accountAfter: {
+        cashLi: 1_000_000_000n,
+        positions: new Map(),
+        tradingDay: '2026-11-30',
+      },
+    };
+
+    it('renders YYYY-MM-DD（日线收盘）for UTC midnight daily bar when isDailyClose=true', () => {
+      const text = buildTradingManual({
+        securityCode: '000001',
+        securityName: '平安银行',
+        effectiveTime: new Date('2026-11-29T16:00:00.000Z'),
+        isDailyClose: true,
+        decision: emptyDecision,
+      });
+
+      expect(text).toContain('2026-11-30（日线收盘）');
+      expect(text).not.toContain('2026-11-29');
+    });
+
+    it('renders YYYY-MM-DD（日线收盘）for daily available timestamp when isDailyClose=true', () => {
+      const text = buildTradingManual({
+        securityCode: '000001',
+        securityName: '平安银行',
+        effectiveTime: new Date('2026-11-30T07:01:00.000Z'),
+        isDailyClose: true,
+        decision: emptyDecision,
+      });
+
+      expect(text).toContain('2026-11-30（日线收盘）');
+    });
+
+    it('preserves YYYY-MM-DD HH:mm format when isDailyClose is omitted or false', () => {
+      const textDefault = buildTradingManual({
+        securityCode: '000001',
+        securityName: '平安银行',
+        effectiveTime: new Date('2026-11-30T07:01:00.000Z'),
+        decision: emptyDecision,
+      });
+      const textFalse = buildTradingManual({
+        securityCode: '000001',
+        securityName: '平安银行',
+        effectiveTime: new Date('2026-11-30T07:01:00.000Z'),
+        isDailyClose: false,
+        decision: emptyDecision,
+      });
+
+      expect(textDefault).toContain('| 2026-11-30 15:01 ｜');
+      expect(textFalse).toContain('| 2026-11-30 15:01 ｜');
+    });
+  });
 });

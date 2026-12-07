@@ -25,13 +25,11 @@ import {
   type SignalContributor,
   type SignalGroupInput,
   type TradeInstruction,
+  type TradingDecision,
 } from '@app/strategy';
-import {
-  foldVirtualFills,
-  TradingEngine,
-  type VirtualFillEvent,
-} from '@app/strategy/trading-legacy';
 import { formatShanghaiDateString } from '@app/timezone';
+import { foldVirtualFills } from '../trading/account-fold';
+import type { VirtualFillEvent } from '../trading/fill-log.port';
 
 import {
   CHANNEL_ADAPTERS,
@@ -45,6 +43,7 @@ import {
 } from '../trading/trading-manual';
 import {
   NOTIFICATION_VIRTUAL_SEED_CAPITAL_LI,
+  NotificationTradingEngine,
   TRADING_ENGINE,
 } from '../trading/trading-engine.provider';
 import { VirtualFillLogService } from '../trading/virtual-fill-log.service';
@@ -89,7 +88,7 @@ export class AlertChannelDeliveryService {
     private readonly adapters: readonly ChannelAdapter[],
     private readonly counters: NotificationDeliveryCounters,
     @Inject(TRADING_ENGINE)
-    private readonly engine: TradingEngine,
+    private readonly engine: NotificationTradingEngine,
     @Inject(NOTIFICATION_VIRTUAL_SEED_CAPITAL_LI)
     private readonly seedCapitalLi: bigint,
     private readonly fillLog: VirtualFillLogService,
@@ -309,7 +308,7 @@ export class AlertChannelDeliveryService {
     timing?: DeliveryTimingContext,
   ): Promise<{
     readonly message: string;
-    readonly decision: ReturnType<TradingEngine['decide']>;
+    readonly decision: TradingDecision;
     readonly securityId: number;
     readonly securityCode: string;
     readonly tradingDay: string;
@@ -349,7 +348,7 @@ export class AlertChannelDeliveryService {
       this.seedCapitalLi,
       tradingDay,
     );
-    const decision = this.engine.decide(signalGroup, snapshot);
+    const decision = await this.engine.decide(signalGroup, snapshot);
 
     const nonNullSignals = items.filter((i) => i.signal !== null);
     const isDailyClose =

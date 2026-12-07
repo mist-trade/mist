@@ -4,7 +4,7 @@ import {
   StrategyAlertDeliveryStatus,
   StrategyAlertStatus,
 } from '@app/shared-data';
-import { TradingEngine } from '@app/strategy/trading-legacy';
+import { NotificationTradingEngine } from '../trading/trading-engine.provider';
 import type { ChannelAdapter } from '../channels/channel-adapter.port';
 import { AlertChannelDeliveryService } from './alert-channel-delivery.service';
 import { NotificationDeliveryCounters } from './notification-delivery-counters';
@@ -108,7 +108,9 @@ describe('AlertChannelDeliveryService (V2 grouped)', () => {
       strategyDefinitions as any,
       [adapter],
       counters,
-      new TradingEngine({ riskRules: [] }),
+      new NotificationTradingEngine({
+        enableSystemicCrunchSurveillance: false,
+      }),
       1_000_000_000n,
       fillLog as any,
     );
@@ -342,7 +344,9 @@ describe('AlertChannelDeliveryService (V2 grouped)', () => {
       strategyDefinitions as any,
       [], // no adapters configured
       counters,
-      new TradingEngine({ riskRules: [] }),
+      new NotificationTradingEngine({
+        enableSystemicCrunchSurveillance: false,
+      }),
       1_000_000_000n,
       fillLog as any,
     );
@@ -376,7 +380,9 @@ describe('AlertChannelDeliveryService (V2 grouped)', () => {
       strategyDefinitions as any,
       [],
       counters,
-      new TradingEngine({ riskRules: [] }),
+      new NotificationTradingEngine({
+        enableSystemicCrunchSurveillance: false,
+      }),
       1_000_000_000n,
       fillLog as any,
     );
@@ -631,8 +637,8 @@ describe('AlertChannelDeliveryService (V2 grouped)', () => {
     });
   });
 
-  it('preserves real pivotTime and contextSnapshot.pivotPrice on KernelSignal passed into TradingEngine', async () => {
-    const decideSpy = jest.spyOn(TradingEngine.prototype, 'decide');
+  it('preserves real pivotTime and contextSnapshot.pivotPrice on KernelSignal passed into NotificationTradingEngine', async () => {
+    const decideSpy = jest.spyOn(NotificationTradingEngine.prototype, 'decide');
     const pivotTime = new Date('2026-08-12T01:00:00.000Z');
     primeGroup(
       [delivery()],

@@ -1,17 +1,16 @@
 /**
- * 账本持久化端口（REQ-ADAPT-04）：域核心定义、app 层实现。
+ * 账本持久化端口（REQ-ADAPT-04）：apps/notification 私有虚拟成交日志契约。
  *
  * 事件溯源单一事实源（REQ-LEDGER-01）：成交事实的唯一权威载体是追加日志；
  * 账户快照必须可由日志 fold 完整重建。幂等锚点 unique（REQ-LEDGER-03）：
  * 同一告警事件至多产生一条 fill。
  */
-import { ORDER_SIDES } from '../strategy.constants';
-import type { Li } from '../trading-shared/money';
+import { ORDER_SIDES, type Li } from '@app/strategy';
 
 export type VirtualFillSide = (typeof ORDER_SIDES)[keyof typeof ORDER_SIDES];
 
 export interface VirtualFillEvent {
-  /** 幂等锚点：实时 = alertEventId 字符串化；离线 = 合成幂等串（REQ-FACADE-04） */
+  /** 幂等锚点：实时 = alertEventId 字符串化（REQ-FACADE-04） */
   readonly idempotencyKey: string;
   readonly securityId: number;
   readonly securityCode: string;

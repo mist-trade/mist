@@ -1,24 +1,28 @@
 /**
- * 黄金文件回放（REQ-ISO-04）。
+ * 黄金文件回放（REQ-ISO-04 / Batch S2-F 0 厘回归门禁）。
  *
- * 场景输入 = (信号序列 + Bar 巡检序列)；输出 = 决策日志的规范化投影
- * （指令 / 拒绝 / 账户投影，bigint 转字符串、Date 转 ISO）。
- * 基线为版本化 fixture（trading/__fixtures__/*.json）：任何语义变化必须
- * 经 golden diff 显式审查；重生成基线必须显式 UPDATE_GOLDEN=1，禁止静默。
+ * 场景输入 = (信号序列 + Bar 巡检序列)；底层完全由 `PortfolioEngine`
+ * （`PassThroughEventOptimizer` + `AllInSingleAssetSizer` + `MultiAssetBroker` +
+ * 整数厘 `PortfolioLedger`）驱动，输出规范化决策投影及逐笔真实成交明细。
  */
-import type { KernelSignal } from '../kernel/kernel.types';
 import type {
-  AccountSnapshot,
   AttributedSignal,
+  KernelSignal,
   MacroRegimeSnapshot,
   SignalContributor,
-  SignalGroupInput,
   TradeInstruction,
   TradeRejection,
-  TradingDecision,
-  TradingPositionState,
-} from '../trading-shared/domain.types';
-import { TradingEngine } from './engine';
+} from '@app/strategy';
+import type {
+  BrokerFillRecord,
+  BrokerRejectionRecord,
+} from '../broker/broker.types';
+import {
+  encodeStrategySecurityKey,
+  type PortfolioLedgerSnapshot,
+  type StrategyId,
+} from '../contracts/types';
+import { PortfolioSignalGroupSession } from './signal-group-session';
 
 /* ───────────────────────── 场景 DSL ───────────────────────── */
 
@@ -52,7 +56,6 @@ export type GoldenEvent = GoldenGroupEvent | GoldenSurveilEvent;
 
 export interface GoldenScenario {
   readonly name: string;
-  readonly securityId: number;
   readonly securityCode: string;
   /** 种子资金（整数厘，字符串序列化） */
   readonly seedCapitalLi: string;
@@ -86,17 +89,19 @@ export interface SerializedRejection {
   readonly contributors?: readonly SerializedContributor[];
 }
 
+export interface SerializedPosition {
+  readonly securityCode: string;
+  readonly holdingQuantity: number;
+  readonly costPriceLi: string;
+  readonly currentPriceLi: string;
+  readonly realizedPnlLi: string;
+  readonly entryTime: string | null;
+}
+
 export interface SerializedAccount {
   readonly cashLi: string;
   readonly tradingDay: string;
-  readonly positions: readonly {
-    readonly securityId: number;
-    readonly holdingQuantity: number;
-    readonly costPriceLi: string;
-    readonly currentPriceLi: string;
-    readonly realizedPnlLi: string;
-    readonly entryTime: string | null;
-  }[];
+  readonly positions: readonly SerializedPosition[];
 }
 
 export interface SerializedLogEntry {
@@ -104,6 +109,13 @@ export interface SerializedLogEntry {
   readonly instructions: readonly SerializedInstruction[];
   readonly rejections: readonly SerializedRejection[];
   readonly accountAfter?: SerializedAccount;
+}
+
+export interface GoldenReplayDetailedResult {
+  readonly log: readonly SerializedLogEntry[];
+  readonly fills: readonly BrokerFillRecord[];
+  readonly brokerRejections: readonly BrokerRejectionRecord[];
+  readonly finalLedgerSnapshot: PortfolioLedgerSnapshot;
 }
 
 function serializeContributor(c: SignalContributor): SerializedContributor {
@@ -141,18 +153,33 @@ function serializeRejection(r: TradeRejection): SerializedRejection {
   };
 }
 
-export function serializeAccount(a: AccountSnapshot): SerializedAccount {
+export function serializeLedgerSnapshot(
+  snapshot: PortfolioLedgerSnapshot,
+  tradingDay: string,
+  strategyId: StrategyId,
+): SerializedAccount {
+  const positions: SerializedPosition[] = [];
+  for (const [securityCode, physical] of snapshot.physicalPositions) {
+    if (physical.totalShares <= 0) {
+      continue;
+    }
+    const logical = snapshot.logicalPositions.get(
+      encodeStrategySecurityKey({ strategyId, securityCode }),
+    );
+    positions.push({
+      securityCode,
+      holdingQuantity: physical.totalShares,
+      costPriceLi: physical.actualAvgCostLi.toString(),
+      currentPriceLi: physical.lastPriceLi.toString(),
+      realizedPnlLi: physical.realizedPnlLi.toString(),
+      entryTime: logical?.openedAt ? logical.openedAt.toISOString() : null,
+    });
+  }
+
   return {
-    cashLi: a.cashLi.toString(),
-    tradingDay: a.tradingDay,
-    positions: [...a.positions.values()].map((p) => ({
-      securityId: p.securityId,
-      holdingQuantity: p.holdingQuantity,
-      costPriceLi: p.costPriceLi.toString(),
-      currentPriceLi: p.currentPriceLi.toString(),
-      realizedPnlLi: p.realizedPnlLi.toString(),
-      entryTime: p.entryTime ? p.entryTime.toISOString() : null,
-    })),
+    cashLi: snapshot.totalPhysicalCashLi.toString(),
+    tradingDay,
+    positions,
   };
 }
 
@@ -194,72 +221,52 @@ function buildAttributed(
   };
 }
 
-function foldPositionFromAccount(
-  account: AccountSnapshot,
-  securityId: number,
-): TradingPositionState | null {
-  const p = account.positions.get(securityId);
-  return p && p.holdingQuantity > 0 ? p : null;
-}
-
 /**
- * 回放场景：group 事件驱动 engine.decide（账户随假定成交推进，跨事件保持
- * T+1 语义）；surveil 事件驱动 engine.surveilBar（巡检指令不推进账本——
- * 回测中由撮合层真实成交，与执行端语义一致）。
+ * 基于 `PortfolioEngine` 回放完整黄金场景并返回规范化决策日志与底层成交明细。
  */
-export function runGoldenScenario(
+export async function runGoldenScenarioDetailed(
   scenario: GoldenScenario,
-): readonly SerializedLogEntry[] {
-  // 2026-11-25 拍板：引擎风控仅 systemicCrunch 常驻；硬止损走信号层
-  // （PriceDefenseExitPlugin → PriceLevelExitPolicy → exit 信号），场景以
-  // 显式 SELL 信号表达。
-  const engine = new TradingEngine();
-
-  let account: AccountSnapshot = {
-    cashLi: BigInt(scenario.seedCapitalLi),
-    positions: new Map(),
-    tradingDay: '',
-  };
+): Promise<GoldenReplayDetailedResult> {
+  const session = new PortfolioSignalGroupSession({
+    strategyId: DEFAULT_GOLDEN_STRATEGY,
+    seedCapitalLi: BigInt(scenario.seedCapitalLi),
+  });
 
   const log: SerializedLogEntry[] = [];
   for (const event of scenario.events) {
     if (event.kind === 'group') {
+      const effectiveTime = new Date(event.effectiveTime);
       const signals = event.signals.map((s) =>
-        buildAttributed(s, new Date(event.effectiveTime)),
+        buildAttributed(s, effectiveTime),
       );
-      const group: SignalGroupInput = {
-        securityId: scenario.securityId,
+      const decision = await session.decideGroup({
         securityCode: scenario.securityCode,
-        effectiveTime: new Date(event.effectiveTime),
+        effectiveTime,
         tradingDay: event.tradingDay,
         signals,
-      };
-      // 账本交易日随事件推进（T+1 解冻依据）
-      account = { ...account, tradingDay: event.tradingDay };
-      const decision: TradingDecision = engine.decide(
-        group,
-        account,
-        event.macroRegime,
-      );
-      account = decision.accountAfter;
+        ...(event.macroRegime !== undefined
+          ? { macroRegime: event.macroRegime }
+          : {}),
+      });
       log.push({
         event: `group@${event.effectiveTime}`,
         instructions: decision.instructions.map(serializeInstruction),
         rejections: decision.rejections.map(serializeRejection),
-        accountAfter: serializeAccount(account),
+        accountAfter: serializeLedgerSnapshot(
+          decision.ledgerSnapshot,
+          event.tradingDay,
+          session.strategyId,
+        ),
       });
     } else {
-      const position = foldPositionFromAccount(account, scenario.securityId);
-      const instructions = engine.surveilBar(
-        {
-          securityId: scenario.securityId,
-          securityCode: scenario.securityCode,
-          timestamp: new Date(event.timestamp),
-          close: event.close,
-        },
-        position,
-        event.macroRegime,
-      );
+      const instructions = session.surveilBar({
+        securityCode: scenario.securityCode,
+        timestamp: new Date(event.timestamp),
+        close: event.close,
+        ...(event.macroRegime !== undefined
+          ? { macroRegime: event.macroRegime }
+          : {}),
+      });
       log.push({
         event: `surveil@${event.timestamp}@${event.close}`,
         instructions: instructions.map(serializeInstruction),
@@ -267,5 +274,21 @@ export function runGoldenScenario(
       });
     }
   }
-  return log;
+
+  return {
+    log,
+    fills: session.engine.getFills(),
+    brokerRejections: session.engine.getRejections(),
+    finalLedgerSnapshot: session.ledger.snapshot(),
+  };
+}
+
+/**
+ * 黄金场景回放快捷入口：仅返回规范化决策投影日志。
+ */
+export async function runGoldenScenario(
+  scenario: GoldenScenario,
+): Promise<readonly SerializedLogEntry[]> {
+  const detailed = await runGoldenScenarioDetailed(scenario);
+  return detailed.log;
 }

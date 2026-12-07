@@ -1,5 +1,5 @@
+import { ORDER_SIDES } from '@app/strategy';
 import { createVirtualFillAccumulator, foldVirtualFills } from './account-fold';
-import { ORDER_SIDES } from '../strategy.constants';
 import type { VirtualFillEvent } from './fill-log.port';
 
 const SEED = 1_000_000_000n; // 100 万元
@@ -73,10 +73,8 @@ describe('foldVirtualFills（REQ-LEDGER-01 账本 fold）', () => {
       }),
     ];
     const snap = foldVirtualFills(events, SEED, '2026-01-06');
-    // 已实现盈亏 = (11.50 × 1000 − 15) − (10.00 × 1000) = 1485 元
     const pos = snap.positions.get(1);
     expect(pos).toBeUndefined(); // 全平后不投影
-    // 现金 = 种子 − 10010 + 11485 = 种子 + 1475 元 → 与状态机口径一致
     expect(snap.cashLi).toBe(SEED - 10000000n - 10000n + 11500000n - 15000n);
   });
 
@@ -104,8 +102,7 @@ describe('foldVirtualFills（REQ-LEDGER-01 账本 fold）', () => {
     const snap = foldVirtualFills(events, SEED, '2026-01-06');
     const pos = snap.positions.get(1)!;
     expect(pos.holdingQuantity).toBe(1500);
-    // 已实现 = (5500 − 8) 厘千分位… 精确：(5,500,000 − 8,000) − (500×10,000) − 20,000×(500/2000)
-    //        = 5,492,000 − 5,000,000 − 5,000 = 487,000 厘
+    // (5,500,000 − 8,000) − (500×10,000) − 20,000×(500/2000) = 487,000 厘
     expect(pos.realizedPnlLi).toBe(487000n);
   });
 
@@ -143,8 +140,8 @@ describe('foldVirtualFills（REQ-LEDGER-01 账本 fold）', () => {
     const pos = snap.positions.get(1)!;
     expect(pos.holdingQuantity).toBe(1000);
     expect(pos.costPriceLi).toBe(12000n);
-    expect(pos.realizedPnlLi).toBe(975000n); // 第一回合：(11,000,000−15,000)−10,000,000−买费10,000 = 975,000 厘
-    expect(pos.entryTime?.toISOString()).toContain('2026-01-06T16:00:00'); // 01-07 00:00 +08:00
+    expect(pos.realizedPnlLi).toBe(975000n);
+    expect(pos.entryTime?.toISOString()).toContain('2026-01-06T16:00:00');
   });
 
   it('createVirtualFillAccumulator 增量 apply 与 foldVirtualFills 逐字段等价且快照隔离', () => {

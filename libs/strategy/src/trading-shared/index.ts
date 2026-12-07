@@ -43,3 +43,10 @@ export {
 } from './sizing';
 export type { RecomputeNextBarBuyParams } from './sizing';
 export { resolveIntent } from './intent';
+export { groupKeyOf, groupSignals } from './grouping';
+export type {
+  GroupableSignal,
+  SignalGroup,
+  SignalGroupDescriptor,
+} from './grouping';
+export { renderTraceChainOf } from './trace-chain';

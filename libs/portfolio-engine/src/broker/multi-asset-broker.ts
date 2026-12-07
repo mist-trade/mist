@@ -17,6 +17,7 @@ import {
   type Li,
   type MacroRegimeSnapshot,
 } from '@app/strategy';
+import { MACRO_REGIME_CONTEXT_KEY } from '../blackboard/tick-blackboard';
 import {
   DEFAULT_NETTING_MODE,
   assertValidSecurityCode,
@@ -138,6 +139,7 @@ export class MultiAssetBroker {
   readonly lotSize: number;
   readonly allowFractionalShares: boolean;
   readonly feeEnabled: boolean;
+  readonly enforcePriceLimits: boolean;
 
   private readonly feeConfig?: FeeConfigLi;
   private readonly macroRegime?: MacroRegimeSnapshot;
@@ -186,6 +188,7 @@ export class MultiAssetBroker {
     this.lotSize = lotSize;
     this.allowFractionalShares = options.allowFractionalShares === true;
     this.feeEnabled = options.feeEnabled !== false;
+    this.enforcePriceLimits = options.enforcePriceLimits !== false;
     this.feeConfig = options.feeConfig
       ? Object.freeze({ ...options.feeConfig })
       : undefined;
@@ -959,6 +962,9 @@ export class MultiAssetBroker {
       let buyShares = 0;
 
       if (order.sizing.kind === 'CASH_BUFFER_RATIO') {
+        const effectiveMacroRegime =
+          input.slice.blackboard.get(MACRO_REGIME_CONTEXT_KEY) ??
+          this.macroRegime;
         buyShares = recomputeNextBarOpenBuyQuantity({
           cashLi: availableCashLi,
           fillPriceLi,
@@ -968,7 +974,7 @@ export class MultiAssetBroker {
           securityCode: order.securityCode,
           feeEnabled: this.feeEnabled,
           feeConfig: this.feeConfig,
-          macroRegime: this.macroRegime,
+          macroRegime: effectiveMacroRegime,
           allowFractionalShares: this.allowFractionalShares,
         });
         if (buyShares <= 0) {
@@ -1114,6 +1120,9 @@ export class MultiAssetBroker {
     securityCode: SecurityCode,
     bar: StrategyBar,
   ): boolean {
+    if (!this.enforcePriceLimits) {
+      return false;
+    }
     const prevClose = this.dailyPreCloseMap.get(securityCode);
     if (prevClose === undefined || prevClose <= 0) {
       return false;
@@ -1131,6 +1140,9 @@ export class MultiAssetBroker {
     securityCode: SecurityCode,
     bar: StrategyBar,
   ): boolean {
+    if (!this.enforcePriceLimits) {
+      return false;
+    }
     const prevClose = this.dailyPreCloseMap.get(securityCode);
     if (prevClose === undefined || prevClose <= 0) {
       return false;

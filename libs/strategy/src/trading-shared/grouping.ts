@@ -3,8 +3,7 @@
  *
  * (securityId, effectiveTime) 现算分组——effectiveTime = availabilityKey
  * （Bar 内容封存时刻），tradingDay = 上海日界。线上路径（apps/signal
- * processor 扇出）与离线路径（runTradingPipeline 门面）共用同一实现，
- * 分组规则不再有两份。
+ * 持久化扇出、apps/notification 扫表恢复）共用同一纯实现，杜绝多份键逻辑漂移。
  */
 import { availabilityKey } from '../kernel/availability';
 import { formatShanghaiDateString } from '@app/timezone';
@@ -30,7 +29,7 @@ export interface SignalGroup<T> {
 
 /**
  * 单一分组键构造：组键 = `${securityId}\u0000${effectiveTime.getTime()}`。
- * 线上扇出、离线门面与扫表恢复共享此构造，杜绝多份键逻辑漂移。
+ * 线上扇出与扫表恢复共享此构造，杜绝多份键逻辑漂移。
  */
 export function groupKeyOf(signal: GroupableSignal): {
   readonly key: string;
@@ -48,7 +47,7 @@ export function groupKeyOf(signal: GroupableSignal): {
 
 /**
  * 分组：组键 = `${securityId}\u0000${effectiveTime.getTime()}`。
- * selector 由调用方提供（扇出侧取候选信号字段，门面侧取 KernelSignal）。
+ * selector 由调用方提供。
  */
 export function groupSignals<T>(
   signals: readonly T[],

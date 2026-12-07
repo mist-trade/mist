@@ -1,21 +1,19 @@
 /**
- * 账本 fold（REQ-LEDGER-01）：virtual_fill_events（或内存日志）→ AccountSnapshot。
+ * 账本 fold（REQ-LEDGER-01）：virtual_fill_events → AccountSnapshot。
  *
- * 纯函数、整数厘算术；记账公式与 PositionStateMachine（加权成本/费用分摊/
- * 已实现盈亏）逐行对应——事件日志是唯一事实源，fold 是其确定性投影。
- * T+1：BUY 事件以 tradingDay 构造 entryTime（上海日界），使
- * isEnteredToday 与快照 tradingDay 的比较精确成立。
+ * 纯函数、整数厘算术；事件日志是唯一事实源，fold 是其确定性投影。
+ * T+1：BUY 事件以 tradingDay 构造 entryTime（上海日界），使当日买入冻结判定精确成立。
  */
+import {
+  ORDER_SIDES,
+  type AccountSnapshot,
+  type Li,
+  type TradingPositionState,
+} from '@app/strategy';
 import { formatShanghaiDateString } from '@app/timezone';
-import { ORDER_SIDES } from '../strategy.constants';
-import type {
-  AccountSnapshot,
-  TradingPositionState,
-} from '../trading-shared/domain.types';
 import type { VirtualFillEvent } from './fill-log.port';
-import type { Li } from '../trading-shared/money';
 
-/** 上海日界的交易日至 → Date（供 entryTime/isEnteredToday 比较）。 */
+/** 上海日界的交易日 → Date（供 entryTime 与 tradingDay 比较）。 */
 function tradingDayToDate(tradingDay: string | Date): Date {
   const dayStr =
     tradingDay instanceof Date
@@ -41,7 +39,7 @@ export interface VirtualFillAccumulator {
 }
 
 /**
- * 创建增量账本累加器（O(1) 单条推进，供管线门面避免 O(G * F) 重复全量 fold）。
+ * 创建增量账本累加器（O(1) 单条推进）。
  */
 export function createVirtualFillAccumulator(
   seedCapitalLi: bigint,
@@ -71,8 +69,7 @@ export function createVirtualFillAccumulator(
         };
         positions.set(event.securityId, pos);
       }
-      // 对应状态机：EMPTY/CLOSED 状态收到买入 → 重置入场时刻与费用累计
-      //（realizedPnl 为跨回合累计，不重置）
+      // EMPTY/CLOSED 状态收到买入 → 重置入场时刻与费用累计（realizedPnl 跨回合累计不重置）
       if (pos.holdingQuantity <= 0) {
         pos.entryTime = tradingDayToDate(event.tradingDay);
         pos.accumulatedBuyFeesLi = 0n;
@@ -103,7 +100,7 @@ export function createVirtualFillAccumulator(
       if (pos.accumulatedBuyFeesLi < 0n) pos.accumulatedBuyFeesLi = 0n;
       pos.holdingQuantity -= fillQty;
       pos.currentPriceLi = event.priceLi;
-      // 对应状态机：全部平仓 → 重置成本/费用/入场时刻
+      // 全部平仓 → 重置成本/费用/入场时刻
       if (pos.holdingQuantity <= 0) {
         pos.holdingQuantity = 0;
         pos.costPriceLi = 0n;
