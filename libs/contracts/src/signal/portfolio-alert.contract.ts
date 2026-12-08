@@ -1,0 +1,572 @@
+/**
+ * Versioned portfolio alert contract (V1, S3-C) and deterministic dedupe key builder.
+ *
+ * Zero-schema-change design: `PortfolioAlertPayloadV1` is embedded inside the existing
+ * `strategy_signals.context_snapshot.portfolioAlert` JSON column, and its `signal_type`
+ * uses fixed named constants strictly `<= 32` characters (`strategy_signals.signal_type`
+ * VARCHAR(32)). Every integer `Li` monetary amount is encoded as a base-10 string so
+ * BigInt precision is preserved across JSON serialization without floating-point drift.
+ *
+ * Pure TypeScript domain contract: zero NestJS/TypeORM/Redis/I/O dependencies.
+ */
+import { createHash } from 'node:crypto';
+import { isRecord } from '@app/utils';
+
+export const PORTFOLIO_ALERT_CONTRACT_VERSION = 1 as const;
+export const PORTFOLIO_ALERT_CONTEXT_KEY = 'portfolioAlert' as const;
+export const PORTFOLIO_ALERT_DEDUPE_PREFIX = 'portfolio-v1' as const;
+export const PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH = 255;
+export const PORTFOLIO_ALERT_SIGNAL_TYPE_MAX_LENGTH = 32;
+
+export const PORTFOLIO_ALERT_CATEGORY_BUY_INTENT = 'BUY_INTENT' as const;
+export const PORTFOLIO_ALERT_CATEGORY_SELL_INTENT = 'SELL_INTENT' as const;
+export const PORTFOLIO_ALERT_CATEGORY_RISK_EXIT = 'RISK_EXIT' as const;
+export const PORTFOLIO_ALERT_CATEGORY_BUY_FILL = 'BUY_FILL' as const;
+export const PORTFOLIO_ALERT_CATEGORY_SELL_FILL = 'SELL_FILL' as const;
+
+export const PORTFOLIO_ALERT_EVENT_CATEGORIES = Object.freeze([
+  PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+  PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+  PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+  PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+  PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+] as const);
+
+export type PortfolioAlertEventCategory =
+  (typeof PORTFOLIO_ALERT_EVENT_CATEGORIES)[number];
+
+export const PORTFOLIO_ALERT_SIDE_BUY = 'BUY' as const;
+export const PORTFOLIO_ALERT_SIDE_SELL = 'SELL' as const;
+export type PortfolioAlertSide =
+  | typeof PORTFOLIO_ALERT_SIDE_BUY
+  | typeof PORTFOLIO_ALERT_SIDE_SELL;
+
+/** `strategy_signals.signal_type` named constants (each strictly `<= 32` chars). */
+export const PORTFOLIO_SIGNAL_TYPE_BUY_INTENT = 'PORTFOLIO_BUY_INTENT' as const;
+export const PORTFOLIO_SIGNAL_TYPE_SELL_INTENT =
+  'PORTFOLIO_SELL_INTENT' as const;
+export const PORTFOLIO_SIGNAL_TYPE_RISK_EXIT = 'PORTFOLIO_RISK_EXIT' as const;
+export const PORTFOLIO_SIGNAL_TYPE_BUY_FILL = 'PORTFOLIO_BUY_FILL' as const;
+export const PORTFOLIO_SIGNAL_TYPE_SELL_FILL = 'PORTFOLIO_SELL_FILL' as const;
+
+export const PORTFOLIO_SIGNAL_TYPES = Object.freeze({
+  [PORTFOLIO_ALERT_CATEGORY_BUY_INTENT]: PORTFOLIO_SIGNAL_TYPE_BUY_INTENT,
+  [PORTFOLIO_ALERT_CATEGORY_SELL_INTENT]: PORTFOLIO_SIGNAL_TYPE_SELL_INTENT,
+  [PORTFOLIO_ALERT_CATEGORY_RISK_EXIT]: PORTFOLIO_SIGNAL_TYPE_RISK_EXIT,
+  [PORTFOLIO_ALERT_CATEGORY_BUY_FILL]: PORTFOLIO_SIGNAL_TYPE_BUY_FILL,
+  [PORTFOLIO_ALERT_CATEGORY_SELL_FILL]: PORTFOLIO_SIGNAL_TYPE_SELL_FILL,
+} as const);
+
+export type PortfolioAlertSignalType =
+  (typeof PORTFOLIO_SIGNAL_TYPES)[PortfolioAlertEventCategory];
+
+export interface PortfolioAlertIntentPayloadV1 {
+  readonly side: PortfolioAlertSide;
+  readonly targetWeight?: number;
+  readonly scaleCurrentPosition?: number;
+  readonly referencePrice?: number;
+  readonly reason?: string;
+  readonly stage?: string;
+  readonly urgentRiskCut?: boolean;
+  readonly originPluginId?: string;
+  readonly exitKind?: string;
+}
+
+export interface PortfolioAlertFillPayloadV1 {
+  readonly side: PortfolioAlertSide;
+  readonly quantity: number;
+  readonly priceLi: string;
+  readonly grossAmountLi: string;
+  readonly feesLi: string;
+  readonly netAmountLi: string;
+  readonly fillTime: string;
+  readonly deferred?: boolean;
+  readonly originReason?: string;
+}
+
+export interface PortfolioAlertRiskExitPayloadV1 {
+  readonly exitKind: string;
+  readonly reason: string;
+  readonly urgentRiskCut: boolean;
+  readonly triggerPrice?: number;
+  readonly lockoutReason?: string;
+}
+
+export interface PortfolioAlertAccountSnapshotV1 {
+  readonly totalPhysicalCashLi: string;
+  readonly positionShares: number;
+  readonly totalNavLi?: string;
+  readonly tradingDay: string;
+}
+
+export interface PortfolioAlertPayloadV1 {
+  readonly contractVersion: typeof PORTFOLIO_ALERT_CONTRACT_VERSION;
+  readonly eventCategory: PortfolioAlertEventCategory;
+  readonly securityCode: string;
+  readonly period: number;
+  readonly tickKind: string;
+  readonly effectiveTime: string;
+  readonly tradingDay: string;
+  readonly strategyId: string;
+  readonly intent?: PortfolioAlertIntentPayloadV1;
+  readonly fill?: PortfolioAlertFillPayloadV1;
+  readonly riskExit?: PortfolioAlertRiskExitPayloadV1;
+  readonly accountSnapshot?: PortfolioAlertAccountSnapshotV1;
+}
+
+export interface PortfolioAlertDedupeKeyInputV1 {
+  readonly definitionId: number;
+  readonly versionId: number;
+  readonly securityId: number;
+  readonly period: number;
+  readonly tickKind: string;
+  readonly eventCategory: PortfolioAlertEventCategory;
+  readonly side: PortfolioAlertSide;
+  readonly effectiveMs: number;
+  /**
+   * Deterministic zero-based sequence index for events sharing the same tuple
+   * within one step (usually 0). MUST NOT depend on auto-increment DB IDs,
+   * memory addresses, or wall-clock timestamps.
+   */
+  readonly ordinal?: number;
+}
+
+const VALID_CATEGORIES: ReadonlySet<string> = new Set(
+  PORTFOLIO_ALERT_EVENT_CATEGORIES,
+);
+const RFC3339_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const TRADING_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const NON_NEGATIVE_INT_STRING_PATTERN = /^\d+$/;
+const SIGNED_INT_STRING_PATTERN = /^-?\d+$/;
+const CONTROL_OR_WHITESPACE_PATTERN = /[\u0000-\u001f\u007f\s:]/;
+const HASH_ALGORITHM = 'sha256';
+const HASH_HEX_LENGTH = 16;
+const HASH_PREFIX = 'h_';
+const DEFAULT_ORDINAL = 0;
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isNonNegativeFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isNonEmptyTrimmedString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isValidRfc3339(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    RFC3339_PATTERN.test(value) &&
+    Number.isFinite(Date.parse(value))
+  );
+}
+
+function isValidTradingDay(value: unknown): value is string {
+  return typeof value === 'string' && TRADING_DAY_PATTERN.test(value);
+}
+
+function isValidSide(value: unknown): value is PortfolioAlertSide {
+  return (
+    value === PORTFOLIO_ALERT_SIDE_BUY || value === PORTFOLIO_ALERT_SIDE_SELL
+  );
+}
+
+function isValidCategory(value: unknown): value is PortfolioAlertEventCategory {
+  return typeof value === 'string' && VALID_CATEGORIES.has(value);
+}
+
+function isValidNonNegativeLiString(value: unknown): value is string {
+  return (
+    typeof value === 'string' && NON_NEGATIVE_INT_STRING_PATTERN.test(value)
+  );
+}
+
+function isValidPositiveLiString(value: unknown): value is string {
+  return isValidNonNegativeLiString(value) && BigInt(value) > 0n;
+}
+
+function isValidSignedLiString(value: unknown): value is string {
+  return typeof value === 'string' && SIGNED_INT_STRING_PATTERN.test(value);
+}
+
+function decodeIntent(raw: unknown): PortfolioAlertIntentPayloadV1 | null {
+  if (!isRecord(raw) || !isValidSide(raw.side)) {
+    return null;
+  }
+  if (
+    raw.targetWeight !== undefined &&
+    !isNonNegativeFiniteNumber(raw.targetWeight)
+  ) {
+    return null;
+  }
+  if (
+    raw.scaleCurrentPosition !== undefined &&
+    !isNonNegativeFiniteNumber(raw.scaleCurrentPosition)
+  ) {
+    return null;
+  }
+  if (
+    raw.referencePrice !== undefined &&
+    !isNonNegativeFiniteNumber(raw.referencePrice)
+  ) {
+    return null;
+  }
+  if (raw.reason !== undefined && typeof raw.reason !== 'string') {
+    return null;
+  }
+  if (raw.stage !== undefined && typeof raw.stage !== 'string') {
+    return null;
+  }
+  if (
+    raw.urgentRiskCut !== undefined &&
+    typeof raw.urgentRiskCut !== 'boolean'
+  ) {
+    return null;
+  }
+  if (
+    raw.originPluginId !== undefined &&
+    typeof raw.originPluginId !== 'string'
+  ) {
+    return null;
+  }
+  if (raw.exitKind !== undefined && typeof raw.exitKind !== 'string') {
+    return null;
+  }
+
+  return Object.freeze({
+    side: raw.side,
+    ...(raw.targetWeight !== undefined
+      ? { targetWeight: raw.targetWeight }
+      : {}),
+    ...(raw.scaleCurrentPosition !== undefined
+      ? { scaleCurrentPosition: raw.scaleCurrentPosition }
+      : {}),
+    ...(raw.referencePrice !== undefined
+      ? { referencePrice: raw.referencePrice }
+      : {}),
+    ...(raw.reason !== undefined ? { reason: raw.reason } : {}),
+    ...(raw.stage !== undefined ? { stage: raw.stage } : {}),
+    ...(raw.urgentRiskCut !== undefined
+      ? { urgentRiskCut: raw.urgentRiskCut }
+      : {}),
+    ...(raw.originPluginId !== undefined
+      ? { originPluginId: raw.originPluginId }
+      : {}),
+    ...(raw.exitKind !== undefined ? { exitKind: raw.exitKind } : {}),
+  });
+}
+
+function decodeFill(raw: unknown): PortfolioAlertFillPayloadV1 | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  if (
+    !isValidSide(raw.side) ||
+    !isPositiveSafeInt(raw.quantity) ||
+    !isValidPositiveLiString(raw.priceLi) ||
+    !isValidNonNegativeLiString(raw.grossAmountLi) ||
+    !isValidNonNegativeLiString(raw.feesLi) ||
+    !isValidSignedLiString(raw.netAmountLi) ||
+    !isValidRfc3339(raw.fillTime)
+  ) {
+    return null;
+  }
+  if (raw.deferred !== undefined && typeof raw.deferred !== 'boolean') {
+    return null;
+  }
+  if (raw.originReason !== undefined && typeof raw.originReason !== 'string') {
+    return null;
+  }
+
+  return Object.freeze({
+    side: raw.side,
+    quantity: raw.quantity,
+    priceLi: raw.priceLi,
+    grossAmountLi: raw.grossAmountLi,
+    feesLi: raw.feesLi,
+    netAmountLi: raw.netAmountLi,
+    fillTime: raw.fillTime,
+    ...(raw.deferred !== undefined ? { deferred: raw.deferred } : {}),
+    ...(raw.originReason !== undefined
+      ? { originReason: raw.originReason }
+      : {}),
+  });
+}
+
+function decodeRiskExit(raw: unknown): PortfolioAlertRiskExitPayloadV1 | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  if (
+    !isNonEmptyTrimmedString(raw.exitKind) ||
+    !isNonEmptyTrimmedString(raw.reason) ||
+    typeof raw.urgentRiskCut !== 'boolean'
+  ) {
+    return null;
+  }
+  if (
+    raw.triggerPrice !== undefined &&
+    !isNonNegativeFiniteNumber(raw.triggerPrice)
+  ) {
+    return null;
+  }
+  if (
+    raw.lockoutReason !== undefined &&
+    typeof raw.lockoutReason !== 'string'
+  ) {
+    return null;
+  }
+
+  return Object.freeze({
+    exitKind: raw.exitKind.trim(),
+    reason: raw.reason.trim(),
+    urgentRiskCut: raw.urgentRiskCut,
+    ...(raw.triggerPrice !== undefined
+      ? { triggerPrice: raw.triggerPrice }
+      : {}),
+    ...(raw.lockoutReason !== undefined
+      ? { lockoutReason: raw.lockoutReason }
+      : {}),
+  });
+}
+
+function decodeAccountSnapshot(
+  raw: unknown,
+): PortfolioAlertAccountSnapshotV1 | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  if (
+    !isValidSignedLiString(raw.totalPhysicalCashLi) ||
+    !isNonNegativeSafeInt(raw.positionShares) ||
+    !isValidTradingDay(raw.tradingDay)
+  ) {
+    return null;
+  }
+  if (raw.totalNavLi !== undefined && !isValidSignedLiString(raw.totalNavLi)) {
+    return null;
+  }
+
+  return Object.freeze({
+    totalPhysicalCashLi: raw.totalPhysicalCashLi,
+    positionShares: raw.positionShares,
+    ...(raw.totalNavLi !== undefined ? { totalNavLi: raw.totalNavLi } : {}),
+    tradingDay: raw.tradingDay,
+  });
+}
+
+export function portfolioSignalTypeForCategory(
+  category: PortfolioAlertEventCategory,
+): PortfolioAlertSignalType {
+  return PORTFOLIO_SIGNAL_TYPES[category];
+}
+
+export function isPortfolioFillCategory(
+  category: PortfolioAlertEventCategory,
+): boolean {
+  return (
+    category === PORTFOLIO_ALERT_CATEGORY_BUY_FILL ||
+    category === PORTFOLIO_ALERT_CATEGORY_SELL_FILL
+  );
+}
+
+export function isPortfolioRiskPriorityPayload(
+  payload: PortfolioAlertPayloadV1,
+): boolean {
+  return (
+    payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_RISK_EXIT ||
+    payload.riskExit?.urgentRiskCut === true ||
+    payload.intent?.urgentRiskCut === true
+  );
+}
+
+/**
+ * Pure validator/decoder for `PortfolioAlertPayloadV1`.
+ * Returns `null` (never throws) when missing or invalid, allowing consumers
+ * in `apps/notification` to cleanly branch between the authoritative portfolio
+ * path and the legacy compatibility fallback.
+ */
+export function decodePortfolioAlertPayloadV1(
+  raw: unknown,
+): PortfolioAlertPayloadV1 | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  if (
+    raw.contractVersion !== PORTFOLIO_ALERT_CONTRACT_VERSION ||
+    !isValidCategory(raw.eventCategory) ||
+    !isNonEmptyTrimmedString(raw.securityCode) ||
+    !isPositiveSafeInt(raw.period) ||
+    !isNonEmptyTrimmedString(raw.tickKind) ||
+    !isValidRfc3339(raw.effectiveTime) ||
+    !isValidTradingDay(raw.tradingDay) ||
+    !isNonEmptyTrimmedString(raw.strategyId)
+  ) {
+    return null;
+  }
+
+  let intent: PortfolioAlertIntentPayloadV1 | undefined;
+  if (raw.intent !== undefined) {
+    const decoded = decodeIntent(raw.intent);
+    if (!decoded) {
+      return null;
+    }
+    intent = decoded;
+  }
+
+  let fill: PortfolioAlertFillPayloadV1 | undefined;
+  if (raw.fill !== undefined) {
+    const decoded = decodeFill(raw.fill);
+    if (!decoded) {
+      return null;
+    }
+    fill = decoded;
+  }
+
+  let riskExit: PortfolioAlertRiskExitPayloadV1 | undefined;
+  if (raw.riskExit !== undefined) {
+    const decoded = decodeRiskExit(raw.riskExit);
+    if (!decoded) {
+      return null;
+    }
+    riskExit = decoded;
+  }
+
+  let accountSnapshot: PortfolioAlertAccountSnapshotV1 | undefined;
+  if (raw.accountSnapshot !== undefined) {
+    const decoded = decodeAccountSnapshot(raw.accountSnapshot);
+    if (!decoded) {
+      return null;
+    }
+    accountSnapshot = decoded;
+  }
+
+  switch (raw.eventCategory) {
+    case PORTFOLIO_ALERT_CATEGORY_BUY_INTENT:
+      if (!intent || intent.side !== PORTFOLIO_ALERT_SIDE_BUY) {
+        return null;
+      }
+      break;
+    case PORTFOLIO_ALERT_CATEGORY_SELL_INTENT:
+      if (!intent || intent.side !== PORTFOLIO_ALERT_SIDE_SELL) {
+        return null;
+      }
+      break;
+    case PORTFOLIO_ALERT_CATEGORY_RISK_EXIT:
+      if (!riskExit) {
+        return null;
+      }
+      break;
+    case PORTFOLIO_ALERT_CATEGORY_BUY_FILL:
+      if (!fill || fill.side !== PORTFOLIO_ALERT_SIDE_BUY) {
+        return null;
+      }
+      break;
+    case PORTFOLIO_ALERT_CATEGORY_SELL_FILL:
+      if (!fill || fill.side !== PORTFOLIO_ALERT_SIDE_SELL) {
+        return null;
+      }
+      break;
+  }
+
+  return Object.freeze({
+    contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+    eventCategory: raw.eventCategory,
+    securityCode: raw.securityCode.trim(),
+    period: raw.period,
+    tickKind: raw.tickKind.trim(),
+    effectiveTime: raw.effectiveTime,
+    tradingDay: raw.tradingDay,
+    strategyId: raw.strategyId.trim(),
+    ...(intent !== undefined ? { intent } : {}),
+    ...(fill !== undefined ? { fill } : {}),
+    ...(riskExit !== undefined ? { riskExit } : {}),
+    ...(accountSnapshot !== undefined ? { accountSnapshot } : {}),
+  });
+}
+
+/**
+ * Deterministic, restart-invariant `strategy_alert_events.dedupe_key` builder
+ * (strictly `<= 255` characters):
+ * `portfolio-v1:{definitionId}:{versionId}:{securityId}:{period}:{tickKind}:{eventCategory}:{side}:{effectiveMs}:{ordinal}`
+ *
+ * `ordinal` MUST be a deterministic zero-based sequence index for same-tick,
+ * same-security events (usually 0) and MUST NEVER derive from DB auto-increment
+ * IDs, memory addresses, or wall-clock time.
+ */
+export function buildPortfolioAlertDedupeKeyV1(
+  input: PortfolioAlertDedupeKeyInputV1,
+): string {
+  if (!isPositiveSafeInt(input.definitionId)) {
+    throw new TypeError('definitionId must be a positive safe integer');
+  }
+  if (!isPositiveSafeInt(input.versionId)) {
+    throw new TypeError('versionId must be a positive safe integer');
+  }
+  if (!isPositiveSafeInt(input.securityId)) {
+    throw new TypeError('securityId must be a positive safe integer');
+  }
+  if (!isPositiveSafeInt(input.period)) {
+    throw new TypeError('period must be a positive safe integer');
+  }
+  if (!isNonEmptyTrimmedString(input.tickKind)) {
+    throw new TypeError('tickKind must be a non-empty string');
+  }
+  const normalizedTickKind = input.tickKind.trim();
+  if (CONTROL_OR_WHITESPACE_PATTERN.test(normalizedTickKind)) {
+    throw new TypeError(
+      'tickKind must not contain whitespace, colons, or control characters',
+    );
+  }
+  if (!isValidCategory(input.eventCategory)) {
+    throw new TypeError(
+      'eventCategory must be a valid portfolio alert category',
+    );
+  }
+  if (!isValidSide(input.side)) {
+    throw new TypeError('side must be BUY or SELL');
+  }
+  if (
+    typeof input.effectiveMs !== 'number' ||
+    !Number.isSafeInteger(input.effectiveMs)
+  ) {
+    throw new TypeError('effectiveMs must be a safe integer epoch ms');
+  }
+  const ordinal = input.ordinal ?? DEFAULT_ORDINAL;
+  if (!isNonNegativeSafeInt(ordinal)) {
+    throw new TypeError('ordinal must be a non-negative safe integer');
+  }
+
+  const formatKey = (tickKindSegment: string): string =>
+    [
+      PORTFOLIO_ALERT_DEDUPE_PREFIX,
+      input.definitionId,
+      input.versionId,
+      input.securityId,
+      input.period,
+      tickKindSegment,
+      input.eventCategory,
+      input.side,
+      input.effectiveMs,
+      ordinal,
+    ].join(':');
+
+  const rawKey = formatKey(normalizedTickKind);
+  if (rawKey.length <= PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH) {
+    return rawKey;
+  }
+
+  const hashedTickKind = `${HASH_PREFIX}${createHash(HASH_ALGORITHM)
+    .update(normalizedTickKind)
+    .digest('hex')
+    .slice(0, HASH_HEX_LENGTH)}`;
+  return formatKey(hashedTickKind);
+}

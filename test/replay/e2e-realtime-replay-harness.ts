@@ -33,11 +33,13 @@ import {
   Security,
   StrategyAlertDelivery,
   StrategyAlertEvent,
+  StrategyAlertStatus,
   StrategyDefinition,
   StrategySignal,
   VirtualFillEventEntity,
   type SecurityType,
 } from '@app/shared-data';
+import { formatShanghaiDateString } from '@app/timezone';
 import {
   InMemoryFactorPluginRegistry,
   RealtimePeriodBuilder,
@@ -128,8 +130,21 @@ export interface CapturedNotificationHttpRequest {
  */
 export class SpyNotificationHttpTransport implements NotificationHttpTransport {
   readonly requests: CapturedNotificationHttpRequest[] = [];
+  private readonly faultStatusByChannel = new Map<'feishu' | 'bark', number>();
 
   constructor(private readonly clock: NotificationClock) {}
+
+  /** Inject an HTTP error status (e.g. 503) for a channel, or pass null to restore HTTP 200. */
+  setChannelFaultStatus(
+    channel: 'feishu' | 'bark',
+    status: number | null,
+  ): void {
+    if (status === null) {
+      this.faultStatusByChannel.delete(channel);
+    } else {
+      this.faultStatusByChannel.set(channel, status);
+    }
+  }
 
   async fetch(input: string, init?: RequestInit): Promise<Response> {
     const channel: 'feishu' | 'bark' | 'unknown' = input.includes('feishu')
@@ -155,10 +170,17 @@ export class SpyNotificationHttpTransport implements NotificationHttpTransport {
       }
     }
 
+    const injectedFault =
+      channel === 'feishu' || channel === 'bark'
+        ? this.faultStatusByChannel.get(channel)
+        : undefined;
+    const responseStatus = injectedFault ?? 200;
     const responseBody =
-      channel === 'feishu'
-        ? { StatusCode: 0, StatusMessage: 'ok' }
-        : { code: 200, message: 'success' };
+      responseStatus !== 200
+        ? { message: `Injected HTTP ${responseStatus}` }
+        : channel === 'feishu'
+          ? { StatusCode: 0, StatusMessage: 'ok' }
+          : { code: 200, message: 'success' };
 
     this.requests.push(
       Object.freeze({
@@ -168,14 +190,14 @@ export class SpyNotificationHttpTransport implements NotificationHttpTransport {
         headers: Object.freeze(headers),
         rawBody,
         parsedBody: Object.freeze(parsedBody),
-        responseStatus: 200,
+        responseStatus,
         timestampMs: this.clock.now().getTime(),
       }),
     );
 
     return {
-      ok: true,
-      status: 200,
+      ok: responseStatus >= 200 && responseStatus < 300,
+      status: responseStatus,
       json: async () => responseBody,
       body: { cancel: async () => undefined },
     } as unknown as Response;
@@ -408,6 +430,56 @@ export class InMemoryAlertDatabase {
             Object.assign(row, patch);
           }
         }
+      },
+      createQueryBuilder: () => {
+        let missingDeliveryOnly = false;
+        let statusFilter: StrategyAlertStatus | undefined;
+        let cutoffFilter: Date | undefined;
+        let limitVal = 100;
+        const qb = {
+          leftJoin: () => qb,
+          where: (_expr: string, params?: Record<string, unknown>) => {
+            if (params?.status) {
+              statusFilter = params.status as StrategyAlertStatus;
+            }
+            return qb;
+          },
+          andWhere: (expr: string, params?: Record<string, unknown>) => {
+            if (expr.includes('IS NULL')) {
+              missingDeliveryOnly = true;
+            }
+            if (params?.cutoff instanceof Date) {
+              cutoffFilter = params.cutoff;
+            }
+            return qb;
+          },
+          orderBy: () => qb,
+          limit: (n: number) => {
+            limitVal = n;
+            return qb;
+          },
+          getMany: async () =>
+            this.alertEvents
+              .filter((ev) => {
+                if (statusFilter && ev.status !== statusFilter) return false;
+                if (
+                  cutoffFilter &&
+                  ev.createdAt.getTime() > cutoffFilter.getTime()
+                ) {
+                  return false;
+                }
+                if (missingDeliveryOnly) {
+                  const hasDelivery = this.deliveries.some(
+                    (d) => d.strategyAlertEventId === ev.id,
+                  );
+                  if (hasDelivery) return false;
+                }
+                return true;
+              })
+              .sort((a, b) => a.id - b.id)
+              .slice(0, limitVal),
+        };
+        return qb;
       },
     };
   }
@@ -648,6 +720,18 @@ export class EndToEndRealtimeReplayHarness {
           alertEventIds: [...alertEventIds],
         });
       },
+      enqueueChannelRetry: async (
+        group: AlertDeliveryGroupDescriptor,
+        alertEventIds: readonly number[],
+        channel: AlertDeliveryChannel,
+      ) => {
+        pendingChannelJobs.push({
+          contractVersion: 2,
+          group,
+          channel,
+          alertEventIds: [...alertEventIds],
+        });
+      },
     };
 
     const alertEventRepo = this.db.createAlertEventRepository();
@@ -684,6 +768,8 @@ export class EndToEndRealtimeReplayHarness {
       signalRepo as never,
       deliveryQueueDouble as never,
       notificationClock,
+      deliveryRepo as never,
+      adapters,
     );
 
     // 2. apps/signal: LiveStrategyPersistenceService -> AlertFanoutService handoff
@@ -897,6 +983,18 @@ export class EndToEndRealtimeReplayHarness {
     this.signalClockNow = new Date(targetEffectiveMs);
     this.notificationClockNow = new Date(targetEffectiveMs);
     await this.portfolioHost.flushUpTo(targetEffectiveMs);
+  }
+
+  /** Advance the injectable NotificationClock (e.g. past PENDING_SWEEP_STALENESS_MS for restart sweep tests). */
+  advanceNotificationClockMs(deltaMs: number): void {
+    this.notificationClockNow = new Date(
+      this.notificationClockNow.getTime() + deltaMs,
+    );
+  }
+
+  /** Execute one `PendingAlertDeliverySweepService.sweep()` pass (re-enqueued jobs drain synchronously via harness queue). */
+  async runSweepPass(): Promise<void> {
+    await this.sweepService.sweep();
   }
 
   /** Return unified assertion snapshot spanning `apps/signal` + `apps/notification`. */
@@ -1123,15 +1221,27 @@ export class EndToEndRealtimeReplayHarness {
     const batch = pendingChannelJobs.splice(0, pendingChannelJobs.length);
     const enqueuedAtMs = this.notificationClockNow.getTime();
     for (const channelJob of batch) {
-      await this.channelDeliveryService.run(
-        channelJob,
-        0,
-        DEFAULT_MAX_DELIVERY_ATTEMPTS,
-        {
-          enqueuedAtMs,
-          dequeuedAtMs: enqueuedAtMs,
-        },
-      );
+      try {
+        await this.channelDeliveryService.run(
+          channelJob,
+          0,
+          DEFAULT_MAX_DELIVERY_ATTEMPTS,
+          {
+            enqueuedAtMs,
+            dequeuedAtMs: enqueuedAtMs,
+          },
+        );
+      } catch (error) {
+        // In-process replay harness simulates BullMQ transient failure: row is
+        // already persisted as FAILED for sweep recovery; swallow transient throw
+        // so sibling channels and subsequent bars continue without aborting replay.
+        if (
+          !(error instanceof Error) ||
+          !error.message.includes('transient delivery failure')
+        ) {
+          throw error;
+        }
+      }
     }
   }
 }
@@ -1233,4 +1343,33 @@ export function assertZeroLiParityWithOfflineBacktest(
   expect(normalizeLedgerForZeroLiParity(realtimeView.ledgerSnapshot)).toEqual(
     normalizeLedgerForZeroLiParity(offlineResult.finalLedgerSnapshot),
   );
+}
+
+/**
+ * Exact 0-Li parity assertion between `InMemoryAlertDatabase.virtualFills`
+ * (written by `apps/notification` from authoritative `PortfolioAlertPayloadV1`
+ * `BUY_FILL` / `SELL_FILL` events) and `PortfolioEngine.getAllFills()`.
+ */
+export function assertVirtualFillsZeroLiParityWithPortfolioFills(
+  realtimeView: EndToEndReplayAssertionView,
+): void {
+  const actual = realtimeView.virtualFills.map((row) => ({
+    securityCode: row.securityCode,
+    side: row.side,
+    quantity: row.quantity,
+    priceLi: yuanToLi(Number(row.price)),
+    feesLi: BigInt(row.fees),
+    netAmountLi: BigInt(row.netAmount),
+    tradingDay: row.tradingDay,
+  }));
+  const expected = realtimeView.fills.map((fill) => ({
+    securityCode: fill.securityCode,
+    side: fill.side,
+    quantity: fill.shares,
+    priceLi: fill.priceLi,
+    feesLi: fill.fees.totalFeesLi,
+    netAmountLi: fill.netCashDeltaLi,
+    tradingDay: formatShanghaiDateString(fill.effectiveTime),
+  }));
+  expect(actual).toEqual(expected);
 }

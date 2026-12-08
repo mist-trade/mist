@@ -1,16 +1,18 @@
 import { NotificationChannel } from '@app/shared-data';
 
 export type NotificationSeverity = 'P0_URGENT' | 'P1_PREVIEW' | 'P2_OPS';
+export type BarkNotificationLevel = 'active' | 'timeSensitive' | 'passive';
 
 /**
  * Channel-neutral message body sent by adapters. Adapters consume `text` and
- * optional metadata (`title`, `severity`, `group`) when supported by the channel.
+ * optional metadata (`title`, `severity`, `group`, `level`) when supported by the channel.
  */
 export interface ChannelMessage {
   readonly text: string;
   readonly title?: string;
   readonly severity?: NotificationSeverity;
   readonly group?: string;
+  readonly level?: BarkNotificationLevel;
 }
 
 /**

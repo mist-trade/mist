@@ -10,6 +10,7 @@ import {
   STRATEGY_ALERT_DELIVERY_FANOUT_JOB_OPTIONS,
   STRATEGY_ALERT_DELIVERY_QUEUE_NAME,
   alertDeliveryChannelJobId,
+  alertDeliveryChannelRetryJobId,
   alertDeliveryFanoutJobId,
   alertDeliverySweepFanoutJobId,
   decodeAlertDeliveryChannelJobV2,
@@ -97,6 +98,30 @@ export class AlertDeliveryQueueService implements OnModuleDestroy {
     await this.queue.add(STRATEGY_ALERT_DELIVERY_CHANNEL_JOB, accepted, {
       ...STRATEGY_ALERT_DELIVERY_CHANNEL_JOB_OPTIONS,
       jobId: alertDeliveryChannelJobId(accepted),
+    });
+  }
+
+  /**
+   * Enqueue a deterministic compensation/retry deliver.channel job keyed by
+   * retryGeneration + sorted alertEventIds digest so concurrent re-fanouts
+   * collapse while post-failure / post-crash sweep compensation can re-enter
+   * BullMQ without colliding with the failed primary jobId.
+   */
+  async enqueueChannelRetry(
+    group: AlertDeliveryGroupDescriptor,
+    alertEventIds: readonly number[],
+    channel: AlertDeliveryChannel,
+    retryGeneration: number,
+  ): Promise<void> {
+    const accepted = decodeAlertDeliveryChannelJobV2({
+      contractVersion: 2,
+      group,
+      channel,
+      alertEventIds,
+    });
+    await this.queue.add(STRATEGY_ALERT_DELIVERY_CHANNEL_JOB, accepted, {
+      ...STRATEGY_ALERT_DELIVERY_CHANNEL_JOB_OPTIONS,
+      jobId: alertDeliveryChannelRetryJobId(accepted, retryGeneration),
     });
   }
 

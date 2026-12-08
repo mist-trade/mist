@@ -8,6 +8,22 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import {
+  buildPortfolioAlertDedupeKeyV1,
+  PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+  PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+  PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+  PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+  PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+  PORTFOLIO_ALERT_CONTRACT_VERSION,
+  PORTFOLIO_ALERT_SIDE_BUY,
+  PORTFOLIO_ALERT_SIDE_SELL,
+  portfolioSignalTypeForCategory,
+  type PortfolioAlertAccountSnapshotV1,
+  type PortfolioAlertEventCategory,
+  type PortfolioAlertPayloadV1,
+  type PortfolioAlertSide,
+} from '@app/contracts';
+import {
   resolveRealtimePortfolioMode,
   resolveRealtimeStrategyMode,
   type RealtimePortfolioMode,
@@ -94,11 +110,13 @@ import {
   DEFAULT_REALTIME_PORTFOLIO_FLUSH_GRACE_MS,
   DEFAULT_REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN,
   DEFAULT_REALTIME_SOURCE,
-  FALLBACK_ENTRY_SIGNAL_TYPE,
-  FALLBACK_EXIT_SIGNAL_TYPE,
+  DEFERRED_SELL_KEY_SEP,
+  FALLBACK_RISK_EXIT_KIND,
+  FALLBACK_RISK_EXIT_REASON,
   FIVE_MIN_PERIOD,
   INTENT_SOURCE_RISK_EXIT,
   MINUTE_PERIOD,
+  MS_PER_MINUTE,
   PORTFOLIO_MODE_OFF,
   PORTFOLIO_MODE_ON,
   PORTFOLIO_MODE_SHADOW,
@@ -110,6 +128,7 @@ import {
   REALTIME_BAR_STATUS_DISCARDED,
   REALTIME_SOURCE_QMT,
   REALTIME_SOURCE_TDX,
+  SHANGHAI_MIDNIGHT_OFFSET_SUFFIX,
   SIGNAL_KIND_ENTRY,
   SIGNAL_KIND_EXIT,
   STRATEGY_BAR_TYPE_COMPLETE,
@@ -186,6 +205,8 @@ export class RealtimePortfolioHostService
   private readonly pendingEffectiveMsQueue = new Set<number>();
 
   private runtime: RealtimePortfolioRuntime | null = null;
+  private lockoutRegistry: InMemoryRiskLockoutRegistry | null = null;
+  private priorDeferredSellKeys = new Set<string>();
   private hydrationStreamSpecs: readonly PortfolioHydrationStreamSpec[] =
     Object.freeze([]);
   private lastSnapshotGeneration = 0;
@@ -282,6 +303,8 @@ export class RealtimePortfolioHostService
     this.clearFlushTimer();
     this.pendingEffectiveMsQueue.clear();
     this.strategyMetaById.clear();
+    this.lockoutRegistry = null;
+    this.priorDeferredSellKeys.clear();
     this.lastSnapshotGeneration = snapshot.generation;
 
     if (this.mode === PORTFOLIO_MODE_OFF) {
@@ -645,6 +668,7 @@ export class RealtimePortfolioHostService
 
     const strategyIds = strategyConfigs.map((cfg) => cfg.strategyId);
     const lockoutRegistry = new InMemoryRiskLockoutRegistry();
+    this.lockoutRegistry = lockoutRegistry;
     const arbiter = new PriorityStrategyBudgetArbiter({
       rules: strategyConfigs.map((cfg, idx) => ({
         strategyId: cfg.strategyId,
@@ -748,6 +772,13 @@ export class RealtimePortfolioHostService
     this.capturingStepEvents = false;
     try {
       const summary = await this.runtime.hydrate(input);
+      this.priorDeferredSellKeys = new Set(
+        this.runtime
+          .getDeferredSellOrders()
+          .map((d) =>
+            buildDeferredSellKey(d.order.strategyId, d.order.securityCode),
+          ),
+      );
       this.lastHydratedAt = this.clock.now().toISOString();
       this.lastFailureCode = null;
       const stats = this.runtime.getRuntimeStats();
@@ -1029,8 +1060,11 @@ export class RealtimePortfolioHostService
         : await Promise.all(
             candidates.map((candidate) => this.persistence!.persist(candidate)),
           );
-    if (results.length > 0) {
-      await this.persistence.publishGroupedDeliveries(results);
+    const createdResults = results.filter(
+      (result) => result.alertEventId !== null,
+    );
+    if (createdResults.length > 0) {
+      await this.persistence.publishGroupedDeliveries(createdResults);
     }
   }
 
@@ -1367,32 +1401,182 @@ export class RealtimePortfolioHostService
     const candidates: ShadowStrategyCandidate[] = [];
 
     for (const step of steps) {
-      const stepEffectiveMs = step.effectiveTime.getTime();
-      for (const intent of step.finalIntents) {
-        const candidate = this.mapIntentToCandidate(
-          step.tickKind,
-          stepEffectiveMs,
-          intent,
-          alphaSignals,
-          exitSignals,
+      const ordinalByTuple = new Map<string, number>();
+      const nextOrdinal = (tupleKey: string): number => {
+        const current = ordinalByTuple.get(tupleKey) ?? 0;
+        ordinalByTuple.set(tupleKey, current + 1);
+        return current;
+      };
+
+      // 1. 先映射本步实际撮合成交（next_bar_open / 停牌或跌停顺延复牌成交）
+      for (const fill of step.fills) {
+        const candidate = this.mapFillToCandidate(
+          step,
+          fill,
           triggerSource,
+          nextOrdinal,
         );
         if (candidate !== null) {
           candidates.push(candidate);
         }
       }
+
+      // 2. 再映射本步终态意图（风控止损出场 RISK_EXIT / 常规买卖意图 BUY_INTENT & SELL_INTENT）
+      for (const intent of step.finalIntents) {
+        const candidate = this.mapIntentToCandidate(
+          step,
+          intent,
+          alphaSignals,
+          exitSignals,
+          triggerSource,
+          nextOrdinal,
+        );
+        if (candidate !== null) {
+          candidates.push(candidate);
+        }
+      }
+
+      // 3. 同步本步结束后的顺延卖单集合，供后续步进识别 deferred 复牌/开板成交
+      this.priorDeferredSellKeys = new Set(
+        step.deferredSells.map((deferred) =>
+          buildDeferredSellKey(
+            deferred.order.strategyId,
+            deferred.order.securityCode,
+          ),
+        ),
+      );
     }
 
     return Object.freeze(candidates);
   }
 
+  private mapFillToCandidate(
+    step: PortfolioStepResult,
+    fill: BrokerFillRecord,
+    triggerSource: StrategyRealtimeSource | undefined,
+    nextOrdinal: (tupleKey: string) => number,
+  ): ShadowStrategyCandidate | null {
+    const meta = this.strategyMetaById.get(fill.strategyId);
+    if (!meta) {
+      return null;
+    }
+    const securityId = this.identityMap.findId(fill.securityCode);
+    if (securityId === undefined) {
+      return null;
+    }
+
+    const isBuy = fill.side === ACTION_BUY;
+    const side: PortfolioAlertSide = isBuy
+      ? PORTFOLIO_ALERT_SIDE_BUY
+      : PORTFOLIO_ALERT_SIDE_SELL;
+    const eventCategory: PortfolioAlertEventCategory = isBuy
+      ? PORTFOLIO_ALERT_CATEGORY_BUY_FILL
+      : PORTFOLIO_ALERT_CATEGORY_SELL_FILL;
+    const signalKind = isBuy ? SIGNAL_KIND_ENTRY : SIGNAL_KIND_EXIT;
+    const signalType = portfolioSignalTypeForCategory(eventCategory);
+    const source = resolveCandidateSource(meta.realtimeSources, triggerSource);
+    const period = resolveStepPeriod(step.tickKind, meta.period);
+    const effectiveMs = fill.effectiveTime.getTime();
+    const signalTime = resolveCanonicalSignalTime(
+      period,
+      fill.effectiveTime,
+      step.tradingDay,
+    );
+    const triggerPrice = liToYuan(fill.priceLi);
+    const deferredKey = buildDeferredSellKey(
+      fill.strategyId,
+      fill.securityCode,
+    );
+    const wasDeferred = !isBuy && this.priorDeferredSellKeys.has(deferredKey);
+
+    const accountSnapshot = buildPortfolioAccountSnapshot(
+      step,
+      fill.securityCode,
+    );
+    const portfolioAlert: PortfolioAlertPayloadV1 = Object.freeze({
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory,
+      securityCode: fill.securityCode,
+      period,
+      tickKind: step.tickKind,
+      effectiveTime: fill.effectiveTime.toISOString(),
+      tradingDay: step.tradingDay,
+      strategyId: fill.strategyId,
+      fill: Object.freeze({
+        side,
+        quantity: fill.shares,
+        priceLi: fill.priceLi.toString(),
+        grossAmountLi: fill.turnoverLi.toString(),
+        feesLi: fill.fees.totalFeesLi.toString(),
+        netAmountLi: fill.netCashDeltaLi.toString(),
+        fillTime: fill.effectiveTime.toISOString(),
+        ...(wasDeferred ? { deferred: true } : {}),
+        ...(fill.reason !== undefined ? { originReason: fill.reason } : {}),
+      }),
+      accountSnapshot,
+    });
+
+    const tupleKey = `${meta.definitionId}:${meta.versionId}:${securityId}:${period}:${step.tickKind}:${eventCategory}:${side}:${effectiveMs}`;
+    const dedupeKey = buildPortfolioAlertDedupeKeyV1({
+      definitionId: meta.definitionId,
+      versionId: meta.versionId,
+      securityId,
+      period,
+      tickKind: step.tickKind,
+      eventCategory,
+      side,
+      effectiveMs,
+      ordinal: nextOrdinal(tupleKey),
+    });
+
+    const decisionTrace: Record<string, unknown> = {
+      status: DECISION_STATUS_EMITTED,
+      eventCategory,
+      action: side,
+      orderId: fill.orderId,
+      portfolioStrategyId: fill.strategyId,
+      shares: fill.shares,
+      priceLi: fill.priceLi.toString(),
+      grossAmountLi: fill.turnoverLi.toString(),
+      feesLi: fill.fees.totalFeesLi.toString(),
+      netAmountLi: fill.netCashDeltaLi.toString(),
+      ...(wasDeferred ? { deferred: true } : {}),
+      ...(fill.reason !== undefined ? { reason: fill.reason } : {}),
+    };
+
+    const contextSnapshot: Record<string, unknown> = {
+      portfolioMode: this.mode,
+      portfolioStrategyId: fill.strategyId,
+      portfolioAlert,
+    };
+
+    return Object.freeze({
+      definitionId: meta.definitionId,
+      versionId: meta.versionId,
+      securityId,
+      source,
+      period,
+      signalKind,
+      signalTime,
+      triggerPrice,
+      pivotTime: null,
+      pivotPrice: null,
+      signalType,
+      barType: STRATEGY_BAR_TYPE_COMPLETE,
+      decisionTrace,
+      contextSnapshot: Object.freeze(contextSnapshot),
+      ruleSnapshot: meta.ruleSnapshot,
+      dedupeKey,
+    });
+  }
+
   private mapIntentToCandidate(
-    tickKind: EngineTickKind,
-    stepEffectiveMs: number,
+    step: PortfolioStepResult,
     intent: TargetIntent,
     alphaSignals: readonly DecisionFlowCapturedSignal[],
     exitSignals: readonly PortfolioExitSignalEvent[],
     triggerSource: StrategyRealtimeSource | undefined,
+    nextOrdinal: (tupleKey: string) => number,
   ): ShadowStrategyCandidate | null {
     const meta = this.strategyMetaById.get(intent.strategyId);
     if (!meta) {
@@ -1403,10 +1587,7 @@ export class RealtimePortfolioHostService
       return null;
     }
 
-    const isExit =
-      intent.source === INTENT_SOURCE_RISK_EXIT ||
-      (intent.targetWeight !== undefined && intent.targetWeight <= 0);
-
+    const stepEffectiveMs = step.effectiveTime.getTime();
     const matchedAlpha = alphaSignals.find(
       (sig) =>
         sig.strategyId === intent.strategyId &&
@@ -1420,15 +1601,34 @@ export class RealtimePortfolioHostService
         ev.effectiveTime.getTime() === stepEffectiveMs,
     );
 
-    const source: StrategyRealtimeSource =
-      triggerSource ?? meta.realtimeSources[0] ?? DEFAULT_REALTIME_SOURCE;
+    const isRiskExit =
+      intent.source === INTENT_SOURCE_RISK_EXIT ||
+      intent.urgentRiskCut === true;
+    const isSellIntent =
+      !isRiskExit &&
+      ((intent.targetWeight !== undefined && intent.targetWeight <= 0) ||
+        (intent.scaleCurrentPosition !== undefined &&
+          intent.scaleCurrentPosition < 1) ||
+        matchedAlpha?.signalKind === SIGNAL_KIND_EXIT);
+    const isExit = isRiskExit || isSellIntent;
+
+    const eventCategory: PortfolioAlertEventCategory = isRiskExit
+      ? PORTFOLIO_ALERT_CATEGORY_RISK_EXIT
+      : isSellIntent
+        ? PORTFOLIO_ALERT_CATEGORY_SELL_INTENT
+        : PORTFOLIO_ALERT_CATEGORY_BUY_INTENT;
+    const side: PortfolioAlertSide = isExit
+      ? PORTFOLIO_ALERT_SIDE_SELL
+      : PORTFOLIO_ALERT_SIDE_BUY;
+
+    const source = resolveCandidateSource(meta.realtimeSources, triggerSource);
     const period = isExit
-      ? resolvePeriodFromTickKind(tickKind, meta.period)
+      ? resolveStepPeriod(step.tickKind, meta.period)
       : (matchedAlpha?.triggerPeriod ?? meta.period);
     const signalTime =
       matchedAlpha?.signalTime ??
       matchedExit?.signalTime ??
-      intent.effectiveTime;
+      resolveCanonicalSignalTime(period, step.effectiveTime, step.tradingDay);
     const triggerPrice =
       matchedAlpha?.triggerPrice ??
       matchedExit?.triggerPrice ??
@@ -1438,33 +1638,121 @@ export class RealtimePortfolioHostService
     const signalKind = isExit
       ? SIGNAL_KIND_EXIT
       : (matchedAlpha?.signalKind ?? SIGNAL_KIND_ENTRY);
-    const signalType =
-      matchedAlpha?.signalType ??
-      matchedExit?.exitKind ??
-      intent.reason ??
-      (isExit ? FALLBACK_EXIT_SIGNAL_TYPE : FALLBACK_ENTRY_SIGNAL_TYPE);
+    const signalType = portfolioSignalTypeForCategory(eventCategory);
+
+    const activeLocks = isRiskExit
+      ? this.lockoutRegistry?.getActiveLocks({
+          strategyId: intent.strategyId,
+          securityCode: intent.securityCode,
+        })
+      : undefined;
+    const lockoutReason = isRiskExit
+      ? (activeLocks?.[0]?.rule.reason ??
+        activeLocks?.[0]?.rule.kind ??
+        DEFAULT_EXIT_LOCKOUT_REASON)
+      : undefined;
+
+    const resolvedExitKind =
+      matchedExit?.exitKind ?? intent.reason ?? FALLBACK_RISK_EXIT_KIND;
+    const resolvedRiskReason =
+      matchedExit?.reason ?? intent.reason ?? FALLBACK_RISK_EXIT_REASON;
+    const resolvedIntentReason =
+      matchedExit?.reason ?? intent.reason ?? matchedAlpha?.signalType;
+    const resolvedOriginPluginId =
+      intent.originPluginId ??
+      matchedExit?.originPluginId ??
+      matchedAlpha?.originPluginId;
+    const accountSnapshot = buildPortfolioAccountSnapshot(
+      step,
+      intent.securityCode,
+    );
+
+    const portfolioAlert: PortfolioAlertPayloadV1 = Object.freeze({
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory,
+      securityCode: intent.securityCode,
+      period,
+      tickKind: step.tickKind,
+      effectiveTime: step.effectiveTime.toISOString(),
+      tradingDay: step.tradingDay,
+      strategyId: intent.strategyId,
+      intent: Object.freeze({
+        side,
+        ...(intent.targetWeight !== undefined
+          ? { targetWeight: intent.targetWeight }
+          : {}),
+        ...(intent.scaleCurrentPosition !== undefined
+          ? { scaleCurrentPosition: intent.scaleCurrentPosition }
+          : {}),
+        ...(triggerPrice > 0 ? { referencePrice: triggerPrice } : {}),
+        ...(resolvedIntentReason !== undefined
+          ? { reason: resolvedIntentReason }
+          : {}),
+        ...(intent.stage !== undefined ? { stage: intent.stage } : {}),
+        ...(isRiskExit || intent.urgentRiskCut !== undefined
+          ? { urgentRiskCut: intent.urgentRiskCut ?? true }
+          : {}),
+        ...(resolvedOriginPluginId !== undefined
+          ? { originPluginId: resolvedOriginPluginId }
+          : {}),
+        ...(isRiskExit ? { exitKind: resolvedExitKind } : {}),
+      }),
+      ...(isRiskExit
+        ? {
+            riskExit: Object.freeze({
+              exitKind: resolvedExitKind,
+              reason: resolvedRiskReason,
+              urgentRiskCut: intent.urgentRiskCut ?? true,
+              ...(triggerPrice > 0 ? { triggerPrice } : {}),
+              ...(lockoutReason !== undefined ? { lockoutReason } : {}),
+            }),
+          }
+        : {}),
+      accountSnapshot,
+    });
+
+    const tupleKey = `${meta.definitionId}:${meta.versionId}:${securityId}:${period}:${step.tickKind}:${eventCategory}:${side}:${stepEffectiveMs}`;
+    const dedupeKey = buildPortfolioAlertDedupeKeyV1({
+      definitionId: meta.definitionId,
+      versionId: meta.versionId,
+      securityId,
+      period,
+      tickKind: step.tickKind,
+      eventCategory,
+      side,
+      effectiveMs: stepEffectiveMs,
+      ordinal: nextOrdinal(tupleKey),
+    });
 
     const decisionTrace: Record<string, unknown> = matchedAlpha
       ? {
           ...matchedAlpha.decisionTrace,
+          eventCategory,
           portfolioStrategyId: intent.strategyId,
           intentSource: intent.source,
         }
       : matchedExit
         ? {
             status: DECISION_STATUS_EMITTED,
+            eventCategory,
             action: ACTION_SELL,
             reason: matchedExit.reason,
             ruleId: matchedExit.ruleId,
             exitKind: matchedExit.exitKind,
             badgeText: matchedExit.badgeText,
+            portfolioStrategyId: intent.strategyId,
+            ...(lockoutReason !== undefined ? { lockoutReason } : {}),
             ...(matchedExit.evidence ? { evidence: matchedExit.evidence } : {}),
           }
         : {
             status: DECISION_STATUS_EMITTED,
-            action: isExit ? ACTION_SELL : ACTION_BUY,
-            reason: intent.reason ?? signalType,
+            eventCategory,
+            action: side,
+            reason: resolvedIntentReason ?? signalType,
             portfolioStrategyId: intent.strategyId,
+            ...(isRiskExit && lockoutReason !== undefined
+              ? { lockoutReason }
+              : {}),
           };
 
     const contextSnapshot: Record<string, unknown> = {
@@ -1472,6 +1760,7 @@ export class RealtimePortfolioHostService
       portfolioMode: this.mode,
       portfolioStrategyId: intent.strategyId,
       intentSource: intent.source,
+      portfolioAlert,
       ...(intent.targetWeight !== undefined
         ? { targetWeight: intent.targetWeight }
         : {}),
@@ -1494,6 +1783,7 @@ export class RealtimePortfolioHostService
       decisionTrace,
       contextSnapshot: Object.freeze(contextSnapshot),
       ruleSnapshot: matchedAlpha?.ruleSnapshot ?? meta.ruleSnapshot,
+      dedupeKey,
     });
   }
 
@@ -1639,7 +1929,7 @@ function mapPeriodToPortfolioTickKind(period: number): EngineTickKind {
   }
 }
 
-function resolvePeriodFromTickKind(
+function resolveStepPeriod(
   tickKind: EngineTickKind,
   fallbackPeriod: number,
 ): number {
@@ -1647,12 +1937,61 @@ function resolvePeriodFromTickKind(
     case TICK_KIND_BAR_CLOSE_5M:
       return FIVE_MIN_PERIOD;
     case TICK_KIND_BAR_CLOSE_30M:
-      return THIRTY_MIN_PERIOD;
+      return fallbackPeriod === MINUTE_PERIOD
+        ? MINUTE_PERIOD
+        : THIRTY_MIN_PERIOD;
     case TICK_KIND_MARKET_CLOSE_1500:
       return DAILY_PERIOD;
     default:
       return fallbackPeriod;
   }
+}
+
+function resolveCanonicalSignalTime(
+  period: number,
+  effectiveTime: Date,
+  tradingDay: string,
+): Date {
+  if (period === DAILY_PERIOD) {
+    return new Date(`${tradingDay}${SHANGHAI_MIDNIGHT_OFFSET_SUFFIX}`);
+  }
+  if (period === MINUTE_PERIOD) {
+    return new Date(effectiveTime.getTime() - MS_PER_MINUTE);
+  }
+  return new Date(effectiveTime.getTime());
+}
+
+function resolveCandidateSource(
+  strategyRealtimeSources: readonly StrategyRealtimeSource[],
+  triggerSource: StrategyRealtimeSource | undefined,
+): StrategyRealtimeSource {
+  if (
+    triggerSource !== undefined &&
+    strategyRealtimeSources.includes(triggerSource)
+  ) {
+    return triggerSource;
+  }
+  return strategyRealtimeSources[0] ?? triggerSource ?? DEFAULT_REALTIME_SOURCE;
+}
+
+function buildDeferredSellKey(
+  strategyId: StrategyId,
+  securityCode: SecurityCode,
+): string {
+  return `${strategyId}${DEFERRED_SELL_KEY_SEP}${securityCode}`;
+}
+
+function buildPortfolioAccountSnapshot(
+  step: PortfolioStepResult,
+  securityCode: SecurityCode,
+): PortfolioAlertAccountSnapshotV1 {
+  const physicalPos = step.ledgerSnapshot.physicalPositions.get(securityCode);
+  return Object.freeze({
+    totalPhysicalCashLi: step.ledgerSnapshot.totalPhysicalCashLi.toString(),
+    positionShares: physicalPos?.totalShares ?? 0,
+    totalNavLi: step.navPoint.totalEquityLi.toString(),
+    tradingDay: step.tradingDay,
+  });
 }
 
 function collectStepFills(

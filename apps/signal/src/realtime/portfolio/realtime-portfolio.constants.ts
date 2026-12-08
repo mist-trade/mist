@@ -66,6 +66,11 @@ export const ACTION_SELL = 'SELL' as const;
 export const DECISION_STATUS_EMITTED = 'SIGNAL_EMITTED' as const;
 export const FALLBACK_ENTRY_SIGNAL_TYPE = 'PORTFOLIO_ENTRY';
 export const FALLBACK_EXIT_SIGNAL_TYPE = 'PORTFOLIO_EXIT';
+export const FALLBACK_RISK_EXIT_KIND = 'risk_exit';
+export const FALLBACK_RISK_EXIT_REASON = 'RISK_EXIT';
+export const DEFERRED_SELL_KEY_SEP = '::';
+export const MS_PER_MINUTE = 60_000;
+export const SHANGHAI_MIDNIGHT_OFFSET_SUFFIX = 'T00:00:00.000+08:00';
 
 export const TICK_KIND_BAR_CLOSE_5M = 'BAR_CLOSE_5M' as const;
 export const TICK_KIND_BAR_CLOSE_30M = 'BAR_CLOSE_30M' as const;

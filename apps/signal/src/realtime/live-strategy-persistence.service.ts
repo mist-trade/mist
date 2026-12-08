@@ -150,10 +150,15 @@ export class LiveStrategyPersistenceService {
     });
     const savedSignal = await manager.save(StrategySignal, signal);
 
+    const explicitDedupeKey = candidate.dedupeKey?.trim();
+    const dedupeKey =
+      explicitDedupeKey && explicitDedupeKey.length > 0
+        ? explicitDedupeKey
+        : liveStrategyAlertDedupeKey(candidate);
     const alert = manager.create(StrategyAlertEvent, {
       strategySignalId: savedSignal.id,
       status: StrategyAlertStatus.PENDING,
-      dedupeKey: liveStrategyAlertDedupeKey(candidate),
+      dedupeKey,
       deliveryResult: null,
     });
     const savedAlert = await manager.save(StrategyAlertEvent, alert);

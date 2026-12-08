@@ -12,6 +12,7 @@ import type {
   BrokerExecutionMode,
   BrokerFillRecord,
   BrokerRejectionRecord,
+  DeferredSellOrder,
 } from '../broker/broker.types';
 import {
   assertValidSecurityCode,
@@ -1470,6 +1471,10 @@ export class RealtimePortfolioRuntime {
 
   getAllRejections(): readonly BrokerRejectionRecord[] {
     return this.engine.getRejections();
+  }
+
+  getDeferredSellOrders(): readonly DeferredSellOrder[] {
+    return this.engine.broker.getDeferredSellOrders();
   }
 
   getDailyNav(): readonly DailyNavPointLi[] {

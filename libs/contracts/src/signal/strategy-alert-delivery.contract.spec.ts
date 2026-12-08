@@ -1,5 +1,6 @@
 import {
   alertDeliveryChannelJobId,
+  alertDeliveryChannelRetryJobId,
   alertDeliveryFanoutJobId,
   alertDeliverySweepFanoutJobId,
   decodeAlertDeliveryChannelJobV2,
@@ -215,6 +216,29 @@ describe('strategy-alert-delivery contract', () => {
       );
       expect(sweepAsc).toBe(sweepDesc);
       expect(sweepAsc).not.toBe(sweepSubset);
+    });
+
+    it('channel retry jobId is deterministic per (group, channel, generation, ids) and avoids colliding with primary channel jobId', () => {
+      const job = {
+        contractVersion: 2 as const,
+        group: { ...GROUP },
+        channel: 'bark' as const,
+        alertEventIds: [5, 6],
+      };
+      const primary = alertDeliveryChannelJobId(job);
+      const retry0Asc = alertDeliveryChannelRetryJobId(job, 0);
+      const retry0Desc = alertDeliveryChannelRetryJobId(
+        { ...job, alertEventIds: [6, 5] },
+        0,
+      );
+      const retry1 = alertDeliveryChannelRetryJobId(job, 1);
+
+      expect(retry0Asc).not.toBe(primary);
+      expect(retry0Asc).toBe(retry0Desc);
+      expect(retry1).not.toBe(retry0Asc);
+      expect(retry1).toMatch(
+        /^deliver-channel-retry-v2-9-1795485600000-bark-r1-[a-f0-9]+$/,
+      );
     });
   });
 });

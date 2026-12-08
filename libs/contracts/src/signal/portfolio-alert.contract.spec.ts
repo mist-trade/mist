@@ -1,0 +1,448 @@
+import {
+  buildPortfolioAlertDedupeKeyV1,
+  decodePortfolioAlertPayloadV1,
+  isPortfolioFillCategory,
+  isPortfolioRiskPriorityPayload,
+  PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+  PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+  PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+  PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+  PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+  PORTFOLIO_ALERT_CONTRACT_VERSION,
+  PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH,
+  PORTFOLIO_ALERT_EVENT_CATEGORIES,
+  PORTFOLIO_ALERT_SIGNAL_TYPE_MAX_LENGTH,
+  PORTFOLIO_SIGNAL_TYPE_BUY_FILL,
+  PORTFOLIO_SIGNAL_TYPE_BUY_INTENT,
+  PORTFOLIO_SIGNAL_TYPE_RISK_EXIT,
+  PORTFOLIO_SIGNAL_TYPE_SELL_FILL,
+  PORTFOLIO_SIGNAL_TYPE_SELL_INTENT,
+  PORTFOLIO_SIGNAL_TYPES,
+  portfolioSignalTypeForCategory,
+  type PortfolioAlertPayloadV1,
+} from './portfolio-alert.contract';
+
+function basePayload(overrides: Record<string, unknown> = {}) {
+  return {
+    contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+    eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+    securityCode: '600519.SH',
+    period: 30,
+    tickKind: 'BAR_CLOSE_30M',
+    effectiveTime: '2026-08-04T02:00:00.000Z',
+    tradingDay: '2026-08-04',
+    strategyId: 'def-101-v1-p30',
+    intent: {
+      side: 'BUY',
+      targetWeight: 1,
+      referencePrice: 10.2,
+      reason: 'rule_buy_matched',
+      originPluginId: 'plugin.legacy.rule-dsl',
+    },
+    accountSnapshot: {
+      totalPhysicalCashLi: '200000000',
+      positionShares: 0,
+      totalNavLi: '200000000',
+      tradingDay: '2026-08-04',
+    },
+    ...overrides,
+  };
+}
+
+describe('portfolio-alert.contract (V1)', () => {
+  it('defines all 5 signal_type constants strictly within VARCHAR(32)', () => {
+    expect(PORTFOLIO_ALERT_EVENT_CATEGORIES).toEqual([
+      'BUY_INTENT',
+      'SELL_INTENT',
+      'RISK_EXIT',
+      'BUY_FILL',
+      'SELL_FILL',
+    ]);
+    expect(PORTFOLIO_SIGNAL_TYPES).toEqual({
+      BUY_INTENT: PORTFOLIO_SIGNAL_TYPE_BUY_INTENT,
+      SELL_INTENT: PORTFOLIO_SIGNAL_TYPE_SELL_INTENT,
+      RISK_EXIT: PORTFOLIO_SIGNAL_TYPE_RISK_EXIT,
+      BUY_FILL: PORTFOLIO_SIGNAL_TYPE_BUY_FILL,
+      SELL_FILL: PORTFOLIO_SIGNAL_TYPE_SELL_FILL,
+    });
+    for (const category of PORTFOLIO_ALERT_EVENT_CATEGORIES) {
+      const signalType = portfolioSignalTypeForCategory(category);
+      expect(signalType.length).toBeLessThanOrEqual(
+        PORTFOLIO_ALERT_SIGNAL_TYPE_MAX_LENGTH,
+      );
+      expect(signalType.length).toBeGreaterThan(0);
+    }
+  });
+
+  describe('decodePortfolioAlertPayloadV1', () => {
+    it('decodes all 5 valid event categories cleanly and preserves BigInt li strings', () => {
+      const buyIntent = decodePortfolioAlertPayloadV1(basePayload());
+      expect(buyIntent).not.toBeNull();
+      expect(buyIntent!.eventCategory).toBe(
+        PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+      );
+      expect(isPortfolioFillCategory(buyIntent!.eventCategory)).toBe(false);
+      expect(isPortfolioRiskPriorityPayload(buyIntent!)).toBe(false);
+
+      const sellIntent = decodePortfolioAlertPayloadV1(
+        basePayload({
+          eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+          intent: {
+            side: 'SELL',
+            targetWeight: 0,
+            scaleCurrentPosition: 0.5,
+            referencePrice: 9.8,
+            reason: 'rule_sell_matched',
+            stage: 'reduce_half',
+          },
+        }),
+      );
+      expect(sellIntent).not.toBeNull();
+      expect(sellIntent!.intent?.scaleCurrentPosition).toBe(0.5);
+
+      const riskExit = decodePortfolioAlertPayloadV1(
+        basePayload({
+          eventCategory: PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+          period: 5,
+          tickKind: 'BAR_CLOSE_5M',
+          intent: {
+            side: 'SELL',
+            targetWeight: 0,
+            referencePrice: 10.5,
+            urgentRiskCut: true,
+            exitKind: 'trailing_stop',
+            reason: 'INTRADAY_5M_TRAILING_STOP',
+          },
+          riskExit: {
+            exitKind: 'trailing_stop',
+            reason: 'INTRADAY_5M_TRAILING_STOP',
+            urgentRiskCut: true,
+            triggerPrice: 10.5,
+            lockoutReason: 'same_day_exit_lockout',
+          },
+        }),
+      );
+      expect(riskExit).not.toBeNull();
+      expect(riskExit!.riskExit).toEqual({
+        exitKind: 'trailing_stop',
+        reason: 'INTRADAY_5M_TRAILING_STOP',
+        urgentRiskCut: true,
+        triggerPrice: 10.5,
+        lockoutReason: 'same_day_exit_lockout',
+      });
+      expect(isPortfolioRiskPriorityPayload(riskExit!)).toBe(true);
+
+      const buyFill = decodePortfolioAlertPayloadV1({
+        contractVersion: 1,
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+        securityCode: '600519.SH',
+        period: 5,
+        tickKind: 'BAR_CLOSE_5M',
+        effectiveTime: '2026-08-04T02:05:00.000Z',
+        tradingDay: '2026-08-04',
+        strategyId: 'def-101-v1-p30',
+        fill: {
+          side: 'BUY',
+          quantity: 19_400,
+          priceLi: '10255',
+          grossAmountLi: '198947000',
+          feesLi: '59684',
+          netAmountLi: '-199006684',
+          fillTime: '2026-08-04T02:05:00.000Z',
+          originReason: 'rule_buy_matched',
+        },
+        accountSnapshot: {
+          totalPhysicalCashLi: '993316',
+          positionShares: 19_400,
+          totalNavLi: '199940316',
+          tradingDay: '2026-08-04',
+        },
+      });
+      expect(buyFill).not.toBeNull();
+      expect(isPortfolioFillCategory(buyFill!.eventCategory)).toBe(true);
+      expect(BigInt(buyFill!.fill!.netAmountLi)).toBe(-199_006_684n);
+      expect(BigInt(buyFill!.fill!.priceLi)).toBe(10_255n);
+
+      const sellFill = decodePortfolioAlertPayloadV1({
+        contractVersion: 1,
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+        securityCode: '600519.SH',
+        period: 5,
+        tickKind: 'BAR_CLOSE_5M',
+        effectiveTime: '2026-08-05T02:10:00.000Z',
+        tradingDay: '2026-08-05',
+        strategyId: 'def-101-v1-p30',
+        fill: {
+          side: 'SELL',
+          quantity: 19_400,
+          priceLi: '10445',
+          grossAmountLi: '202633000',
+          feesLi: '263423',
+          netAmountLi: '202369577',
+          fillTime: '2026-08-05T02:10:00.000Z',
+          deferred: true,
+          originReason: 'INTRADAY_5M_TRAILING_STOP',
+        },
+        accountSnapshot: {
+          totalPhysicalCashLi: '203362893',
+          positionShares: 0,
+          totalNavLi: '203362893',
+          tradingDay: '2026-08-05',
+        },
+      });
+      expect(sellFill).not.toBeNull();
+      expect(sellFill!.fill?.deferred).toBe(true);
+      expect(BigInt(sellFill!.fill!.netAmountLi)).toBe(202_369_577n);
+    });
+
+    it('supports very large BigInt li values (> Number.MAX_SAFE_INTEGER) as exact decimal strings', () => {
+      const hugeLi = '9007199254740993123456';
+      const decoded = decodePortfolioAlertPayloadV1({
+        contractVersion: 1,
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+        securityCode: '510300.SH',
+        period: 30,
+        tickKind: 'BAR_CLOSE_30M',
+        effectiveTime: '2026-08-05T02:00:00.000Z',
+        tradingDay: '2026-08-05',
+        strategyId: 'def-1-v1-p30',
+        fill: {
+          side: 'SELL',
+          quantity: 100,
+          priceLi: '4123',
+          grossAmountLi: hugeLi,
+          feesLi: '5000',
+          netAmountLi: hugeLi,
+          fillTime: '2026-08-05T02:00:00.000Z',
+        },
+        accountSnapshot: {
+          totalPhysicalCashLi: hugeLi,
+          positionShares: 0,
+          totalNavLi: hugeLi,
+          tradingDay: '2026-08-05',
+        },
+      });
+      expect(decoded).not.toBeNull();
+      expect(decoded!.fill!.grossAmountLi).toBe(hugeLi);
+      expect(BigInt(decoded!.accountSnapshot!.totalPhysicalCashLi)).toBe(
+        BigInt(hugeLi),
+      );
+    });
+
+    it.each<[string, unknown]>([
+      ['null', null],
+      ['undefined', undefined],
+      ['primitive string', 'portfolio'],
+      ['wrong contractVersion', basePayload({ contractVersion: 2 })],
+      ['unknown eventCategory', basePayload({ eventCategory: 'UNKNOWN' })],
+      ['empty securityCode', basePayload({ securityCode: '  ' })],
+      ['non-positive period', basePayload({ period: 0 })],
+      [
+        'invalid RFC3339 effectiveTime',
+        basePayload({ effectiveTime: '2026-08-04 10:00' }),
+      ],
+      ['invalid tradingDay', basePayload({ tradingDay: '20260804' })],
+      ['BUY_INTENT missing intent', basePayload({ intent: undefined })],
+      [
+        'BUY_INTENT mismatched side',
+        basePayload({ intent: { side: 'SELL', targetWeight: 0 } }),
+      ],
+      [
+        'RISK_EXIT missing riskExit',
+        basePayload({ eventCategory: PORTFOLIO_ALERT_CATEGORY_RISK_EXIT }),
+      ],
+      [
+        'BUY_FILL with decimal priceLi string',
+        basePayload({
+          eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+          intent: undefined,
+          fill: {
+            side: 'BUY',
+            quantity: 100,
+            priceLi: '10.25',
+            grossAmountLi: '1025000',
+            feesLi: '5000',
+            netAmountLi: '-1030000',
+            fillTime: '2026-08-04T02:05:00.000Z',
+          },
+        }),
+      ],
+      [
+        'BUY_FILL with zero priceLi',
+        basePayload({
+          eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+          intent: undefined,
+          fill: {
+            side: 'BUY',
+            quantity: 100,
+            priceLi: '0',
+            grossAmountLi: '0',
+            feesLi: '0',
+            netAmountLi: '0',
+            fillTime: '2026-08-04T02:05:00.000Z',
+          },
+        }),
+      ],
+      [
+        'BUY_FILL with negative feesLi',
+        basePayload({
+          eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+          intent: undefined,
+          fill: {
+            side: 'BUY',
+            quantity: 100,
+            priceLi: '10000',
+            grossAmountLi: '1000000',
+            feesLi: '-5000',
+            netAmountLi: '-1005000',
+            fillTime: '2026-08-04T02:05:00.000Z',
+          },
+        }),
+      ],
+      [
+        'BUY_FILL mismatched side',
+        basePayload({
+          eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+          intent: undefined,
+          fill: {
+            side: 'SELL',
+            quantity: 100,
+            priceLi: '10000',
+            grossAmountLi: '1000000',
+            feesLi: '5000',
+            netAmountLi: '995000',
+            fillTime: '2026-08-04T02:05:00.000Z',
+          },
+        }),
+      ],
+      [
+        'invalid accountSnapshot float cash',
+        basePayload({
+          accountSnapshot: {
+            totalPhysicalCashLi: '1000.5',
+            positionShares: 0,
+            tradingDay: '2026-08-04',
+          },
+        }),
+      ],
+    ])('returns null for %s without throwing', (_label, raw) => {
+      expect(decodePortfolioAlertPayloadV1(raw)).toBeNull();
+    });
+
+    it('detects urgentRiskCut on intent as risk priority', () => {
+      const payload = decodePortfolioAlertPayloadV1(
+        basePayload({
+          eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+          intent: {
+            side: 'SELL',
+            targetWeight: 0,
+            urgentRiskCut: true,
+          },
+        }),
+      ) as PortfolioAlertPayloadV1;
+      expect(isPortfolioRiskPriorityPayload(payload)).toBe(true);
+    });
+  });
+
+  describe('buildPortfolioAlertDedupeKeyV1', () => {
+    it('builds exact restart-invariant dedupe_key with zero randomness', () => {
+      const input = {
+        definitionId: 101,
+        versionId: 2,
+        securityId: 501,
+        period: 5,
+        tickKind: 'BAR_CLOSE_5M',
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+        side: 'SELL' as const,
+        effectiveMs: 1_785_895_500_000,
+      };
+      const keyA = buildPortfolioAlertDedupeKeyV1(input);
+      const keyB = buildPortfolioAlertDedupeKeyV1({ ...input, ordinal: 0 });
+      const keyOrdinal1 = buildPortfolioAlertDedupeKeyV1({
+        ...input,
+        ordinal: 1,
+      });
+
+      expect(keyA).toBe(
+        'portfolio-v1:101:2:501:5:BAR_CLOSE_5M:RISK_EXIT:SELL:1785895500000:0',
+      );
+      expect(keyA).toBe(keyB);
+      expect(keyOrdinal1).toBe(
+        'portfolio-v1:101:2:501:5:BAR_CLOSE_5M:RISK_EXIT:SELL:1785895500000:1',
+      );
+      expect(keyA.length).toBeLessThanOrEqual(
+        PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH,
+      );
+    });
+
+    it('deterministically folds an unexpectedly long tickKind to stay <= 255 chars', () => {
+      const longTickKind = 'T'.repeat(300);
+      const first = buildPortfolioAlertDedupeKeyV1({
+        definitionId: 1,
+        versionId: 1,
+        securityId: 1,
+        period: 5,
+        tickKind: longTickKind,
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+        side: 'BUY',
+        effectiveMs: 1_785_895_500_000,
+      });
+      const second = buildPortfolioAlertDedupeKeyV1({
+        definitionId: 1,
+        versionId: 1,
+        securityId: 1,
+        period: 5,
+        tickKind: longTickKind,
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+        side: 'BUY',
+        effectiveMs: 1_785_895_500_000,
+      });
+      expect(first).toBe(second);
+      expect(first.length).toBeLessThanOrEqual(
+        PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH,
+      );
+    });
+
+    it('rejects invalid inputs loudly', () => {
+      expect(() =>
+        buildPortfolioAlertDedupeKeyV1({
+          definitionId: 0,
+          versionId: 1,
+          securityId: 1,
+          period: 5,
+          tickKind: 'BAR_CLOSE_5M',
+          eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+          side: 'BUY',
+          effectiveMs: 1_785_895_500_000,
+        }),
+      ).toThrow(TypeError);
+
+      expect(() =>
+        buildPortfolioAlertDedupeKeyV1({
+          definitionId: 1,
+          versionId: 1,
+          securityId: 1,
+          period: 5,
+          tickKind: 'BAD:COLON',
+          eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+          side: 'BUY',
+          effectiveMs: 1_785_895_500_000,
+        }),
+      ).toThrow(TypeError);
+
+      expect(() =>
+        buildPortfolioAlertDedupeKeyV1({
+          definitionId: 1,
+          versionId: 1,
+          securityId: 1,
+          period: 5,
+          tickKind: 'BAR_CLOSE_5M',
+          eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+          side: 'BUY',
+          effectiveMs: 1_785_895_500_000,
+          ordinal: -1,
+        }),
+      ).toThrow(TypeError);
+    });
+  });
+});

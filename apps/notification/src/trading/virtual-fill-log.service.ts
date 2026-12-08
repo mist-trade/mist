@@ -65,6 +65,25 @@ export class VirtualFillLogService implements VirtualFillLogPort {
     }
   }
 
+  async loadAll(): Promise<readonly VirtualFillEvent[]> {
+    const rows = await this.repo.find({
+      select: {
+        id: true,
+        alertEventId: true,
+        securityId: true,
+        securityCode: true,
+        side: true,
+        quantity: true,
+        price: true,
+        fees: true,
+        netAmount: true,
+        tradingDay: true,
+      },
+      order: { id: 'ASC' },
+    });
+    return rows.map((row) => this.mapRowToEvent(row));
+  }
+
   async loadBySecurity(
     securityId: number,
   ): Promise<readonly VirtualFillEvent[]> {
@@ -84,23 +103,25 @@ export class VirtualFillLogService implements VirtualFillLogPort {
       where: { securityId },
       order: { id: 'ASC' },
     });
-    return rows.map((row) => {
-      if (row.securityCode) {
-        this.identityMap.register(row.securityId, row.securityCode);
-      }
-      return {
-        idempotencyKey: row.alertEventId,
-        securityId: row.securityId,
-        securityCode: row.securityCode,
-        side: row.side,
-        quantity: row.quantity,
-        priceLi: yuanToLi(Number(row.price)),
-        feesLi: BigInt(row.fees),
-        netAmountLi: BigInt(row.netAmount),
-        tradingDay: row.tradingDay,
-        instruction: undefined,
-      };
-    });
+    return rows.map((row) => this.mapRowToEvent(row));
+  }
+
+  private mapRowToEvent(row: VirtualFillEventEntity): VirtualFillEvent {
+    if (row.securityCode) {
+      this.identityMap.register(row.securityId, row.securityCode);
+    }
+    return {
+      idempotencyKey: row.alertEventId,
+      securityId: row.securityId,
+      securityCode: row.securityCode,
+      side: row.side,
+      quantity: row.quantity,
+      priceLi: yuanToLi(Number(row.price)),
+      feesLi: BigInt(row.fees),
+      netAmountLi: BigInt(row.netAmount),
+      tradingDay: row.tradingDay,
+      instruction: undefined,
+    };
   }
 
   async loadBySecurityCode(

@@ -1,7 +1,9 @@
 import { ConfigService } from '@nestjs/config';
 import { Queue } from 'bullmq';
 import {
+  STRATEGY_ALERT_DELIVERY_CHANNEL_JOB,
   STRATEGY_ALERT_DELIVERY_FANOUT_JOB,
+  alertDeliveryChannelRetryJobId,
   alertDeliveryFanoutJobId,
   alertDeliverySweepFanoutJobId,
 } from '@app/contracts';
@@ -64,6 +66,24 @@ describe('AlertDeliveryQueueService', () => {
       expectedPayload,
       expect.objectContaining({
         jobId: sweepJobId,
+      }),
+    );
+  });
+
+  it('enqueues compensation channel retry with deterministic alertDeliveryChannelRetryJobId', async () => {
+    await service.enqueueChannelRetry(group, [12, 11], 'bark', 1);
+
+    const expectedPayload = {
+      contractVersion: 2 as const,
+      group,
+      channel: 'bark' as const,
+      alertEventIds: [12, 11],
+    };
+    expect(mockQueue.add).toHaveBeenCalledWith(
+      STRATEGY_ALERT_DELIVERY_CHANNEL_JOB,
+      expectedPayload,
+      expect.objectContaining({
+        jobId: alertDeliveryChannelRetryJobId(expectedPayload, 1),
       }),
     );
   });

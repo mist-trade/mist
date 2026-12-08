@@ -100,6 +100,36 @@ describe('LiveStrategyPersistenceService', () => {
     );
   });
 
+  it('prefers explicit candidate.dedupeKey (portfolio-v1) over legacy live-v1 format when provided', async () => {
+    const manager = {
+      query: jest.fn().mockResolvedValue(undefined),
+      create: jest.fn((_entity, value) => value),
+      save: jest
+        .fn()
+        .mockResolvedValueOnce({ id: 91 })
+        .mockResolvedValueOnce({ id: 92 }),
+    };
+    const dataSource = {
+      transaction: jest.fn((operation) => operation(manager)),
+    };
+    const service = new LiveStrategyPersistenceService(dataSource as never);
+    const explicitKey =
+      'portfolio-v1:3:7:9:5:BAR_CLOSE_5M:BUY_FILL:BUY:1785825840000:0';
+
+    const result = await service.persist({
+      ...candidate(),
+      signalType: 'PORTFOLIO_BUY_FILL',
+      dedupeKey: explicitKey,
+    });
+
+    expect(result).toMatchObject({ outcome: 'created', alertEventId: 92 });
+    expect(manager.create.mock.calls[1]?.[1]).toMatchObject({
+      strategySignalId: 91,
+      status: 'pending',
+      dedupeKey: explicitKey,
+    });
+  });
+
   describe('publishGroupedDeliveries (V2 batch grouping)', () => {
     function candidateAt(time: string, securityId = 9) {
       return { ...candidate(), signalTime: new Date(time), securityId };

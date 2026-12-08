@@ -2,8 +2,14 @@ import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { resolveRealtimePortfolioMode, signalEnvSchema } from '@app/config';
 import {
+  buildPortfolioAlertDedupeKeyV1,
   CANDLE_FINALIZED_JOB_NAME,
   closedCandleKey,
+  decodePortfolioAlertPayloadV1,
+  PORTFOLIO_SIGNAL_TYPE_BUY_FILL,
+  PORTFOLIO_SIGNAL_TYPE_BUY_INTENT,
+  PORTFOLIO_SIGNAL_TYPE_RISK_EXIT,
+  PORTFOLIO_SIGNAL_TYPE_SELL_FILL,
   type CandleFinalizedTriggerV1,
   type RealtimeClosedCandleRecordV1,
 } from '@app/contracts';
@@ -13,6 +19,8 @@ import {
   DataSource,
   K,
   Period,
+  StrategyAlertEvent,
+  StrategySignal,
   StrategySignalKind,
   VirtualFillEventEntity,
 } from '@app/shared-data';
@@ -28,6 +36,8 @@ import type {
   SignalRegistrySnapshot,
 } from '../../signal-registry.types';
 import { SignalRuntimeMutex } from '../../signal-runtime-mutex.service';
+import { QueryFailedError } from 'typeorm';
+import { LiveStrategyPersistenceService } from '../live-strategy-persistence.service';
 import { CandleFinalizedJobProcessor } from '../candle-finalized-job.processor';
 import { signalPortfolioProvidersForMode } from '../signal-realtime.module';
 import { SignalRealtimeStartupService } from '../signal-realtime-startup.service';
@@ -1660,6 +1670,416 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       expect(weekendWindow.activeFromTradingDay).toBe('2025-03-06');
 
       await moduleRef.close();
+    });
+  });
+
+  /* ─── 7. S3-C 组合结构化告警落库、确定性幂等键与防重复派发 ─── */
+  describe('7. S3-C structured PortfolioAlertPayloadV1 persistence, deterministic dedupe_key, and restart dedup', () => {
+    function createInMemorySignalDb() {
+      const signals: StrategySignal[] = [];
+      const alerts: StrategyAlertEvent[] = [];
+      let nextSignalId = 1;
+      let nextAlertId = 1;
+
+      const makeDupError = () => {
+        const driver = Object.assign(
+          new Error(
+            "Duplicate entry for key 'strategy_alert_events.uq_strategy_alert_events_dedupe_key'",
+          ),
+          {
+            code: 'ER_DUP_ENTRY',
+            errno: 1062,
+            sqlMessage:
+              "Duplicate entry for key 'strategy_alert_events.uq_strategy_alert_events_dedupe_key'",
+          },
+        );
+        return new QueryFailedError('INSERT', [], driver);
+      };
+
+      const dataSource = {
+        transaction: async <T>(
+          op: (manager: unknown) => Promise<T>,
+        ): Promise<T> => {
+          const snapSignals = [...signals];
+          const snapAlerts = [...alerts];
+          const savepoints = new Map<
+            string,
+            { readonly sLen: number; readonly aLen: number }
+          >();
+          const manager = {
+            query: async (sql: string) => {
+              const trimmed = sql.trim();
+              if (trimmed.startsWith('SAVEPOINT ')) {
+                savepoints.set(trimmed.slice('SAVEPOINT '.length), {
+                  sLen: signals.length,
+                  aLen: alerts.length,
+                });
+              } else if (trimmed.startsWith('ROLLBACK TO SAVEPOINT ')) {
+                const sp = savepoints.get(
+                  trimmed.slice('ROLLBACK TO SAVEPOINT '.length),
+                );
+                if (sp) {
+                  signals.length = sp.sLen;
+                  alerts.length = sp.aLen;
+                }
+              } else if (trimmed.startsWith('RELEASE SAVEPOINT ')) {
+                savepoints.delete(trimmed.slice('RELEASE SAVEPOINT '.length));
+              }
+              return [];
+            },
+            create: <E extends object>(
+              Cls: new () => E,
+              plain: Partial<E>,
+            ): E => Object.assign(new Cls(), plain),
+            save: async <E extends object>(
+              Cls: new () => E,
+              entity: E,
+            ): Promise<E> => {
+              if (Cls === (StrategySignal as unknown)) {
+                const sig = entity as unknown as StrategySignal;
+                sig.id = nextSignalId++;
+                signals.push(sig);
+                return entity;
+              }
+              if (Cls === (StrategyAlertEvent as unknown)) {
+                const alert = entity as unknown as StrategyAlertEvent;
+                if (alerts.some((a) => a.dedupeKey === alert.dedupeKey)) {
+                  throw makeDupError();
+                }
+                alert.id = nextAlertId++;
+                alerts.push(alert);
+                return entity;
+              }
+              throw new Error('unsupported entity');
+            },
+          };
+          try {
+            return await op(manager);
+          } catch (error) {
+            signals.length = 0;
+            signals.push(...snapSignals);
+            alerts.length = 0;
+            alerts.push(...snapAlerts);
+            throw error;
+          }
+        },
+      };
+
+      return { signals, alerts, dataSource };
+    }
+
+    it('persists BUY_INTENT, BUY_FILL, RISK_EXIT, and SELL_FILL with PortfolioAlertPayloadV1 & deterministic dedupe_key and skips deliver.fanout on ER_DUP_ENTRY', async () => {
+      const db = createInMemorySignalDb();
+      const publishGroup = jest.fn().mockResolvedValue(undefined);
+      const persistence = new LiveStrategyPersistenceService(
+        db.dataSource as never,
+        { publishGroup },
+      );
+
+      let now = new Date('2026-09-08T09:45:00.000+08:00');
+      const clock: SignalClock = { now: () => new Date(now.getTime()) };
+      const host = new RealtimePortfolioHostService(
+        new ConfigService({
+          REALTIME_PORTFOLIO_MODE: 'on',
+          REALTIME_STRATEGY_MODE: 'on',
+          REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 200_000,
+          REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+        }),
+        new SignalRuntimeMutex(),
+        new HealthStateService(),
+        makeMockSecurityRepo([
+          { id: 101, code: '600000.SH', name: 'BankA' },
+        ]) as never,
+        undefined,
+        persistence,
+        clock,
+      );
+
+      const flow = {
+        id: 'ext_price_defense',
+        name: 'open_price_defense',
+        type: 'EXTRACTOR' as const,
+        pluginId: 'plugin.exit.price-defense',
+        params: { stopLossRatio: -0.05 },
+        exportAttributeKey: 'test.priceDefenseMeta',
+        next: {
+          id: 'guard_buy',
+          name: 'buy_guard',
+          type: 'GUARD' as const,
+          pluginId: 'plugin.legacy.rule-dsl',
+          params: {
+            rule: { field: 'k.close', operator: 'gt', value: 10.4 },
+            signalKind: 'entry',
+          },
+          requiredAction: 'BUY' as const,
+          onPass: {
+            id: 'term_buy',
+            type: 'TERMINAL' as const,
+            action: 'BUY' as const,
+            signalTag: 'TEST_BUY',
+            reason: 'rule_buy_matched',
+          },
+          onFail: {
+            id: 'term_abort',
+            type: 'TERMINAL' as const,
+            action: 'ABORT' as const,
+            reason: 'no_signal',
+          },
+        },
+      };
+
+      const def: SignalRegistryDefinition = Object.freeze({
+        definitionId: 77,
+        versionId: 3,
+        signalKind: StrategySignalKind.ENTRY,
+        targetUniverse: Object.freeze(['600000.SH']),
+        securityIds: new Set([101]),
+        periods: Object.freeze([Period.FIVE_MIN]),
+        sources: Object.freeze([DataSource.TDX]),
+        executionPlan: Object.freeze({
+          kind: 'decision_flow' as const,
+          flow,
+          signalKind: StrategySignalKind.ENTRY,
+          requiredBarCount: 1,
+          contextRequirements: Object.freeze({}),
+          sourceKind: 'decision_flow' as const,
+        }),
+        ruleSnapshot: Object.freeze({ kind: 's3c_test' }),
+      });
+
+      await host.assembleFromRegistry(makeRegistrySnapshot([def]));
+
+      const feed5mSlot = async (
+        day: string,
+        minutes: readonly string[],
+        open: number,
+        close: number,
+      ) => {
+        const barsByKey = new Map<string, StrategyBar>();
+        for (let i = 0; i < minutes.length; i += 1) {
+          const hhmm = minutes[i];
+          const barOpen = i === 0 ? open : close;
+          const barClose = close;
+          const bar = makeMinuteBarWithSecurityId({
+            securityId: 101,
+            securityCode: '600000.SH',
+            shanghaiIso: `${day}T${hhmm}:00.000+08:00`,
+            open: barOpen,
+            close: barClose,
+          });
+          barsByKey.set(`${bar.securityId}:${bar.timestamp.getTime()}`, bar);
+          now = new Date(bar.timestamp.getTime() + 60_000);
+          const output = await host.onMinuteCandleTrigger({
+            trigger: {
+              securityId: 101,
+              source: 'tdx',
+              period: 1,
+              timestamp: bar.timestamp,
+              outcome: 'sealed',
+            },
+            sealedBar: bar,
+          });
+          if (output && output.candidates.length > 0) {
+            const results = await persistence.persistBatch(output.candidates);
+            const created = results.filter((r) => r.alertEventId !== null);
+            if (created.length > 0) {
+              await persistence.publishGroupedDeliveries(created);
+            }
+          }
+        }
+      };
+
+      // Day 1: 09:35 BUY_INTENT (close=10.50 > 10.40) -> 09:40 BUY_FILL (open=10.20, close=10.20) -> 15:00 close
+      await feed5mSlot(
+        '2026-09-08',
+        ['09:30', '09:31', '09:32', '09:33', '09:34'],
+        10.45,
+        10.5,
+      );
+      await feed5mSlot(
+        '2026-09-08',
+        ['09:35', '09:36', '09:37', '09:38', '09:39'],
+        10.2,
+        10.2,
+      );
+      await feed5mSlot(
+        '2026-09-08',
+        ['14:55', '14:56', '14:57', '14:58', '14:59'],
+        10.2,
+        10.2,
+      );
+
+      // Day 2: 09:35 drops to 9.50 (< -5% stop) -> RISK_EXIT -> 09:40 SELL_FILL (open=9.45)
+      await feed5mSlot(
+        '2026-09-09',
+        ['09:30', '09:31', '09:32', '09:33', '09:34'],
+        9.6,
+        9.5,
+      );
+      await feed5mSlot(
+        '2026-09-09',
+        ['09:35', '09:36', '09:37', '09:38', '09:39'],
+        9.45,
+        9.6,
+      );
+
+      expect(db.signals.map((s) => s.signalType)).toEqual([
+        PORTFOLIO_SIGNAL_TYPE_BUY_INTENT,
+        PORTFOLIO_SIGNAL_TYPE_BUY_FILL,
+        PORTFOLIO_SIGNAL_TYPE_RISK_EXIT,
+        PORTFOLIO_SIGNAL_TYPE_SELL_FILL,
+      ]);
+
+      // Every signal must embed a valid PortfolioAlertPayloadV1 and deterministic dedupe_key
+      const decodedPayloads = db.signals.map((sig) =>
+        decodePortfolioAlertPayloadV1(sig.contextSnapshot?.portfolioAlert),
+      );
+      expect(decodedPayloads.every((p) => p !== null)).toBe(true);
+      expect(decodedPayloads.map((p) => p!.eventCategory)).toEqual([
+        'BUY_INTENT',
+        'BUY_FILL',
+        'RISK_EXIT',
+        'SELL_FILL',
+      ]);
+
+      // Verify exact deterministic dedupe_key format & values
+      const expectedKeys = decodedPayloads.map((p) =>
+        buildPortfolioAlertDedupeKeyV1({
+          definitionId: 77,
+          versionId: 3,
+          securityId: 101,
+          period: p!.period,
+          tickKind: p!.tickKind,
+          eventCategory: p!.eventCategory,
+          side: p!.fill?.side ?? p!.intent?.side ?? 'SELL',
+          effectiveMs: Date.parse(p!.effectiveTime),
+          ordinal: 0,
+        }),
+      );
+      expect(db.alerts.map((a) => a.dedupeKey)).toEqual(expectedKeys);
+
+      // Verify BUY_FILL & SELL_FILL carry exact integer-li fill amounts & account snapshots
+      const buyFillPayload = decodedPayloads[1]!;
+      expect(BigInt(buyFillPayload.fill!.netAmountLi)).toBeLessThan(0n);
+      expect(buyFillPayload.accountSnapshot!.positionShares).toBe(
+        buyFillPayload.fill!.quantity,
+      );
+      const riskExitPayload = decodedPayloads[2]!;
+      expect(riskExitPayload.riskExit?.urgentRiskCut).toBe(true);
+      expect(riskExitPayload.riskExit?.lockoutReason).toBe(
+        'same_day_exit_lockout',
+      );
+      const sellFillPayload = decodedPayloads[3]!;
+      expect(BigInt(sellFillPayload.fill!.netAmountLi)).toBeGreaterThan(0n);
+      expect(sellFillPayload.accountSnapshot!.positionShares).toBe(0);
+
+      // Simulate restart replay re-persisting the exact same structured candidates ->
+      // ER_DUP_ENTRY must skip silently and trigger ZERO extra deliver.fanout dispatches!
+      const publishCallsBeforeDup = publishGroup.mock.calls.length;
+      const duplicateResults = await persistence.persistBatch(
+        db.signals.map((sig, idx) => ({
+          definitionId: sig.strategyDefinitionId,
+          versionId: sig.strategyVersionId,
+          securityId: sig.securityId,
+          source: 'tdx' as const,
+          period: sig.period,
+          signalKind: sig.signalKind,
+          signalTime: sig.signalTime,
+          triggerPrice: Number(sig.contextSnapshot.triggerPrice ?? 10),
+          pivotTime: null,
+          pivotPrice: null,
+          signalType: sig.signalType,
+          barType: 'complete' as const,
+          decisionTrace: sig.decisionTrace ?? null,
+          contextSnapshot: sig.contextSnapshot,
+          ruleSnapshot: sig.ruleSnapshot,
+          dedupeKey: db.alerts[idx].dedupeKey,
+        })),
+      );
+      expect(
+        duplicateResults.every(
+          (r) => r.outcome === 'duplicate_skipped' && r.alertEventId === null,
+        ),
+      ).toBe(true);
+      await persistence.publishGroupedDeliveries(duplicateResults);
+      expect(publishGroup).toHaveBeenCalledTimes(publishCallsBeforeDup);
+    });
+
+    it('never persists signals or dispatches alerts during PortfolioHydrationService startup hydration even in mode=on', async () => {
+      const persistence = {
+        persist: jest.fn(),
+        persistBatch: jest.fn(),
+        publishGroupedDeliveries: jest.fn(),
+      };
+      const decisionSink = { onDecision: jest.fn() };
+      const clock: SignalClock = {
+        now: () => new Date('2026-09-08T09:37:00.000+08:00'),
+      };
+      const config = new ConfigService({
+        REALTIME_PORTFOLIO_MODE: 'on',
+        REALTIME_STRATEGY_MODE: 'on',
+        REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 100_000,
+        REALTIME_PORTFOLIO_HYDRATION_LOOKBACK_DAYS: 2,
+        REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+      });
+      const host = new RealtimePortfolioHostService(
+        config,
+        new SignalRuntimeMutex(),
+        new HealthStateService(),
+        makeMockSecurityRepo([{ id: 101, code: '600000.SH' }]) as never,
+        undefined,
+        persistence,
+        clock,
+        decisionSink,
+      );
+      const kRows: K[] = [
+        makeKEntity({
+          id: 1,
+          securityId: 101,
+          source: DataSource.TDX,
+          period: Period.FIVE_MIN,
+          shanghaiIso: '2026-09-07T09:35:00.000+08:00',
+          open: 10.5,
+          close: 10.7,
+        }),
+        makeKEntity({
+          id: 2,
+          securityId: 101,
+          source: DataSource.TDX,
+          period: Period.FIVE_MIN,
+          shanghaiIso: '2026-09-07T09:40:00.000+08:00',
+          open: 10.8,
+          close: 10.85,
+        }),
+      ];
+      const hydration = new PortfolioHydrationService(
+        config,
+        host,
+        makeMockKRepo(kRows) as never,
+        makeMockVirtualFillRepo([]) as never,
+        { client: { hgetall: jest.fn().mockResolvedValue({}) } } as never,
+        clock,
+      );
+
+      const result = await hydration.hydrateOnStartup(
+        makeRegistrySnapshot([
+          makeRuleDefinition({
+            definitionId: 88,
+            versionId: 1,
+            universe: [{ id: 101, code: '600000.SH' }],
+            periods: [Period.FIVE_MIN],
+            closeGt: 10.5,
+          }),
+        ]),
+      );
+
+      expect(result.hydrated).toBe(true);
+      expect(result.summary?.fillCount).toBe(1);
+      // Hydration must NEVER persist signals/alerts or call decision sink
+      expect(persistence.persist).not.toHaveBeenCalled();
+      expect(persistence.persistBatch).not.toHaveBeenCalled();
+      expect(persistence.publishGroupedDeliveries).not.toHaveBeenCalled();
+      expect(decisionSink.onDecision).not.toHaveBeenCalled();
     });
   });
 });

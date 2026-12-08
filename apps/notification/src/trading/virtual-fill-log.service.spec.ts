@@ -108,4 +108,63 @@ describe('VirtualFillLogService', () => {
       }),
     );
   });
+
+  it('loads all account fills ordered by id ASC in loadAll() for shared cash pool folding', async () => {
+    const repo = {
+      find: jest.fn().mockResolvedValue([
+        {
+          id: '1',
+          alertEventId: '101',
+          securityId: 9,
+          securityCode: '000001.SZ',
+          side: 'BUY',
+          quantity: 100,
+          price: '10.000',
+          fees: '5000',
+          netAmount: '-1005000',
+          tradingDay: '2026-08-11',
+        },
+        {
+          id: '2',
+          alertEventId: '102',
+          securityId: 10,
+          securityCode: '600519.SH',
+          side: 'BUY',
+          quantity: 200,
+          price: '20.500',
+          fees: '5000',
+          netAmount: '-4105000',
+          tradingDay: '2026-08-12',
+        },
+      ]),
+      insert: jest.fn(),
+    };
+    const service = new VirtualFillLogService(repo as never);
+
+    const fills = await service.loadAll();
+
+    expect(repo.find).toHaveBeenCalledWith({
+      select: {
+        id: true,
+        alertEventId: true,
+        securityId: true,
+        securityCode: true,
+        side: true,
+        quantity: true,
+        price: true,
+        fees: true,
+        netAmount: true,
+        tradingDay: true,
+      },
+      order: { id: 'ASC' },
+    });
+    expect(fills).toHaveLength(2);
+    expect(fills.map((f) => f.securityCode)).toEqual([
+      '000001.SZ',
+      '600519.SH',
+    ]);
+    expect(fills[0].netAmountLi).toBe(-1_005_000n);
+    expect(fills[1].netAmountLi).toBe(-4_105_000n);
+    expect(service.getIdentityMap().requireId('600519.SH')).toBe(10);
+  });
 });

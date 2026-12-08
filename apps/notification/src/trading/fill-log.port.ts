@@ -43,6 +43,8 @@ export interface VirtualFillEvent {
 export interface VirtualFillLogPort {
   /** 追加成交事实（幂等：重复锚点必须 no-op 或抛错，由实现决定并文档化） */
   append(event: VirtualFillEvent): Promise<void>;
-  /** 按 id 序加载，供 fold 重建账户快照 */
+  /** 按 id 序加载单标的成交，供局部查询使用 */
   loadBySecurity(securityId: number): Promise<readonly VirtualFillEvent[]>;
+  /** 按 id 序加载全账户历史成交，供共享资金池 fold 重建账户快照（零改表） */
+  loadAll?(): Promise<readonly VirtualFillEvent[]>;
 }

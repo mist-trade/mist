@@ -20,15 +20,15 @@ import { AlertDeliveryQueueService } from './alert-delivery-queue.service';
 
 const DELIVERY_ROW_UNIQUE_CONSTRAINT =
   'uq_strategy_alert_deliveries_event_channel';
+const DEFAULT_FANOUT_SEVERITY: NotificationSeverity = 'P0_URGENT';
+const ROW_KEY_SEPARATOR = '\u0000';
 
 /**
  * Handles deliver.fanout for one (securityId, effectiveTime) GROUP (V2): for each
  * committed AlertEvent in the group, ensures a pending strategy_alert_deliveries
- * row per enabled channel, then enqueues ONE deliver.channel job per channel
- * carrying the whole group's ids (group-scoped jobId dedupes re-fanout). Channel
- * list comes from the injected adapters (NOTIFICATION_CHANNELS). No configured
- * channel => fail every event in the group (rather than leaving them PENDING
- * forever with no delivery rows).
+ * row per enabled channel (swallowing ER_DUP_ENTRY), enqueues ONE deliver.channel
+ * job ONLY for channels that still have non-terminal (neither SENT nor DEAD_LETTERED)
+ * rows, and directly reconciles parent events whose channels are already terminal.
  */
 @Injectable()
 export class AlertFanoutService {
@@ -60,7 +60,8 @@ export class AlertFanoutService {
     }
 
     const severity: NotificationSeverity =
-      (job as { severity?: NotificationSeverity }).severity ?? 'P0_URGENT';
+      (job as { severity?: NotificationSeverity }).severity ??
+      DEFAULT_FANOUT_SEVERITY;
     const targetAdapters = this.adapters.filter(
       (adapter) =>
         !adapter.supportsSeverity || adapter.supportsSeverity(severity),
@@ -86,7 +87,7 @@ export class AlertFanoutService {
     });
     const existingByKey = new Map(
       existingRows.map((row) => [
-        `${row.strategyAlertEventId}\u0000${row.channel}`,
+        `${row.strategyAlertEventId}${ROW_KEY_SEPARATOR}${row.channel}`,
         row,
       ]),
     );
@@ -109,18 +110,26 @@ export class AlertFanoutService {
     if (rejected.length === targetAdapters.length) {
       throw rejected[0].reason;
     }
+
+    await this.reconcileAlreadyTerminalPendingEvents(
+      events,
+      targetAdapters,
+      existingByKey,
+    );
   }
 
   private async fanoutChannel(
     adapter: ChannelAdapter,
     job: AlertDeliveryFanoutJobV2,
     events: readonly StrategyAlertEvent[],
-    existingByKey: ReadonlyMap<string, StrategyAlertDelivery>,
+    existingByKey: Map<string, StrategyAlertDelivery>,
   ): Promise<void> {
     const channel = adapter.channel;
     const missingPayloads = [];
     for (const event of events) {
-      const existing = existingByKey.get(`${event.id}\u0000${channel}`);
+      const existing = existingByKey.get(
+        `${event.id}${ROW_KEY_SEPARATOR}${channel}`,
+      );
       if (existing) {
         continue;
       }
@@ -132,6 +141,7 @@ export class AlertFanoutService {
       });
     }
 
+    let hadUniqueRace = false;
     if (missingPayloads.length > 0) {
       try {
         await this.deliveries.save(missingPayloads);
@@ -141,6 +151,12 @@ export class AlertFanoutService {
           !isUniqueConstraintViolation(error, DELIVERY_ROW_UNIQUE_CONSTRAINT)
         ) {
           throw error;
+        }
+        if (
+          missingPayloads.length === 1 &&
+          isUniqueConstraintViolation(error, DELIVERY_ROW_UNIQUE_CONSTRAINT)
+        ) {
+          hadUniqueRace = true;
         }
         if (missingPayloads.length > 1) {
           // 仅当批量保存碰撞 unique 键时退回逐条兜底，隔离真正异常与并发重复
@@ -156,11 +172,114 @@ export class AlertFanoutService {
               ) {
                 throw singleError;
               }
+              hadUniqueRace = true;
             }
           }
         }
       }
     }
-    await this.queue.enqueueChannel(job.group, job.alertEventIds, channel);
+
+    if (hadUniqueRace) {
+      const refreshed = await this.deliveries.find({
+        where: {
+          strategyAlertEventId: In(events.map((event) => event.id)),
+          channel,
+        },
+      });
+      if (Array.isArray(refreshed) && refreshed.length > 0) {
+        for (const row of refreshed) {
+          existingByKey.set(
+            `${row.strategyAlertEventId}${ROW_KEY_SEPARATOR}${row.channel}`,
+            row,
+          );
+        }
+      }
+    }
+
+    const nonTerminalEvents: StrategyAlertEvent[] = [];
+    let maxAttemptCount = 0;
+    for (const event of events) {
+      const existing = existingByKey.get(
+        `${event.id}${ROW_KEY_SEPARATOR}${channel}`,
+      );
+      if (
+        existing &&
+        (existing.status === StrategyAlertDeliveryStatus.SENT ||
+          existing.status === StrategyAlertDeliveryStatus.DEAD_LETTERED)
+      ) {
+        continue;
+      }
+      nonTerminalEvents.push(event);
+      if (
+        existing &&
+        typeof existing.attemptCount === 'number' &&
+        existing.attemptCount > maxAttemptCount
+      ) {
+        maxAttemptCount = existing.attemptCount;
+      }
+    }
+
+    // 所有事件在本渠道均已终态（SENT / DEAD_LETTERED）：严禁再次入队 deliver.channel
+    if (nonTerminalEvents.length === 0) {
+      return;
+    }
+
+    const idsToEnqueue =
+      nonTerminalEvents.length === events.length
+        ? job.alertEventIds
+        : nonTerminalEvents.map((event) => event.id);
+
+    const isCompensationOrRetry = missingPayloads.length === 0;
+    if (
+      isCompensationOrRetry &&
+      typeof this.queue.enqueueChannelRetry === 'function'
+    ) {
+      await this.queue.enqueueChannelRetry(
+        job.group,
+        idsToEnqueue,
+        channel,
+        maxAttemptCount,
+      );
+      return;
+    }
+    await this.queue.enqueueChannel(job.group, idsToEnqueue, channel);
+  }
+
+  private async reconcileAlreadyTerminalPendingEvents(
+    events: readonly StrategyAlertEvent[],
+    targetAdapters: readonly ChannelAdapter[],
+    existingByKey: ReadonlyMap<string, StrategyAlertDelivery>,
+  ): Promise<void> {
+    for (const event of events) {
+      if (event.status !== StrategyAlertStatus.PENDING) {
+        continue;
+      }
+      let allPresent = true;
+      let allTerminal = true;
+      let anyDeadLetter = false;
+      for (const adapter of targetAdapters) {
+        const row = existingByKey.get(
+          `${event.id}${ROW_KEY_SEPARATOR}${adapter.channel}`,
+        );
+        if (!row) {
+          allPresent = false;
+          allTerminal = false;
+          break;
+        }
+        if (row.status === StrategyAlertDeliveryStatus.DEAD_LETTERED) {
+          anyDeadLetter = true;
+        } else if (row.status !== StrategyAlertDeliveryStatus.SENT) {
+          allTerminal = false;
+        }
+      }
+      if (!allPresent || !allTerminal) {
+        continue;
+      }
+      await this.alertEvents.update(event.id, {
+        status: anyDeadLetter
+          ? StrategyAlertStatus.FAILED
+          : StrategyAlertStatus.DELIVERED,
+      });
+    }
   }
 }

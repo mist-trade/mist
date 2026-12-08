@@ -273,6 +273,57 @@ describe('AlertFanoutService', () => {
       NotificationChannel.FEISHU,
     );
   });
+
+  it('does NOT enqueue channels where every event is already SENT/DEAD_LETTERED and uses enqueueChannelRetry for failed channels', async () => {
+    const queueWithRetry = {
+      enqueueChannel: jest.fn().mockResolvedValue(undefined),
+      enqueueChannelRetry: jest.fn().mockResolvedValue(undefined),
+    };
+    const feishu: ChannelAdapter = {
+      channel: NotificationChannel.FEISHU,
+      send: jest.fn(),
+    };
+    const bark: ChannelAdapter = {
+      channel: NotificationChannel.BARK,
+      send: jest.fn(),
+    };
+    const svc = new AlertFanoutService(
+      alertEvents as any,
+      deliveries as any,
+      [feishu, bark],
+      queueWithRetry as any,
+    );
+
+    alertEvents.find.mockResolvedValueOnce([
+      { id: 5, status: StrategyAlertStatus.PENDING },
+    ]);
+    deliveries.find.mockResolvedValueOnce([
+      {
+        strategyAlertEventId: 5,
+        channel: NotificationChannel.FEISHU,
+        status: StrategyAlertDeliveryStatus.SENT,
+        attemptCount: 1,
+      },
+      {
+        strategyAlertEventId: 5,
+        channel: NotificationChannel.BARK,
+        status: StrategyAlertDeliveryStatus.FAILED,
+        attemptCount: 1,
+      },
+    ]);
+
+    await svc.run(groupJob([5]));
+
+    expect(deliveries.save).not.toHaveBeenCalled();
+    expect(queueWithRetry.enqueueChannel).not.toHaveBeenCalled();
+    expect(queueWithRetry.enqueueChannelRetry).toHaveBeenCalledTimes(1);
+    expect(queueWithRetry.enqueueChannelRetry).toHaveBeenCalledWith(
+      GROUP,
+      [5],
+      NotificationChannel.BARK,
+      1,
+    );
+  });
 });
 
 function dupError(sqlMessage: string): Error {

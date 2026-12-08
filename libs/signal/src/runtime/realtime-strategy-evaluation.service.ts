@@ -33,6 +33,8 @@ export interface ShadowStrategyCandidate {
   readonly decisionTrace: Record<string, unknown> | null;
   readonly contextSnapshot: Readonly<Record<string, unknown>>;
   readonly ruleSnapshot: Readonly<Record<string, unknown>>;
+  /** 可选显式确定性幂等键（组合引擎链路提供，优先于旧版 live-v1 派生键） */
+  readonly dedupeKey?: string;
 }
 
 export interface RealtimeKernelPoolLike {

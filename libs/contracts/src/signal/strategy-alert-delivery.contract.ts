@@ -23,6 +23,7 @@ import { isRecord } from '@app/utils';
 
 const SWEEP_FANOUT_DIGEST_ALGORITHM = 'sha256';
 const SWEEP_FANOUT_DIGEST_HEX_LENGTH = 16;
+const CHANNEL_RETRY_JOB_ID_PREFIX = 'deliver-channel-retry-v2';
 
 export type AlertDeliveryChannel = 'qq' | 'wechat' | 'feishu' | 'bark';
 
@@ -257,4 +258,33 @@ export function alertDeliveryChannelJobId(
   return `deliver-channel-v2-${accepted.group.securityId}-${Date.parse(
     accepted.group.effectiveTime,
   )}-${accepted.channel}`;
+}
+
+/**
+ * Deterministic compensation/retry deliver.channel jobId: scoped by
+ * (securityId, effectiveTime, channel, retryGeneration, sorted alertEventIds digest)
+ * so concurrent duplicate fanouts at the same attempt generation collapse into one
+ * in-flight job while sweep compensation after a failed or crashed attempt can
+ * re-enqueue without colliding with the failed primary jobId.
+ */
+export function alertDeliveryChannelRetryJobId(
+  job: AlertDeliveryChannelJobV2,
+  retryGeneration: number,
+): string {
+  const accepted = decodeAlertDeliveryChannelJobV2(job);
+  if (!Number.isSafeInteger(retryGeneration) || retryGeneration < 0) {
+    throw new TypeError(
+      'deliver.channel retryGeneration must be a non-negative safe integer',
+    );
+  }
+  const sortedIds = [...accepted.alertEventIds].sort(
+    (left, right) => left - right,
+  );
+  const fingerprint = createHash(SWEEP_FANOUT_DIGEST_ALGORITHM)
+    .update(sortedIds.join(','))
+    .digest('hex')
+    .slice(0, SWEEP_FANOUT_DIGEST_HEX_LENGTH);
+  return `${CHANNEL_RETRY_JOB_ID_PREFIX}-${accepted.group.securityId}-${Date.parse(
+    accepted.group.effectiveTime,
+  )}-${accepted.channel}-r${retryGeneration}-${fingerprint}`;
 }

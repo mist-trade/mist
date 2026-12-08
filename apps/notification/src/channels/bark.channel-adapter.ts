@@ -5,6 +5,7 @@ import { NotificationChannel } from '@app/shared-data';
 import { toErrorMessage } from '@app/utils';
 
 import type {
+  BarkNotificationLevel,
   ChannelAdapter,
   ChannelMessage,
   ChannelSendResult,
@@ -18,6 +19,7 @@ import {
 
 const DEFAULT_BARK_TIMEOUT_MS = 3_000;
 const DEFAULT_BARK_TITLE = 'Mist 交易通知';
+const DEFAULT_BARK_LEVEL: BarkNotificationLevel = 'timeSensitive';
 const MAX_CONCISE_BODY_LINES = 4;
 const BARK_AES_KEY_BYTES = 32;
 const BARK_AES_IV_BYTES = 12;
@@ -30,7 +32,7 @@ interface BarkPushResponse {
 interface BarkPushPayload {
   readonly title: string;
   readonly body: string;
-  readonly level: 'timeSensitive';
+  readonly level: BarkNotificationLevel;
   readonly sound: 'silence';
   readonly group: string;
 }
@@ -114,7 +116,7 @@ export class BarkChannelAdapter implements ChannelAdapter {
     const payload: BarkPushPayload = {
       title: message.title ?? DEFAULT_BARK_TITLE,
       body: buildConciseBody(message.text),
-      level: 'timeSensitive',
+      level: message.level ?? DEFAULT_BARK_LEVEL,
       sound: 'silence',
       group: resolveGroup(message),
     };

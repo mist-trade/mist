@@ -376,4 +376,39 @@ describe('BarkChannelAdapter', () => {
     );
     expect(globalFetchSpy).not.toHaveBeenCalled();
   });
+
+  it('forwards explicit level=timeSensitive and group=mist-risk for risk exit alerts', async () => {
+    const transportFetch = jest
+      .fn()
+      .mockResolvedValue(jsonResponse({ code: 200, message: 'success' }));
+    const adapter = new BarkChannelAdapter(
+      configStub({
+        BARK_ENABLED: true,
+        BARK_SERVER_URL: 'https://bark.injected.test',
+        BARK_DEVICE_KEY: 'dk-risk',
+      }),
+      { fetch: transportFetch },
+    );
+
+    const res = await adapter.send({
+      title: '【风控止损出场】 600519.SH',
+      text: '600519.SH 5m 2026-08-05 10:05\n卖出 trailing_stop INTRADAY_5M_TRAILING_STOP',
+      level: 'timeSensitive',
+      group: 'mist-risk',
+      severity: 'P0_URGENT',
+    });
+
+    expect(res).toEqual({ status: 'sent' });
+    const sentBody = JSON.parse(
+      (transportFetch.mock.calls[0][1] as RequestInit).body as string,
+    );
+    expect(sentBody).toEqual(
+      expect.objectContaining({
+        title: '【风控止损出场】 600519.SH',
+        level: 'timeSensitive',
+        sound: 'silence',
+        group: 'mist-risk',
+      }),
+    );
+  });
 });

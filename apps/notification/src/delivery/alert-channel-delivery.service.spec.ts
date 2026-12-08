@@ -1,4 +1,11 @@
-import type { AlertDeliveryChannel } from '@app/contracts';
+import {
+  PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+  PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+  PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+  PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+  PORTFOLIO_ALERT_CONTRACT_VERSION,
+  type AlertDeliveryChannel,
+} from '@app/contracts';
 import {
   NotificationChannel,
   StrategyAlertDeliveryStatus,
@@ -863,5 +870,325 @@ describe('AlertChannelDeliveryService (V2 grouped)', () => {
       expect.stringContaining('queuedMs=100 httpMs=55'),
     );
     logSpy.mockRestore();
+  });
+
+  describe('S3-C authoritative PortfolioAlertPayloadV1 consumption & legacy loadAll()', () => {
+    it('never invokes NotificationTradingEngine.decide() for PortfolioAlertPayloadV1 and writes 0 virtual_fill_events for BUY_INTENT and RISK_EXIT', async () => {
+      const decideSpy = jest.spyOn(
+        NotificationTradingEngine.prototype,
+        'decide',
+      );
+      const feishuAdapter: jest.Mocked<ChannelAdapter> = {
+        channel: NotificationChannel.FEISHU,
+        send: jest.fn().mockResolvedValue({ status: 'sent' }),
+      };
+      const barkAdapter: jest.Mocked<ChannelAdapter> = {
+        channel: NotificationChannel.BARK,
+        send: jest.fn().mockResolvedValue({ status: 'sent' }),
+      };
+      const portfolioService = new AlertChannelDeliveryService(
+        alertEvents as any,
+        signals as any,
+        securities as any,
+        deliveries as any,
+        strategyDefinitions as any,
+        [feishuAdapter, barkAdapter],
+        counters,
+        new NotificationTradingEngine({
+          enableSystemicCrunchSurveillance: false,
+        }),
+        1_000_000_000n,
+        fillLog as any,
+      );
+
+      // 1. BUY_INTENT on Feishu -> 0 engine.decide calls, 0 virtual_fill_events writes
+      primeGroup(
+        [
+          delivery({
+            id: 21,
+            strategyAlertEventId: 101,
+            channel: NotificationChannel.FEISHU,
+          }),
+        ],
+        [{ id: 101, strategySignalId: 501 }],
+        [
+          makeSignal({
+            id: 501,
+            signalType: 'PORTFOLIO_BUY_INTENT',
+            contextSnapshot: {
+              triggerPrice: 10.2,
+              portfolioAlert: {
+                contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+                eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+                securityCode: '600519.SH',
+                period: 30,
+                tickKind: 'BAR_CLOSE_30M',
+                effectiveTime: '2026-08-12T01:35:00.000Z',
+                tradingDay: '2026-08-12',
+                strategyId: 'def-3-v1-p30',
+                intent: {
+                  side: 'BUY',
+                  targetWeight: 1,
+                  referencePrice: 10.2,
+                  reason: 'rule_buy_matched',
+                },
+              },
+            },
+          }),
+        ],
+        [
+          { status: StrategyAlertDeliveryStatus.SENT },
+          { status: StrategyAlertDeliveryStatus.SENT },
+        ],
+      );
+
+      await portfolioService.run(groupJob('feishu', [101]), 0, 5);
+      expect(decideSpy).not.toHaveBeenCalled();
+      expect(fillLog.append).not.toHaveBeenCalled();
+      expect(feishuAdapter.send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          text: expect.stringContaining('【组合开仓意图】'),
+        }),
+      );
+
+      // 2. RISK_EXIT on Bark -> 0 engine.decide calls, 0 virtual_fill_events writes, level=timeSensitive & group=mist-risk
+      primeGroup(
+        [
+          delivery({
+            id: 22,
+            strategyAlertEventId: 102,
+            channel: NotificationChannel.BARK,
+          }),
+        ],
+        [{ id: 102, strategySignalId: 502 }],
+        [
+          makeSignal({
+            id: 502,
+            signalKind: 'exit',
+            period: 5,
+            signalType: 'PORTFOLIO_RISK_EXIT',
+            contextSnapshot: {
+              triggerPrice: 10.5,
+              portfolioAlert: {
+                contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+                eventCategory: PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+                securityCode: '600519.SH',
+                period: 5,
+                tickKind: 'BAR_CLOSE_5M',
+                effectiveTime: '2026-08-12T01:35:00.000Z',
+                tradingDay: '2026-08-12',
+                strategyId: 'def-3-v1-p30',
+                riskExit: {
+                  exitKind: 'trailing_stop',
+                  reason: 'INTRADAY_5M_TRAILING_STOP',
+                  urgentRiskCut: true,
+                  triggerPrice: 10.5,
+                  lockoutReason: 'same_day_exit_lockout',
+                },
+              },
+            },
+          }),
+        ],
+        [
+          { status: StrategyAlertDeliveryStatus.SENT },
+          { status: StrategyAlertDeliveryStatus.SENT },
+        ],
+      );
+
+      await portfolioService.run(groupJob('bark', [102]), 0, 5);
+      expect(decideSpy).not.toHaveBeenCalled();
+      expect(fillLog.append).not.toHaveBeenCalled();
+      expect(barkAdapter.send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: expect.stringContaining('【风控止损出场】'),
+          level: 'timeSensitive',
+          group: 'mist-risk',
+          text: expect.stringContaining('INTRADAY_5M_TRAILING_STOP'),
+        }),
+      );
+      decideSpy.mockRestore();
+    });
+
+    it('writes exact integer-li BUY_FILL and SELL_FILL records to virtual_fill_events once without invoking engine.decide()', async () => {
+      const decideSpy = jest.spyOn(
+        NotificationTradingEngine.prototype,
+        'decide',
+      );
+      primeGroup(
+        [
+          delivery({
+            id: 31,
+            strategyAlertEventId: 201,
+            channel: NotificationChannel.WECHAT,
+          }),
+          delivery({
+            id: 32,
+            strategyAlertEventId: 202,
+            channel: NotificationChannel.WECHAT,
+          }),
+        ],
+        [
+          { id: 201, strategySignalId: 601 },
+          { id: 202, strategySignalId: 602 },
+        ],
+        [
+          makeSignal({
+            id: 601,
+            signalType: 'PORTFOLIO_BUY_FILL',
+            contextSnapshot: {
+              triggerPrice: 10.255,
+              portfolioAlert: {
+                contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+                eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+                securityCode: '000001.SZ',
+                period: 5,
+                tickKind: 'BAR_CLOSE_5M',
+                effectiveTime: '2026-08-12T01:35:00.000Z',
+                tradingDay: '2026-08-12',
+                strategyId: 'def-3-v1-p30',
+                fill: {
+                  side: 'BUY',
+                  quantity: 10_000,
+                  priceLi: '10255',
+                  grossAmountLi: '102550000',
+                  feesLi: '30765',
+                  netAmountLi: '-102580765',
+                  fillTime: '2026-08-12T01:35:00.000Z',
+                  originReason: 'rule_buy_matched',
+                },
+                accountSnapshot: {
+                  totalPhysicalCashLi: '97419235',
+                  positionShares: 10_000,
+                  totalNavLi: '199969235',
+                  tradingDay: '2026-08-12',
+                },
+              },
+            },
+          }),
+          makeSignal({
+            id: 602,
+            signalKind: 'exit',
+            signalType: 'PORTFOLIO_SELL_FILL',
+            contextSnapshot: {
+              triggerPrice: 10.445,
+              portfolioAlert: {
+                contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+                eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+                securityCode: '000001.SZ',
+                period: 5,
+                tickKind: 'BAR_CLOSE_5M',
+                effectiveTime: '2026-08-12T01:35:00.000Z',
+                tradingDay: '2026-08-12',
+                strategyId: 'def-3-v1-p30',
+                fill: {
+                  side: 'SELL',
+                  quantity: 10_000,
+                  priceLi: '10445',
+                  grossAmountLi: '104450000',
+                  feesLi: '135785',
+                  netAmountLi: '104314215',
+                  fillTime: '2026-08-12T01:35:00.000Z',
+                  originReason: 'INTRADAY_5M_TRAILING_STOP',
+                },
+                accountSnapshot: {
+                  totalPhysicalCashLi: '201733450',
+                  positionShares: 0,
+                  totalNavLi: '201733450',
+                  tradingDay: '2026-08-12',
+                },
+              },
+            },
+          }),
+        ],
+        [{ status: StrategyAlertDeliveryStatus.SENT }],
+      );
+      adapter.send.mockResolvedValue({ status: 'sent' });
+
+      await service.run(groupJob('wechat', [201, 202]), 0, 5);
+
+      expect(decideSpy).not.toHaveBeenCalled();
+      expect(fillLog.append).toHaveBeenCalledTimes(2);
+      expect(fillLog.append).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          idempotencyKey: '201',
+          securityId: 9,
+          securityCode: '000001.SZ',
+          side: 'BUY',
+          quantity: 10_000,
+          priceLi: 10_255n,
+          feesLi: 30_765n,
+          netAmountLi: -102_580_765n,
+          tradingDay: '2026-08-12',
+        }),
+      );
+      expect(fillLog.append).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          idempotencyKey: '202',
+          securityId: 9,
+          securityCode: '000001.SZ',
+          side: 'SELL',
+          quantity: 10_000,
+          priceLi: 10_445n,
+          feesLi: 135_785n,
+          netAmountLi: 104_314_215n,
+          tradingDay: '2026-08-12',
+        }),
+      );
+      decideSpy.mockRestore();
+    });
+
+    it('uses fillLog.loadAll() on legacy fallback path to keep shared cash pool accurate across securities', async () => {
+      const loadAll = jest.fn().mockResolvedValue([
+        {
+          idempotencyKey: '999',
+          securityId: 99,
+          securityCode: '600000.SH',
+          side: 'BUY',
+          quantity: 90_000,
+          priceLi: 10_000n,
+          feesLi: 5_000n,
+          netAmountLi: -900_005_000n,
+          tradingDay: '2026-08-11',
+        },
+      ]);
+      const sharedFillLog = {
+        loadAll,
+        loadBySecurity: jest.fn(),
+        append: jest.fn().mockResolvedValue(undefined),
+      };
+      const legacyService = new AlertChannelDeliveryService(
+        alertEvents as any,
+        signals as any,
+        securities as any,
+        deliveries as any,
+        strategyDefinitions as any,
+        [adapter],
+        counters,
+        new NotificationTradingEngine({
+          enableSystemicCrunchSurveillance: false,
+        }),
+        1_000_000_000n,
+        sharedFillLog as any,
+      );
+      primeGroup(
+        [delivery()],
+        [{ id: 1, strategySignalId: 5 }],
+        [makeSignal()],
+        [{ status: StrategyAlertDeliveryStatus.SENT }],
+      );
+      adapter.send.mockResolvedValue({ status: 'sent' });
+
+      await legacyService.run(groupJob('wechat', [1]), 0, 5);
+
+      expect(loadAll).toHaveBeenCalledTimes(1);
+      expect(sharedFillLog.loadBySecurity).not.toHaveBeenCalled();
+      // Shared cash pool only had ~99,995 yuan left after security 99 spent 900,005 yuan!
+      const appended = sharedFillLog.append.mock.calls[0]?.[0] as {
+        netAmountLi: bigint;
+      };
+      expect(-appended.netAmountLi).toBeLessThanOrEqual(99_995_000n);
+    });
   });
 });

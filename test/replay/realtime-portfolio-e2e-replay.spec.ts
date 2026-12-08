@@ -1,3 +1,4 @@
+import { decodePortfolioAlertPayloadV1 } from '@app/contracts';
 import { ConfigService } from '@nestjs/config';
 import type { StrategyBar } from '@app/market-data';
 import { seriesLookupKey } from '@app/portfolio-engine';
@@ -25,8 +26,11 @@ import {
   RealtimeSecurityAllowlistService,
 } from '../../apps/mist/src/realtime/realtime-security-allowlist.service';
 import type { SignalRegistryDefinition } from '../../apps/signal/src/signal-registry.types';
+import { PENDING_SWEEP_STALENESS_MS } from '../../apps/notification/src/delivery/pending-alert-delivery-sweep.service';
+import { NotificationTradingEngine } from '../../apps/notification/src/trading/trading-engine.provider';
 import {
   EndToEndRealtimeReplayHarness,
+  assertVirtualFillsZeroLiParityWithPortfolioFills,
   assertZeroLiParityWithOfflineBacktest,
   type ReplaySecuritySpec,
 } from './e2e-realtime-replay-harness';
@@ -321,8 +325,31 @@ function assertAllNotificationsDeliveredViaSpy(
 
 /* ───────────────────────── Stage 3 S3-B 端到端回放测试套件 ───────────────────────── */
 
+function extractFeishuText(
+  req: ReturnType<
+    EndToEndRealtimeReplayHarness['getAssertionView']
+  >['feishuRequests'][number],
+): string {
+  return String(
+    (req.parsedBody['content'] as { text?: string } | undefined)?.text ?? '',
+  );
+}
+
+function assertAllSignalsCarryPortfolioAlertV1(
+  view: ReturnType<EndToEndRealtimeReplayHarness['getAssertionView']>,
+): void {
+  expect(view.signals.length).toBeGreaterThan(0);
+  for (const sig of view.signals) {
+    const decoded = decodePortfolioAlertPayloadV1(
+      sig.contextSnapshot?.portfolioAlert,
+    );
+    expect(decoded).not.toBeNull();
+  }
+}
+
 describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> apps/notification)', () => {
   let globalFetchSpy: jest.SpyInstance;
+  let legacyEngineDecideSpy: jest.SpyInstance;
 
   beforeEach(() => {
     ExternalFactorPluginLoader.setDisabled(true);
@@ -332,9 +359,14 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
       .mockRejectedValue(
         new Error('FORBIDDEN: real network fetch must never run during replay'),
       );
+    legacyEngineDecideSpy = jest.spyOn(
+      NotificationTradingEngine.prototype,
+      'decide',
+    );
   });
 
   afterEach(() => {
+    legacyEngineDecideSpy.mockRestore();
     globalFetchSpy.mockRestore();
     jest.restoreAllMocks();
     ExternalFactorPluginLoader.resetConfiguration();
@@ -542,6 +574,9 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
 
       // Verify Feishu + Bark Spy delivery for BOTH entry and 5m risk-exit alerts
       assertAllNotificationsDeliveredViaSpy(view, 2, globalFetchSpy);
+      assertAllSignalsCarryPortfolioAlertV1(view);
+      assertVirtualFillsZeroLiParityWithPortfolioFills(view);
+      expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
       expect(
         view.signals.some((s) => s.signalKind === StrategySignalKind.ENTRY),
       ).toBe(true);
@@ -552,22 +587,41 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
             s.period === Period.FIVE_MIN,
         ),
       ).toBe(true);
+      const feishuTexts = view.feishuRequests.map(extractFeishuText);
+      expect(feishuTexts.some((t) => t.includes('【组合开仓意图】'))).toBe(
+        true,
+      );
+      expect(feishuTexts.some((t) => t.includes('【虚拟买入成交】'))).toBe(
+        true,
+      );
       expect(
-        view.feishuRequests.some((r) =>
-          String(
-            (r.parsedBody['content'] as { text?: string } | undefined)?.text ??
-              '',
-          ).includes('买入'),
+        feishuTexts.some(
+          (t) =>
+            t.includes('【风控止损出场】') &&
+            t.includes('INTRADAY_5M_TRAILING_STOP') &&
+            t.includes('same_day_exit_lockout'),
+        ),
+      ).toBe(true);
+      expect(feishuTexts.some((t) => t.includes('【虚拟卖出成交】'))).toBe(
+        true,
+      );
+      expect(
+        view.barkRequests.some(
+          (r) =>
+            r.parsedBody['group'] === 'mist-risk' &&
+            r.parsedBody['level'] === 'timeSensitive' &&
+            String(r.parsedBody['body'] ?? '').includes(
+              'INTRADAY_5M_TRAILING_STOP',
+            ),
         ),
       ).toBe(true);
       expect(
-        view.feishuRequests.some((r) =>
-          String(
-            (r.parsedBody['content'] as { text?: string } | undefined)?.text ??
-              '',
-          ).includes('卖出'),
+        view.barkRequests.some((r) =>
+          String(r.parsedBody['title'] ?? '').includes('【虚拟买入成交】'),
         ),
       ).toBe(true);
+      expect(feishuTexts.some((t) => t.includes('买入'))).toBe(true);
+      expect(feishuTexts.some((t) => t.includes('卖出'))).toBe(true);
     } finally {
       exitSpy.mockRestore();
     }
@@ -641,10 +695,17 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
     ]);
 
     // Mid-run invariant at Day 1 EOD: MUST NOT back-fill at Day 1 morning open (20.00)!
+    // AND BUY_INTENT MUST write 0 rows to virtual_fill_events (no fake assumed_close fill)!
     const day1View = harness.getAssertionView();
     expect(day1View.fills).toHaveLength(0);
+    expect(day1View.virtualFills).toHaveLength(0);
     expect(day1View.stats.hasPendingNextBarBatch).toBe(true);
     assertAllNotificationsDeliveredViaSpy(day1View, 1, globalFetchSpy);
+    expect(
+      day1View.feishuRequests
+        .map(extractFeishuText)
+        .some((t) => t.includes('【组合开仓意图】')),
+    ).toBe(true);
 
     // Day 2: opening 09:35 bar open=21.10 -> overnight pendingNextBarBatch fills at 21.10!
     await harness.replayMinuteSpecsThroughMist([
@@ -686,6 +747,14 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
     });
     assertZeroLiParityWithOfflineBacktest(finalView, offlineResult);
     assertAllNotificationsDeliveredViaSpy(finalView, 1, globalFetchSpy);
+    assertAllSignalsCarryPortfolioAlertV1(finalView);
+    assertVirtualFillsZeroLiParityWithPortfolioFills(finalView);
+    expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
+    expect(
+      finalView.feishuRequests
+        .map(extractFeishuText)
+        .some((t) => t.includes('【虚拟买入成交】')),
+    ).toBe(true);
   });
 
   /* ─── 场景 3：T+1 冻结与次日解冻（T+1 Freeze & Next-Day Unfreeze） ─── */
@@ -840,6 +909,9 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
     });
     assertZeroLiParityWithOfflineBacktest(finalView, offlineResult);
     assertAllNotificationsDeliveredViaSpy(finalView, 2, globalFetchSpy);
+    assertAllSignalsCarryPortfolioAlertV1(finalView);
+    assertVirtualFillsZeroLiParityWithPortfolioFills(finalView);
+    expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
   });
 
   /* ─── 场景 4：停牌缺席与涨跌停顺延（Suspension & Limit-Down/Limit-Up Deferral） ─── */
@@ -1090,6 +1162,21 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
       });
       assertZeroLiParityWithOfflineBacktest(finalView, offlineResult);
       assertAllNotificationsDeliveredViaSpy(finalView, 3, globalFetchSpy);
+      assertAllSignalsCarryPortfolioAlertV1(finalView);
+      assertVirtualFillsZeroLiParityWithPortfolioFills(finalView);
+      expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
+      expect(
+        finalView.feishuRequests
+          .map(extractFeishuText)
+          .some(
+            (t) => t.includes('【虚拟卖出成交】') && t.includes('（顺延成交）'),
+          ),
+      ).toBe(true);
+      expect(
+        finalView.barkRequests.some((r) =>
+          String(r.parsedBody['body'] ?? '').includes('[顺延]'),
+        ),
+      ).toBe(true);
     });
 
     it('Scenario 4B: defers one-word limit-down sell until board opens and rejects one-word limit-up buy with 0-li parity', async () => {
@@ -1329,6 +1416,16 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
       });
       assertZeroLiParityWithOfflineBacktest(finalView, offlineResult);
       assertAllNotificationsDeliveredViaSpy(finalView, 3, globalFetchSpy);
+      assertAllSignalsCarryPortfolioAlertV1(finalView);
+      assertVirtualFillsZeroLiParityWithPortfolioFills(finalView);
+      expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
+      expect(
+        finalView.feishuRequests
+          .map(extractFeishuText)
+          .some(
+            (t) => t.includes('【虚拟卖出成交】') && t.includes('（顺延成交）'),
+          ),
+      ).toBe(true);
     });
   });
 
@@ -1732,5 +1829,131 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
 
     // Every Feishu + Bark delivery row SENT, every alert event DELIVERED, zero real fetch!
     assertAllNotificationsDeliveredViaSpy(view, 6, globalFetchSpy);
+    assertAllSignalsCarryPortfolioAlertV1(view);
+    assertVirtualFillsZeroLiParityWithPortfolioFills(view);
+    expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
+  });
+
+  /* ─── 场景 6：S3-C 回放期半失败重启 + 扫表补偿 0 重复推送验收 ─── */
+  it('Scenario 6: recovers from mid-replay Bark 503 half-failure via restart sweep compensation with 0 duplicate Feishu/Bark pushes and 0-li virtual_fill_events parity', async () => {
+    const secA: ReplaySecuritySpec = {
+      id: 121,
+      code: '600519.SH',
+      name: 'RestartSweepEquity',
+      source: 'qmt',
+      securityType: SecurityType.STOCK,
+    };
+    const flow = buildRuleFlow({
+      buyRule: {
+        all: [
+          { field: 'k.close', operator: 'gt', value: 10.15 },
+          { field: 'k.close', operator: 'lt', value: 10.5 },
+        ],
+      },
+    });
+    const def = makeRegistryDefinition({
+      definitionId: 121,
+      versionId: 1,
+      securities: [secA],
+      periods: [Period.FIVE_MIN],
+      flow,
+    });
+
+    const harness = await EndToEndRealtimeReplayHarness.create({
+      securities: [secA],
+      definitions: [def],
+      definitionNames: { 121: 'S6_RestartSweepZeroDup' },
+      seedCapitalYuan: 200_000,
+    });
+
+    const publicFrom = new Date('2026-08-04T00:00:00.000+08:00');
+    await harness.hydratePrewarmBars(
+      [
+        makeHistoricalBar({
+          securityCode: secA.code,
+          source: secA.source,
+          period: 5,
+          shanghaiIso: '2026-08-03T15:00:00.000+08:00',
+          open: 10.0,
+          close: 10.0,
+        }),
+      ],
+      publicFrom,
+    );
+
+    // 09:35 -> BUY_INTENT (both Feishu and Bark healthy -> 200)
+    await harness.replayMinuteSpecsThroughMist(
+      expandFiveMinuteBarToMinuteSpecs({
+        securityId: secA.id,
+        securityCode: secA.code,
+        source: secA.source,
+        tradingDay: '2026-08-04',
+        slotEndHhmm: '09:35',
+        open: 10.15,
+        close: 10.3,
+        lastClose: 10.0,
+      }),
+    );
+
+    const afterIntentView = harness.getAssertionView();
+    expect(afterIntentView.alertEvents).toHaveLength(1);
+    expect(afterIntentView.virtualFills).toHaveLength(0);
+    expect(afterIntentView.feishuRequests).toHaveLength(1);
+    expect(afterIntentView.barkRequests).toHaveLength(1);
+
+    // Inject Bark 503 outage right before 09:40 BUY_FILL (Feishu 200 SENT, Bark 503 FAILED)
+    harness.httpTransport.setChannelFaultStatus('bark', 503);
+    await harness.replayMinuteSpecsThroughMist(
+      expandFiveMinuteBarToMinuteSpecs({
+        securityId: secA.id,
+        securityCode: secA.code,
+        source: secA.source,
+        tradingDay: '2026-08-04',
+        slotEndHhmm: '09:40',
+        open: 10.05,
+        close: 10.12, // below 10.15 so only BUY_FILL fires at 09:40 (no 2nd intent) and close > open for sizing
+        lastClose: 10.0,
+      }),
+    );
+
+    const midCrashView = harness.getAssertionView();
+    expect(midCrashView.alertEvents).toHaveLength(2);
+    expect(midCrashView.alertEvents[1].status).toBe(
+      StrategyAlertStatus.PENDING,
+    );
+    expect(midCrashView.virtualFills).toHaveLength(1);
+    expect(midCrashView.feishuRequests).toHaveLength(2);
+    expect(midCrashView.barkRequests).toHaveLength(2);
+    expect(midCrashView.barkRequests[1].responseStatus).toBe(503);
+
+    // Simulate restart + advance NOTIFICATION_CLOCK past sweep staleness + restore Bark 200
+    harness.httpTransport.setChannelFaultStatus('bark', null);
+    harness.advanceNotificationClockMs(PENDING_SWEEP_STALENESS_MS + 10_000);
+
+    // Run 2 consecutive compensation sweep passes
+    await harness.runSweepPass();
+    await harness.runSweepPass();
+
+    const finalView = harness.getAssertionView();
+    expect(finalView.alertEvents).toHaveLength(2);
+    for (const event of finalView.alertEvents) {
+      expect(event.status).toBe(StrategyAlertStatus.DELIVERED);
+    }
+    for (const row of finalView.alertDeliveries) {
+      expect(row.status).toBe(StrategyAlertDeliveryStatus.SENT);
+    }
+
+    // Feishu MUST have strictly 2 total requests (1 intent + 1 fill -> 0 duplicate pushes!)
+    expect(finalView.feishuRequests).toHaveLength(2);
+    // Bark MUST have strictly 2 successful 200 pushes (1 intent + 1 recovered fill) + 1 earlier 503 = 3 requests
+    expect(
+      finalView.barkRequests.filter((r) => r.responseStatus === 200),
+    ).toHaveLength(2);
+    expect(finalView.barkRequests).toHaveLength(3);
+
+    assertAllSignalsCarryPortfolioAlertV1(finalView);
+    assertVirtualFillsZeroLiParityWithPortfolioFills(finalView);
+    expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
+    expect(globalFetchSpy).not.toHaveBeenCalled();
   });
 });

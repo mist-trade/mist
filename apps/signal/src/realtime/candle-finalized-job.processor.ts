@@ -384,9 +384,12 @@ export class CandleFinalizedJobProcessor {
     // Batch-grouped best-effort handoff (V2): one deliver.fanout per
     // (securityId, effectiveTime) group across all emitted timeframes;
     // failures leave events PENDING for the sweep. Must not fail the committed batch.
-    if (allResults.length > 0 && this.persistence) {
+    const createdResults = allResults.filter(
+      (result) => result.alertEventId !== null,
+    );
+    if (createdResults.length > 0 && this.persistence) {
       try {
-        await this.persistence.publishGroupedDeliveries(allResults);
+        await this.persistence.publishGroupedDeliveries(createdResults);
       } catch (error) {
         this.logger?.warn?.(
           `grouped delivery handoff failed (events stay PENDING): ${String(error)}`,

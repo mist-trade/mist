@@ -4,6 +4,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import {
   StrategyAlertDelivery,
+  StrategyAlertDeliveryStatus,
   StrategyAlertEvent,
   StrategyAlertStatus,
   StrategySignal,
@@ -12,6 +13,11 @@ import { groupKeyOf } from '@app/strategy';
 import { formatShanghaiDateString } from '@app/timezone';
 import { toErrorMessage } from '@app/utils';
 import type { AlertDeliveryGroupDescriptor } from '@app/contracts';
+import {
+  CHANNEL_ADAPTERS,
+  type ChannelAdapter,
+  type NotificationSeverity,
+} from '../channels/channel-adapter.port';
 import { AlertDeliveryQueueService } from './alert-delivery-queue.service';
 import {
   NOTIFICATION_CLOCK,
@@ -25,7 +31,7 @@ export const PENDING_SWEEP_INTERVAL_MS = 60_000;
  * An event is only considered stranded once it has been PENDING for this long —
  * normal in-flight delivery creates per-channel rows within seconds, so 5
  * minutes never touches a healthy event while still recovering a Redis outage
- * promptly after it ends.
+ * or process crash promptly after recovery.
  */
 export const PENDING_SWEEP_STALENESS_MS = 5 * 60_000;
 /** Per-pass cap: stranded events are rare; bound the sweep's work per pass. */
@@ -38,22 +44,20 @@ const FILTER_PENDING_STATUS = 'e.status = :status';
 const FILTER_STALE_CREATED_AT = 'e.createdAt <= :cutoff';
 const FILTER_MISSING_DELIVERY = 'd.id IS NULL';
 const ORDER_BY_EVENT_ID = 'e.id';
+const SWEEP_ALERT_SEVERITY: NotificationSeverity = 'P0_URGENT';
 
 /**
- * Outbox-style recovery relay (remediate-alert-delivery-integrity M2): the
- * strategy producer commits the AlertEvents and then best-effort enqueues the
- * group fanout job — if the enqueue fails (Redis unavailable), the events stay
- * PENDING forever with no delivery rows. This sweep finds exactly those
- * stranded events (PENDING + older than the staleness threshold + NO
- * per-channel delivery rows at all), re-derives the (securityId, effectiveTime)
- * groups in memory from their signals (V2: grouping is never persisted), and
- * re-enqueues one group fanout per group. The group-scoped deterministic fanout
- * job id collapses duplicate sweeps onto one job.
- *
- * Deliberately a process timer (@nestjs/schedule), NOT a BullMQ repeatable
- * job: the sweep must keep running while Redis is down (it reads MySQL, a
- * different failure domain) so the event is picked up on the first pass after
- * Redis recovers.
+ * Outbox-style recovery relay (remediate-alert-delivery-integrity M2 + S3-C hardening):
+ * 1. Pass 1 finds stranded PENDING events older than the staleness threshold with ZERO
+ *    per-channel delivery rows (via SQL LEFT JOIN so they are never starved behind >100
+ *    in-flight rows);
+ * 2. Pass 2 (when the delivery repository is injected) scans stale PENDING events that
+ *    already have partial or stalled delivery rows (missing channel rows, rows stuck in
+ *    PENDING/FAILED after crash, or all-SENT rows whose parent reconcile was interrupted):
+ *    - Already-SENT channels are NEVER re-dispatched (AlertFanoutService skips terminal rows);
+ *    - Events whose channels are all SENT directly converge to DELIVERED with 0 HTTP calls;
+ *    - Events with any DEAD_LETTERED channel directly converge to FAILED;
+ *    - Events with missing or non-terminal (PENDING/FAILED) channels re-enter sweep fanout.
  */
 @Injectable()
 export class PendingAlertDeliverySweepService {
@@ -70,6 +74,12 @@ export class PendingAlertDeliverySweepService {
     @Optional()
     @Inject(NOTIFICATION_CLOCK)
     private readonly clock: NotificationClock = SYSTEM_NOTIFICATION_CLOCK,
+    @Optional()
+    @InjectRepository(StrategyAlertDelivery)
+    private readonly deliveries?: Repository<StrategyAlertDelivery>,
+    @Optional()
+    @Inject(CHANNEL_ADAPTERS)
+    private readonly adapters?: readonly ChannelAdapter[],
   ) {}
 
   @Interval(PENDING_SWEEP_INTERVAL_MS)
@@ -77,11 +87,19 @@ export class PendingAlertDeliverySweepService {
     if (this.running) return; // @Interval does not await async runs
     this.running = true;
     try {
-      const candidates = await this.findStranded();
-      const recovered = await this.enqueueGrouped(candidates);
+      const stranded = await this.findStranded();
+      const { toReenqueue, convergedCount } =
+        await this.collectPartialOrStalledRecovery(stranded);
+      const enqueuedCount = await this.enqueueGrouped([
+        ...stranded,
+        ...toReenqueue,
+      ]);
+      const recovered = enqueuedCount + convergedCount;
       this.recoveredTotal += recovered;
       if (recovered > 0) {
-        this.logger.log(`sweep pass recovered ${recovered} stranded event(s)`);
+        this.logger.log(
+          `sweep pass recovered ${recovered} event(s) (enqueued=${enqueuedCount}, converged=${convergedCount})`,
+        );
       }
     } catch (error) {
       this.logger.error(`sweep pass failed: ${toErrorMessage(error)}`);
@@ -93,6 +111,95 @@ export class PendingAlertDeliverySweepService {
   /** Process-local recovered count for the sweep metric. */
   getRecoveredTotal(): number {
     return this.recoveredTotal;
+  }
+
+  private async collectPartialOrStalledRecovery(
+    alreadyStranded: readonly StrategyAlertEvent[],
+  ): Promise<{
+    readonly toReenqueue: StrategyAlertEvent[];
+    readonly convergedCount: number;
+  }> {
+    if (!this.deliveries) {
+      return { toReenqueue: [], convergedCount: 0 };
+    }
+
+    const stalePending = await this.findStalePendingEvents();
+    const strandedIds = new Set(alreadyStranded.map((event) => event.id));
+    const candidates = stalePending.filter(
+      (event) => !strandedIds.has(event.id),
+    );
+    if (candidates.length === 0) {
+      return { toReenqueue: [], convergedCount: 0 };
+    }
+
+    const deliveryRows = await this.deliveries.find({
+      where: {
+        strategyAlertEventId: In(candidates.map((event) => event.id)),
+      },
+    });
+    const rowsByEventId = new Map<number, StrategyAlertDelivery[]>();
+    for (const row of deliveryRows) {
+      let list = rowsByEventId.get(row.strategyAlertEventId);
+      if (!list) {
+        list = [];
+        rowsByEventId.set(row.strategyAlertEventId, list);
+      }
+      list.push(row);
+    }
+
+    const expectedChannels = (this.adapters ?? [])
+      .filter(
+        (adapter) =>
+          !adapter.supportsSeverity ||
+          adapter.supportsSeverity(SWEEP_ALERT_SEVERITY),
+      )
+      .map((adapter) => adapter.channel);
+
+    const toReenqueue: StrategyAlertEvent[] = [];
+    let convergedCount = 0;
+
+    for (const event of candidates) {
+      const rows = rowsByEventId.get(event.id) ?? [];
+      if (rows.length === 0) {
+        toReenqueue.push(event);
+        continue;
+      }
+
+      const anyDeadLetter = rows.some(
+        (row) => row.status === StrategyAlertDeliveryStatus.DEAD_LETTERED,
+      );
+      if (anyDeadLetter) {
+        await this.alertEvents.update(event.id, {
+          status: StrategyAlertStatus.FAILED,
+        });
+        convergedCount += 1;
+        continue;
+      }
+
+      const presentChannels = new Set(rows.map((row) => row.channel));
+      const hasMissingChannel = expectedChannels.some(
+        (channel) => !presentChannels.has(channel),
+      );
+      const hasNonTerminalRow = rows.some(
+        (row) =>
+          row.status !== StrategyAlertDeliveryStatus.SENT &&
+          row.status !== StrategyAlertDeliveryStatus.DEAD_LETTERED,
+      );
+
+      if (hasMissingChannel || hasNonTerminalRow) {
+        toReenqueue.push(event);
+        continue;
+      }
+
+      // 全部预期渠道均已 SENT 但父事件仍停留在 PENDING（如写 sent 后、reconcile 前崩溃）：
+      // 直接收敛父事件为 DELIVERED，0 次重新入队，0 次外部 HTTP 发送。
+      await this.alertEvents.update(event.id, {
+        status: StrategyAlertStatus.DELIVERED,
+      });
+      convergedCount += 1;
+    }
+
+    return { toReenqueue, convergedCount };
   }
 
   private async enqueueGrouped(
@@ -158,6 +265,19 @@ export class PendingAlertDeliverySweepService {
       .where(FILTER_PENDING_STATUS, { status: StrategyAlertStatus.PENDING })
       .andWhere(FILTER_STALE_CREATED_AT, { cutoff })
       .andWhere(FILTER_MISSING_DELIVERY)
+      .orderBy(ORDER_BY_EVENT_ID, 'ASC')
+      .limit(PENDING_SWEEP_MAX_PER_PASS)
+      .getMany();
+  }
+
+  private async findStalePendingEvents(): Promise<StrategyAlertEvent[]> {
+    const cutoff = new Date(
+      this.clock.now().getTime() - PENDING_SWEEP_STALENESS_MS,
+    );
+    return await this.alertEvents
+      .createQueryBuilder(ALERT_EVENT_ALIAS)
+      .where(FILTER_PENDING_STATUS, { status: StrategyAlertStatus.PENDING })
+      .andWhere(FILTER_STALE_CREATED_AT, { cutoff })
       .orderBy(ORDER_BY_EVENT_ID, 'ASC')
       .limit(PENDING_SWEEP_MAX_PER_PASS)
       .getMany();

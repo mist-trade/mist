@@ -1,0 +1,220 @@
+import {
+  PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+  PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+  PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+  PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+  PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+  PORTFOLIO_ALERT_CONTRACT_VERSION,
+  type PortfolioAlertPayloadV1,
+} from '@app/contracts';
+import {
+  PORTFOLIO_BARK_GROUP_RISK,
+  PORTFOLIO_BARK_GROUP_TRADE,
+  PORTFOLIO_BARK_LEVEL_TIME_SENSITIVE,
+  PORTFOLIO_LABEL_BUY_FILL,
+  PORTFOLIO_LABEL_BUY_INTENT,
+  PORTFOLIO_LABEL_RISK_EXIT,
+  PORTFOLIO_LABEL_SELL_FILL,
+  PORTFOLIO_LABEL_SELL_INTENT,
+  renderPortfolioBarkMessage,
+  renderPortfolioFeishuMessage,
+} from './portfolio-alert-renderer';
+
+describe('portfolio-alert-renderer (Feishu & Bark)', () => {
+  it('renders BUY_INTENT and SELL_INTENT with labels, direction, reference price, weight, and account snapshot', () => {
+    const buyPayload: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+      securityCode: '600519.SH',
+      period: 30,
+      tickKind: 'BAR_CLOSE_30M',
+      effectiveTime: '2026-08-04T02:00:00.000Z',
+      tradingDay: '2026-08-04',
+      strategyId: 'def-101-v1-p30',
+      intent: {
+        side: 'BUY',
+        targetWeight: 1,
+        referencePrice: 10.2,
+        reason: 'rule_buy_matched',
+        originPluginId: 'plugin.legacy.rule-dsl',
+      },
+      accountSnapshot: {
+        totalPhysicalCashLi: '200000000',
+        positionShares: 0,
+        totalNavLi: '200000000',
+        tradingDay: '2026-08-04',
+      },
+    };
+
+    const feishu = renderPortfolioFeishuMessage([
+      {
+        payload: buyPayload,
+        securityName: 'TestEquity',
+        strategyName: 'PortfolioStrat',
+      },
+    ]);
+    expect(feishu.isRiskPriority).toBe(false);
+    expect(feishu.group).toBe(PORTFOLIO_BARK_GROUP_TRADE);
+    expect(feishu.text).toContain(PORTFOLIO_LABEL_BUY_INTENT);
+    expect(feishu.text).toContain('600519.SH TestEquity');
+    expect(feishu.text).toContain('30m');
+    expect(feishu.text).toContain('买入');
+    expect(feishu.text).toContain('参考价 10.20');
+    expect(feishu.text).toContain('目标仓位 100.0%');
+    expect(feishu.text).toContain('可用现金 ¥200,000');
+
+    const bark = renderPortfolioBarkMessage([
+      { payload: buyPayload, securityName: 'TestEquity' },
+    ]);
+    expect(bark.title).toContain(PORTFOLIO_LABEL_BUY_INTENT);
+    expect(bark.title).toContain('600519.SH');
+    expect(bark.group).toBe(PORTFOLIO_BARK_GROUP_TRADE);
+    expect(bark.level).toBe(PORTFOLIO_BARK_LEVEL_TIME_SENSITIVE);
+    expect(bark.text.split('\n').length).toBeLessThanOrEqual(4);
+    expect(bark.text).toContain('买入意图');
+
+    const sellIntentPayload: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+      securityCode: '600519.SH',
+      period: 1440,
+      tickKind: 'MARKET_CLOSE_1500',
+      effectiveTime: '2026-08-05T07:01:00.000Z',
+      tradingDay: '2026-08-05',
+      strategyId: 'def-101-v1-p1440',
+      intent: {
+        side: 'SELL',
+        targetWeight: 0,
+        referencePrice: 9.8,
+        reason: 'rule_sell_matched',
+      },
+    };
+    const sellFeishu = renderPortfolioFeishuMessage([
+      { payload: sellIntentPayload },
+    ]);
+    expect(sellFeishu.text).toContain(PORTFOLIO_LABEL_SELL_INTENT);
+    expect(sellFeishu.text).toContain('2026-08-05（日线收盘）');
+    expect(sellFeishu.text).toContain('卖出');
+  });
+
+  it('renders BUY_FILL and deferred SELL_FILL with exact integer-li prices, quantities, fees, net amounts, and cash', () => {
+    const buyFill: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+      securityCode: '600519.SH',
+      period: 5,
+      tickKind: 'BAR_CLOSE_5M',
+      effectiveTime: '2026-08-04T02:05:00.000Z',
+      tradingDay: '2026-08-04',
+      strategyId: 'def-101-v1-p30',
+      fill: {
+        side: 'BUY',
+        quantity: 19_400,
+        priceLi: '10255',
+        grossAmountLi: '198947000',
+        feesLi: '59684',
+        netAmountLi: '-199006684',
+        fillTime: '2026-08-04T02:05:00.000Z',
+        originReason: 'rule_buy_matched',
+      },
+      accountSnapshot: {
+        totalPhysicalCashLi: '993316',
+        positionShares: 19_400,
+        totalNavLi: '199940316',
+        tradingDay: '2026-08-04',
+      },
+    };
+
+    const feishuBuy = renderPortfolioFeishuMessage([{ payload: buyFill }]);
+    expect(feishuBuy.text).toContain(PORTFOLIO_LABEL_BUY_FILL);
+    expect(feishuBuy.text).toContain('买入 19,400股 @ 10.255');
+    expect(feishuBuy.text).toContain('手续费 ¥59.684');
+    expect(feishuBuy.text).toContain('净额 ¥-199,006.684');
+    expect(feishuBuy.text).toContain('持仓 19,400股');
+
+    const deferredSellFill: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+      securityCode: '600000.SH',
+      period: 5,
+      tickKind: 'BAR_CLOSE_5M',
+      effectiveTime: '2026-08-06T01:35:00.000Z',
+      tradingDay: '2026-08-06',
+      strategyId: 'def-104-v1-p5',
+      fill: {
+        side: 'SELL',
+        quantity: 18_000,
+        priceLi: '9295',
+        grossAmountLi: '167310000',
+        feesLi: '217503',
+        netAmountLi: '167092497',
+        fillTime: '2026-08-06T01:35:00.000Z',
+        deferred: true,
+        originReason: 'rule_sell_matched',
+      },
+      accountSnapshot: {
+        totalPhysicalCashLi: '250000000',
+        positionShares: 0,
+        totalNavLi: '250000000',
+        tradingDay: '2026-08-06',
+      },
+    };
+    const feishuSell = renderPortfolioFeishuMessage([
+      { payload: deferredSellFill },
+    ]);
+    expect(feishuSell.text).toContain(PORTFOLIO_LABEL_SELL_FILL);
+    expect(feishuSell.text).toContain('（顺延成交）');
+    expect(feishuSell.text).toContain('卖出 18,000股 @ 9.295');
+
+    const barkSell = renderPortfolioBarkMessage([
+      { payload: deferredSellFill },
+    ]);
+    expect(barkSell.title).toContain(PORTFOLIO_LABEL_SELL_FILL);
+    expect(barkSell.text).toContain('[顺延]');
+    expect(barkSell.text).toContain('卖出成交 18000股 @9.295');
+    expect(barkSell.group).toBe(PORTFOLIO_BARK_GROUP_TRADE);
+  });
+
+  it('renders RISK_EXIT with exitKind, reason, lockoutReason, and Bark timeSensitive + mist-risk priority', () => {
+    const riskExit: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+      securityCode: '600519.SH',
+      period: 5,
+      tickKind: 'BAR_CLOSE_5M',
+      effectiveTime: '2026-08-05T02:05:00.000Z',
+      tradingDay: '2026-08-05',
+      strategyId: 'def-101-v1-p30',
+      riskExit: {
+        exitKind: 'external_virtual_exit',
+        reason: 'INTRADAY_5M_TRAILING_STOP',
+        urgentRiskCut: true,
+        triggerPrice: 10.5,
+        lockoutReason: 'same_day_exit_lockout',
+      },
+      accountSnapshot: {
+        totalPhysicalCashLi: '993316',
+        positionShares: 19_400,
+        totalNavLi: '204693316',
+        tradingDay: '2026-08-05',
+      },
+    };
+
+    const feishu = renderPortfolioFeishuMessage([{ payload: riskExit }]);
+    expect(feishu.isRiskPriority).toBe(true);
+    expect(feishu.text).toContain(PORTFOLIO_LABEL_RISK_EXIT);
+    expect(feishu.text).toContain('紧急风控减仓');
+    expect(feishu.text).toContain('出场类型 external_virtual_exit');
+    expect(feishu.text).toContain('原因 INTRADAY_5M_TRAILING_STOP');
+    expect(feishu.text).toContain('触发价 10.50');
+    expect(feishu.text).toContain('冷却锁 same_day_exit_lockout');
+
+    const bark = renderPortfolioBarkMessage([{ payload: riskExit }]);
+    expect(bark.isRiskPriority).toBe(true);
+    expect(bark.title).toContain(PORTFOLIO_LABEL_RISK_EXIT);
+    expect(bark.level).toBe(PORTFOLIO_BARK_LEVEL_TIME_SENSITIVE);
+    expect(bark.group).toBe(PORTFOLIO_BARK_GROUP_RISK);
+    expect(bark.text).toContain('INTRADAY_5M_TRAILING_STOP');
+    expect(bark.text).toContain('same_day_exit_lockout');
+  });
+});
