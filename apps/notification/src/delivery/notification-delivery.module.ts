@@ -24,12 +24,20 @@ import {
 import { BarkChannelAdapter } from '../channels/bark.channel-adapter';
 import { CHANNEL_ADAPTERS } from '../channels/channel-adapter.port';
 import { FeishuChannelAdapter } from '../channels/feishu.channel-adapter';
+import {
+  DEFAULT_NOTIFICATION_HTTP_TRANSPORT,
+  NOTIFICATION_HTTP_TRANSPORT,
+} from '../channels/notification-http-transport';
 import { QqChannelAdapter } from '../channels/qq.channel-adapter';
 import { WeComChannelAdapter } from '../channels/wechat.channel-adapter';
 import { AlertChannelDeliveryService } from './alert-channel-delivery.service';
 import { AlertDeliveryQueueService } from './alert-delivery-queue.service';
 import { AlertFanoutService } from './alert-fanout.service';
 import { AlertReplayService } from './alert-replay.service';
+import {
+  NOTIFICATION_CLOCK,
+  SYSTEM_NOTIFICATION_CLOCK,
+} from './notification-clock';
 import { NotificationDeliveryCounters } from './notification-delivery-counters';
 import { NotificationMetricsBootstrap } from './notification-metrics-bootstrap';
 import { PendingAlertDeliverySweepService } from './pending-alert-delivery-sweep.service';
@@ -74,6 +82,14 @@ import { StrategyAlertDeliveryWorker } from './strategy-alert-delivery.worker';
     VirtualFillLogService,
     tradingEngineProvider,
     seedCapitalProvider,
+    {
+      provide: NOTIFICATION_HTTP_TRANSPORT,
+      useValue: DEFAULT_NOTIFICATION_HTTP_TRANSPORT,
+    },
+    {
+      provide: NOTIFICATION_CLOCK,
+      useValue: SYSTEM_NOTIFICATION_CLOCK,
+    },
     QqChannelAdapter,
     WeComChannelAdapter,
     FeishuChannelAdapter,

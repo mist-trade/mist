@@ -31,6 +31,8 @@ import { MultiAssetBroker } from '../broker/multi-asset-broker';
 import type {
   EngineTickKind,
   PortfolioLedgerSnapshot,
+  PortfolioOptimizer,
+  PortfolioRebalancer,
   PositionExitPlugin,
   RiskLockoutRule,
   SecurityCode,
@@ -93,6 +95,10 @@ export interface StrategyPanelPlanConfig {
   readonly definitionId?: number;
   readonly versionId?: number;
   readonly wrapExternalEntryAnchors?: (plugin: FactorPlugin) => FactorPlugin;
+  /** 可选多标的策略池（缺省退回 `[securityCode]`，保持 100% 向后兼容）。 */
+  readonly universeCodes?: readonly SecurityCode[];
+  /** 可选组合优化器（缺省使用 `PassThroughEventOptimizer`）。 */
+  readonly optimizer?: PortfolioOptimizer;
 }
 
 export interface StrategyPanelRunInput {
@@ -113,6 +119,8 @@ export interface StrategyPanelRunInput {
   readonly securityMetadata?: Readonly<Record<string, BrokerSecurityMetadata>>;
   readonly enableExternalContext?: boolean;
   readonly contextEvaluators?: readonly ContextBlackboardEvaluator[];
+  /** 可选自定义调仓分配器（缺省使用 `AllInSingleAssetSizer`，用于与实时宿主 `PriorityCappedAllocator` 0 厘对账）。 */
+  readonly rebalancer?: PortfolioRebalancer;
   readonly onProgress?: (processedTicks: number) => void | Promise<void>;
 }
 
@@ -170,6 +178,14 @@ interface TimelineBarEvent {
   readonly isEvaluationTick: boolean;
   readonly tickKind?: EngineTickKind;
   readonly targetSecurityCode?: SecurityCode;
+}
+
+function resolvePlanUniverseCodes(
+  plan: StrategyPanelPlanConfig,
+): readonly SecurityCode[] {
+  return plan.universeCodes && plan.universeCodes.length > 0
+    ? plan.universeCodes
+    : [plan.securityCode];
 }
 
 function findMatchingSeriesEntries(
@@ -410,6 +426,7 @@ export async function runDecisionFlowPortfolioBacktest(
     securityMetadata,
     enableExternalContext = true,
     contextEvaluators,
+    rebalancer,
     onProgress,
   } = input;
 
@@ -425,33 +442,41 @@ export async function runDecisionFlowPortfolioBacktest(
 
   // 1. 构建每 (securityCode, period) 统一滑窗与最大预算（复用共享 BoundedSeriesWindowStore）
   const windowStore = new BoundedSeriesWindowStore();
-  const evalPeriodByCode = new Map<SecurityCode, number>();
+  const evalPeriodsByCode = new Map<SecurityCode, Set<number>>();
   const survPeriodsByCode = new Map<SecurityCode, Set<number>>();
 
   for (const plan of plans) {
-    evalPeriodByCode.set(plan.securityCode, plan.evaluationPeriod);
+    const planCodes = resolvePlanUniverseCodes(plan);
     const planBudgets = computePeriodBudgetsForPlan(plan);
-    for (const [period, budget] of planBudgets) {
-      windowStore.registerWindow({
-        securityCode: plan.securityCode,
-        period,
-        budget,
-      });
-    }
-
-    const survSet =
-      survPeriodsByCode.get(plan.securityCode) ?? new Set<number>();
-    for (const sp of plan.surveillancePeriods ?? []) {
-      if (Number.isSafeInteger(sp) && sp > 0 && sp !== plan.evaluationPeriod) {
-        survSet.add(sp);
+    for (const code of planCodes) {
+      const evalSet = evalPeriodsByCode.get(code) ?? new Set<number>();
+      evalSet.add(plan.evaluationPeriod);
+      evalPeriodsByCode.set(code, evalSet);
+      for (const [period, budget] of planBudgets) {
         windowStore.registerWindow({
-          securityCode: plan.securityCode,
-          period: sp,
-          budget: DEFAULT_SERIES_WINDOW_BUDGET,
+          securityCode: code,
+          period,
+          budget,
         });
       }
+
+      const survSet = survPeriodsByCode.get(code) ?? new Set<number>();
+      for (const sp of plan.surveillancePeriods ?? []) {
+        if (
+          Number.isSafeInteger(sp) &&
+          sp > 0 &&
+          sp !== plan.evaluationPeriod
+        ) {
+          survSet.add(sp);
+          windowStore.registerWindow({
+            securityCode: code,
+            period: sp,
+            budget: DEFAULT_SERIES_WINDOW_BUDGET,
+          });
+        }
+      }
+      survPeriodsByCode.set(code, survSet);
     }
-    survPeriodsByCode.set(plan.securityCode, survSet);
 
     for (const extReq of plan.externalContextRequirements ?? []) {
       windowStore.registerWindow({
@@ -464,7 +489,7 @@ export async function runDecisionFlowPortfolioBacktest(
   }
 
   // 默认 [0] 背景板同样需要标的自有日线 (DAILY_PERIOD_MINUTES)
-  for (const code of evalPeriodByCode.keys()) {
+  for (const code of evalPeriodsByCode.keys()) {
     if (!windowStore.hasWindow(code, DAILY_PERIOD_MINUTES)) {
       const dailyCandidate = findMatchingSeriesEntries(
         barsBySecurityAndPeriod,
@@ -597,9 +622,9 @@ export async function runDecisionFlowPortfolioBacktest(
     registeredStrategies.push({
       strategyId: plan.strategyId,
       schedule,
-      universeCodes: [plan.securityCode],
+      universeCodes: [...resolvePlanUniverseCodes(plan)],
       timeSeriesPlugins: [{ plugin: alphaPlugin }],
-      optimizer: new PassThroughEventOptimizer(),
+      optimizer: plan.optimizer ?? new PassThroughEventOptimizer(),
       ...(exitPlugins.length > 0
         ? { exitPlugins, exitLockoutRule: lockoutRule }
         : {}),
@@ -611,7 +636,9 @@ export async function runDecisionFlowPortfolioBacktest(
   // 3. 收集全部时间线事件并复用同源比较器排序
   const allEvents: TimelineBarEvent[] = [];
   const emittedEventKeys = new Set<string>();
-  const targetCodes = new Set(plans.map((p) => p.securityCode));
+  const targetCodes = new Set(
+    plans.flatMap((p) => [...resolvePlanUniverseCodes(p)]),
+  );
 
   for (const winSpec of windowStore.getRegisteredSpecs()) {
     const rawBars = findMatchingSeriesEntries(
@@ -620,10 +647,10 @@ export async function runDecisionFlowPortfolioBacktest(
       winSpec.period,
     );
     const isTarget = targetCodes.has(winSpec.securityCode);
-    const evalPeriod = isTarget
-      ? evalPeriodByCode.get(winSpec.securityCode)
-      : undefined;
-    const isEvaluationTick = isTarget && evalPeriod === winSpec.period;
+    const isEvaluationTick =
+      isTarget &&
+      (evalPeriodsByCode.get(winSpec.securityCode)?.has(winSpec.period) ??
+        false);
     const isSurvTick =
       isTarget &&
       !isEvaluationTick &&
@@ -680,7 +707,8 @@ export async function runDecisionFlowPortfolioBacktest(
     if (ev.targetSecurityCode !== undefined) {
       if (
         (ev.period === DAILY_PERIOD_MINUTES ||
-          ev.period === evalPeriodByCode.get(ev.targetSecurityCode)) &&
+          (evalPeriodsByCode.get(ev.targetSecurityCode)?.has(ev.period) ??
+            false)) &&
         ev.bar.isSuspended !== true &&
         Number.isFinite(ev.bar.close) &&
         ev.bar.close > 0
@@ -688,7 +716,9 @@ export async function runDecisionFlowPortfolioBacktest(
         fallbackPreCloseByCode.set(ev.targetSecurityCode, ev.bar.close);
       }
       for (const plan of plans) {
-        if (plan.securityCode !== ev.targetSecurityCode) continue;
+        if (!resolvePlanUniverseCodes(plan).includes(ev.targetSecurityCode)) {
+          continue;
+        }
         const planCoreBudgets = coreBudgetsByStrategy.get(plan.strategyId);
         if (planCoreBudgets?.has(ev.period)) {
           const periodCounts = perPeriodPrewarmCountByStrategy.get(
@@ -705,7 +735,7 @@ export async function runDecisionFlowPortfolioBacktest(
             .get(plan.strategyId)
             ?.onPrewarmBar(
               plan.strategyId,
-              plan.securityCode,
+              ev.targetSecurityCode,
               ev.bar,
               ev.period,
             );
@@ -719,23 +749,22 @@ export async function runDecisionFlowPortfolioBacktest(
   for (const plan of plans) {
     const preCount = prewarmCountByStrategy.get(plan.strategyId) ?? 0;
     if (preCount <= 0) continue;
-    const series = windowStore.readSeries(
-      plan.securityCode,
-      plan.evaluationPeriod,
-    );
-    const lastBar = series[series.length - 1]?.rawBar;
-    if (!lastBar) continue;
     const alphaPlugin = alphaPluginByStrategy.get(plan.strategyId)!;
-    const effectiveTime = availabilityKey({
-      period: plan.evaluationPeriod,
-      timestamp: lastBar.timestamp,
-    });
-    await alphaPlugin.evaluateSilent({
-      securityCode: plan.securityCode,
-      timestamp: effectiveTime,
-      period: plan.evaluationPeriod,
-      attributes: prewarmAttributes,
-    });
+    for (const code of resolvePlanUniverseCodes(plan)) {
+      const series = windowStore.readSeries(code, plan.evaluationPeriod);
+      const lastBar = series[series.length - 1]?.rawBar;
+      if (!lastBar) continue;
+      const effectiveTime = availabilityKey({
+        period: plan.evaluationPeriod,
+        timestamp: lastBar.timestamp,
+      });
+      await alphaPlugin.evaluateSilent({
+        securityCode: code,
+        timestamp: effectiveTime,
+        period: plan.evaluationPeriod,
+        attributes: prewarmAttributes,
+      });
+    }
   }
 
   // 5. 构建 PortfolioEngine 实例
@@ -810,13 +839,15 @@ export async function runDecisionFlowPortfolioBacktest(
     lockoutRegistry: new InMemoryRiskLockoutRegistry(),
     arbiter,
     exitStateStore: new InMemoryExitStateStore(),
-    rebalancer: new AllInSingleAssetSizer({
-      bufferRatio: cashAllocationRatio,
-      lotSize,
-      allowFractionalShares,
-      macroRegime,
-      allowPyramiding: false,
-    }),
+    rebalancer:
+      rebalancer ??
+      new AllInSingleAssetSizer({
+        bufferRatio: cashAllocationRatio,
+        lotSize,
+        allowFractionalShares,
+        macroRegime,
+        allowPyramiding: false,
+      }),
     broker,
     executionMode: brokerExecMode,
   });
@@ -855,7 +886,9 @@ export async function runDecisionFlowPortfolioBacktest(
           tsList.push(item.effectiveMs);
           evalTimestampsByCode.set(item.targetSecurityCode, tsList);
           for (const plan of plans) {
-            if (plan.securityCode === item.targetSecurityCode) {
+            if (
+              resolvePlanUniverseCodes(plan).includes(item.targetSecurityCode)
+            ) {
               publicCountByStrategy.set(
                 plan.strategyId,
                 (publicCountByStrategy.get(plan.strategyId) ?? 0) + 1,

@@ -308,4 +308,31 @@ describe('FeishuChannelAdapter', () => {
       );
     });
   });
+
+  it('uses injected NotificationHttpTransport without touching global fetch', async () => {
+    const globalFetchSpy = jest.fn() as FetchMock;
+    global.fetch = globalFetchSpy as unknown as typeof fetch;
+    const transportFetch = jest
+      .fn()
+      .mockResolvedValue(jsonResponse({ StatusCode: 0 }));
+    const adapter = new FeishuChannelAdapter(
+      configStub({
+        FEISHU_TRADE_WEBHOOK_URL: 'https://open.feishu.cn/hook/injected',
+      }),
+      'NOTIFICATION_FEISHU_WEBHOOK',
+      'NOTIFICATION_FEISHU_SECRET',
+      null,
+      { fetch: transportFetch },
+    );
+
+    const res = await adapter.send({ text: 'injected transport test' });
+
+    expect(res).toEqual({ status: 'sent' });
+    expect(transportFetch).toHaveBeenCalledTimes(1);
+    expect(transportFetch).toHaveBeenCalledWith(
+      'https://open.feishu.cn/hook/injected',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    expect(globalFetchSpy).not.toHaveBeenCalled();
+  });
 });

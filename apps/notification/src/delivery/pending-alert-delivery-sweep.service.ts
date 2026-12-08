@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
@@ -13,6 +13,11 @@ import { formatShanghaiDateString } from '@app/timezone';
 import { toErrorMessage } from '@app/utils';
 import type { AlertDeliveryGroupDescriptor } from '@app/contracts';
 import { AlertDeliveryQueueService } from './alert-delivery-queue.service';
+import {
+  NOTIFICATION_CLOCK,
+  SYSTEM_NOTIFICATION_CLOCK,
+  type NotificationClock,
+} from './notification-clock';
 
 /** Sweep cadence: one pass per minute. */
 export const PENDING_SWEEP_INTERVAL_MS = 60_000;
@@ -62,6 +67,9 @@ export class PendingAlertDeliverySweepService {
     @InjectRepository(StrategySignal)
     private readonly signals: Repository<StrategySignal>,
     private readonly queue: AlertDeliveryQueueService,
+    @Optional()
+    @Inject(NOTIFICATION_CLOCK)
+    private readonly clock: NotificationClock = SYSTEM_NOTIFICATION_CLOCK,
   ) {}
 
   @Interval(PENDING_SWEEP_INTERVAL_MS)
@@ -137,7 +145,9 @@ export class PendingAlertDeliverySweepService {
   }
 
   private async findStranded(): Promise<StrategyAlertEvent[]> {
-    const cutoff = new Date(Date.now() - PENDING_SWEEP_STALENESS_MS);
+    const cutoff = new Date(
+      this.clock.now().getTime() - PENDING_SWEEP_STALENESS_MS,
+    );
     return await this.alertEvents
       .createQueryBuilder(ALERT_EVENT_ALIAS)
       .leftJoin(

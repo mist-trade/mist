@@ -349,4 +349,31 @@ describe('BarkChannelAdapter', () => {
       error: 'Bark HTTP 500',
     });
   });
+
+  it('uses injected NotificationHttpTransport without touching global fetch', async () => {
+    const globalFetchSpy = jest.fn() as FetchMock;
+    global.fetch = globalFetchSpy as unknown as typeof fetch;
+    const transportFetch = jest
+      .fn()
+      .mockResolvedValue(jsonResponse({ code: 200, message: 'success' }));
+
+    const adapter = new BarkChannelAdapter(
+      configStub({
+        BARK_ENABLED: true,
+        BARK_SERVER_URL: 'https://bark.injected.test',
+        BARK_DEVICE_KEY: 'dk-injected',
+      }),
+      { fetch: transportFetch },
+    );
+
+    const res = await adapter.send({ text: 'injected bark push' });
+
+    expect(res).toEqual({ status: 'sent' });
+    expect(transportFetch).toHaveBeenCalledTimes(1);
+    expect(transportFetch).toHaveBeenCalledWith(
+      'https://bark.injected.test/push',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    expect(globalFetchSpy).not.toHaveBeenCalled();
+  });
 });

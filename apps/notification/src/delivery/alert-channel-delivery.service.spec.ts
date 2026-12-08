@@ -812,4 +812,56 @@ describe('AlertChannelDeliveryService (V2 grouped)', () => {
     );
     warnSpy.mockRestore();
   });
+
+  it('uses injected NotificationClock deterministically for queuedMs, httpMs, and sentAt', async () => {
+    const timestamps = [
+      new Date('2026-08-12T01:35:10.000Z'), // decideAndRender nowMs
+      new Date('2026-08-12T01:35:10.010Z'), // sendStartedAtMs
+      new Date('2026-08-12T01:35:10.065Z'), // after send -> httpMs = 55
+      new Date('2026-08-12T01:35:10.070Z'), // sentAt
+    ];
+    let idx = 0;
+    const clock = {
+      now: () => timestamps[Math.min(idx++, timestamps.length - 1)],
+    };
+    const clockedService = new AlertChannelDeliveryService(
+      alertEvents as any,
+      signals as any,
+      securities as any,
+      deliveries as any,
+      strategyDefinitions as any,
+      [adapter],
+      counters,
+      new NotificationTradingEngine({
+        enableSystemicCrunchSurveillance: false,
+      }),
+      1_000_000_000n,
+      fillLog as any,
+      clock,
+    );
+    primeGroup(
+      [delivery()],
+      [{ id: 1, strategySignalId: 5 }],
+      [makeSignal()],
+      [{ status: StrategyAlertDeliveryStatus.SENT }],
+    );
+    adapter.send.mockResolvedValue({ status: 'sent', providerMessageId: 'm1' });
+    const logSpy = jest.spyOn((clockedService as any).logger, 'log');
+
+    await clockedService.run(groupJob('wechat', [1]), 0, 5, {
+      enqueuedAtMs: new Date('2026-08-12T01:35:09.900Z').getTime(),
+    });
+
+    expect(deliveries.update).toHaveBeenCalledWith(
+      7,
+      expect.objectContaining({
+        status: StrategyAlertDeliveryStatus.SENT,
+        sentAt: new Date('2026-08-12T01:35:10.070Z'),
+      }),
+    );
+    expect(logSpy).toHaveBeenCalledWith(
+      expect.stringContaining('queuedMs=100 httpMs=55'),
+    );
+    logSpy.mockRestore();
+  });
 });

@@ -3,7 +3,10 @@ import { BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { RealtimeSubscriptionAssignment } from '@app/shared-data';
 import { Repository } from 'typeorm';
-import { RealtimeSecurityAllowlistService } from './realtime-security-allowlist.service';
+import {
+  MOCK_REALTIME_ALLOWLIST_MAX_PER_SOURCE,
+  RealtimeSecurityAllowlistService,
+} from './realtime-security-allowlist.service';
 
 function repositoryReturning(
   rows: Array<{ formatCode: string; securityId: number }>,
@@ -185,6 +188,74 @@ describe('RealtimeSecurityAllowlistService', () => {
     try {
       await expect(
         service.initialize(DataSource.QMT, 'QMT_REALTIME_ALLOWLIST'),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    } finally {
+      delete process.env.MIST_MOCK_MODE;
+    }
+  });
+
+  it('supports multi-symbol mock allowlists up to MOCK_REALTIME_ALLOWLIST_MAX_PER_SOURCE (e.g. 7 tradable + benchmark)', async () => {
+    const symbols = Array.from(
+      { length: MOCK_REALTIME_ALLOWLIST_MAX_PER_SOURCE },
+      (_, idx) => `60${String(idx).padStart(4, '0')}.SH`,
+    );
+    const { repository } = repositoryReturning([]);
+    const service = new RealtimeSecurityAllowlistService(
+      new ConfigService({
+        QMT_REALTIME_ALLOWLIST: symbols.join(','),
+        TDX_REALTIME_ALLOWLIST: symbols.slice(0, 8).join(','),
+      }),
+      repository,
+    );
+    process.env.MIST_MOCK_MODE = 'true';
+    try {
+      await service.initialize(DataSource.QMT, 'QMT_REALTIME_ALLOWLIST');
+      await service.initialize(DataSource.TDX, 'TDX_REALTIME_ALLOWLIST');
+
+      expect(service.assignedCountFor(DataSource.QMT)).toBe(
+        MOCK_REALTIME_ALLOWLIST_MAX_PER_SOURCE,
+      );
+      expect(service.assignedCountFor(DataSource.TDX)).toBe(8);
+      expect(service.resolve(DataSource.TDX, symbols[7])).toEqual({
+        formatCode: symbols[7],
+        securityId: 8,
+      });
+      expect(
+        service.resolve(
+          DataSource.QMT,
+          symbols[MOCK_REALTIME_ALLOWLIST_MAX_PER_SOURCE - 1],
+        ),
+      ).toEqual({
+        formatCode: symbols[MOCK_REALTIME_ALLOWLIST_MAX_PER_SOURCE - 1],
+        securityId: 100 + MOCK_REALTIME_ALLOWLIST_MAX_PER_SOURCE,
+      });
+    } finally {
+      delete process.env.MIST_MOCK_MODE;
+    }
+  });
+
+  it('rejects mock allowlists exceeding MOCK_REALTIME_ALLOWLIST_MAX_PER_SOURCE and invalid formatCodes', async () => {
+    const tooMany = Array.from(
+      { length: MOCK_REALTIME_ALLOWLIST_MAX_PER_SOURCE + 1 },
+      (_, idx) => `60${String(idx).padStart(4, '0')}.SH`,
+    );
+    process.env.MIST_MOCK_MODE = 'true';
+    try {
+      const { repository } = repositoryReturning([]);
+      const overCapService = new RealtimeSecurityAllowlistService(
+        new ConfigService({ QMT_REALTIME_ALLOWLIST: tooMany.join(',') }),
+        repository,
+      );
+      await expect(
+        overCapService.initialize(DataSource.QMT, 'QMT_REALTIME_ALLOWLIST'),
+      ).rejects.toThrow(`maximum is ${MOCK_REALTIME_ALLOWLIST_MAX_PER_SOURCE}`);
+
+      const badFormatService = new RealtimeSecurityAllowlistService(
+        new ConfigService({ TDX_REALTIME_ALLOWLIST: '600519.SH,INVALID CODE' }),
+        repository,
+      );
+      await expect(
+        badFormatService.initialize(DataSource.TDX, 'TDX_REALTIME_ALLOWLIST'),
       ).rejects.toBeInstanceOf(BadRequestException);
     } finally {
       delete process.env.MIST_MOCK_MODE;

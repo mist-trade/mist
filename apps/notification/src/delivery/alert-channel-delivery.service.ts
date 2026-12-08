@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import {
@@ -54,6 +54,11 @@ import {
   type DeliveryLatencyDiagnostics,
   type DeliveryTimingContext,
 } from './delivery-diagnostics';
+import {
+  NOTIFICATION_CLOCK,
+  SYSTEM_NOTIFICATION_CLOCK,
+  type NotificationClock,
+} from './notification-clock';
 import { NotificationDeliveryCounters } from './notification-delivery-counters';
 
 const MAX_LAST_ERROR = 1024;
@@ -92,6 +97,9 @@ export class AlertChannelDeliveryService {
     @Inject(NOTIFICATION_VIRTUAL_SEED_CAPITAL_LI)
     private readonly seedCapitalLi: bigint,
     private readonly fillLog: VirtualFillLogService,
+    @Optional()
+    @Inject(NOTIFICATION_CLOCK)
+    private readonly clock: NotificationClock = SYSTEM_NOTIFICATION_CLOCK,
   ) {}
 
   async run(
@@ -183,7 +191,7 @@ export class AlertChannelDeliveryService {
       }
 
       const prepared = await this.decideAndRender(job.group, items, timing);
-      const sendStartedAtMs = Date.now();
+      const sendStartedAtMs = this.clock.now().getTime();
       let result: ChannelSendResult;
       try {
         result = await adapter.send({ text: prepared.message });
@@ -193,7 +201,7 @@ export class AlertChannelDeliveryService {
           error: toErrorMessage(error),
         };
       }
-      const httpMs = Math.max(0, Date.now() - sendStartedAtMs);
+      const httpMs = Math.max(0, this.clock.now().getTime() - sendStartedAtMs);
       const diagLogFields = formatDiagnosticsLogFields({
         ...prepared.diagnostics,
         httpMs,
@@ -216,7 +224,7 @@ export class AlertChannelDeliveryService {
             status: StrategyAlertDeliveryStatus.SENT,
             attemptCount: row.attemptCount + 1,
             providerMessageId: result.providerMessageId ?? null,
-            sentAt: new Date(),
+            sentAt: this.clock.now(),
             lastError: null,
           });
           await this.reconcile(row.strategyAlertEventId);
@@ -360,6 +368,7 @@ export class AlertChannelDeliveryService {
       isDailyClose,
       signalAt,
       timing,
+      nowMs: this.clock.now().getTime(),
     });
 
     const manualText = buildTradingManual({

@@ -10,6 +10,11 @@ import type {
   ChannelSendResult,
   NotificationSeverity,
 } from './channel-adapter.port';
+import {
+  DEFAULT_NOTIFICATION_HTTP_TRANSPORT,
+  NOTIFICATION_HTTP_TRANSPORT,
+  type NotificationHttpTransport,
+} from './notification-http-transport';
 
 const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
 
@@ -49,6 +54,9 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     @Optional()
     @Inject(FEISHU_CLOCK)
     private readonly clock: FeishuClock | null = null,
+    @Optional()
+    @Inject(NOTIFICATION_HTTP_TRANSPORT)
+    private readonly httpTransport: NotificationHttpTransport | null = null,
   ) {}
 
   async send(message: ChannelMessage): Promise<ChannelSendResult> {
@@ -84,7 +92,9 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     }
 
     try {
-      const res = await fetch(webhook, {
+      const transport =
+        this.httpTransport ?? DEFAULT_NOTIFICATION_HTTP_TRANSPORT;
+      const res = await transport.fetch(webhook, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),

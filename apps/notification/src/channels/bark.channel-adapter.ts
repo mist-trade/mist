@@ -1,5 +1,5 @@
 import { createCipheriv } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NotificationChannel } from '@app/shared-data';
 import { toErrorMessage } from '@app/utils';
@@ -10,6 +10,11 @@ import type {
   ChannelSendResult,
   NotificationSeverity,
 } from './channel-adapter.port';
+import {
+  DEFAULT_NOTIFICATION_HTTP_TRANSPORT,
+  NOTIFICATION_HTTP_TRANSPORT,
+  type NotificationHttpTransport,
+} from './notification-http-transport';
 
 const DEFAULT_BARK_TIMEOUT_MS = 3_000;
 const DEFAULT_BARK_TITLE = 'Mist 交易通知';
@@ -64,7 +69,12 @@ function resolveGroup(message: ChannelMessage): string {
 export class BarkChannelAdapter implements ChannelAdapter {
   readonly channel = NotificationChannel.BARK;
 
-  constructor(private readonly config: ConfigService) {}
+  constructor(
+    private readonly config: ConfigService,
+    @Optional()
+    @Inject(NOTIFICATION_HTTP_TRANSPORT)
+    private readonly httpTransport: NotificationHttpTransport | null = null,
+  ) {}
 
   supportsSeverity(severity: NotificationSeverity): boolean {
     return severity === 'P0_URGENT' || severity === 'P1_PREVIEW';
@@ -160,7 +170,9 @@ export class BarkChannelAdapter implements ChannelAdapter {
     const endpoint = `${serverUrl.replace(/\/+$/, '')}/push`;
 
     try {
-      const res = await fetch(endpoint, {
+      const transport =
+        this.httpTransport ?? DEFAULT_NOTIFICATION_HTTP_TRANSPORT;
+      const res = await transport.fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),

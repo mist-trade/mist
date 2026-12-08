@@ -10,6 +10,16 @@ import {
 import { isMockMode } from '@app/config';
 import { Repository } from 'typeorm';
 
+/**
+ * Maximum number of symbols per source permitted in mock-mode env allowlists
+ * (`TDX_REALTIME_ALLOWLIST` / `QMT_REALTIME_ALLOWLIST`). Supports 7+ tradable
+ * symbols plus external macro benchmark indices while remaining strictly below
+ * the 100-id source offset boundary (TDX 1..N vs QMT 101..100+N).
+ */
+export const MOCK_REALTIME_ALLOWLIST_MAX_PER_SOURCE = 20;
+
+const MOCK_FORMAT_CODE_PATTERN = /^[A-Za-z0-9._-]+$/;
+
 export interface RealtimeAllowlistEntry {
   formatCode: string;
   securityId: number;
@@ -163,14 +173,21 @@ export class RealtimeSecurityAllowlistService {
       .split(',')
       .map((value) => value.trim())
       .filter(Boolean);
+    for (const formatCode of requested) {
+      if (!MOCK_FORMAT_CODE_PATTERN.test(formatCode)) {
+        throw new BadRequestException(
+          `${environmentName} contains invalid formatCode '${formatCode}'`,
+        );
+      }
+    }
     if (new Set(requested).size !== requested.length) {
       throw new BadRequestException(
         `${environmentName} contains duplicate formatCodes`,
       );
     }
-    if (requested.length > 5) {
+    if (requested.length > MOCK_REALTIME_ALLOWLIST_MAX_PER_SOURCE) {
       throw new BadRequestException(
-        `${environmentName} has ${requested.length} entries; maximum is 5`,
+        `${environmentName} has ${requested.length} entries; maximum is ${MOCK_REALTIME_ALLOWLIST_MAX_PER_SOURCE}`,
       );
     }
     return requested;

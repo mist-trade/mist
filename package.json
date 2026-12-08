@@ -152,7 +152,8 @@
       "!**/*.types.ts",
       "!**/*.enum.ts",
       "!**/*.constants.ts",
-      "!**/dto/index.ts"
+      "!**/dto/index.ts",
+      "!test/**"
     ],
     "coverageDirectory": "./coverage",
     "coverageReporters": [
@@ -175,7 +176,8 @@
     ],
     "roots": [
       "<rootDir>/apps/",
-      "<rootDir>/libs/"
+      "<rootDir>/libs/",
+      "<rootDir>/test/"
     ],
     "moduleNameMapper": {
       "^@app/config(|/.*)$": "<rootDir>/libs/config/src/$1",

@@ -188,4 +188,28 @@ describe('PendingAlertDeliverySweepService', () => {
 
     expect(queue.enqueueSweepFanout).toHaveBeenCalledTimes(1);
   });
+
+  it('derives staleness cutoff deterministically from injected NotificationClock', async () => {
+    const fixedNow = new Date('2026-10-15T02:10:00.000Z');
+    const qb = createQueryBuilder([]);
+    const alertEvents = {
+      createQueryBuilder: jest.fn().mockReturnValue(qb),
+    };
+    const signals = { find: jest.fn() };
+    const queue = {
+      enqueueSweepFanout: jest.fn().mockResolvedValue(undefined),
+    };
+    const service = new PendingAlertDeliverySweepService(
+      alertEvents as never,
+      signals as never,
+      queue as never,
+      { now: () => new Date(fixedNow.getTime()) },
+    );
+
+    await service.sweep();
+
+    expect(qb.andWhere).toHaveBeenCalledWith('e.createdAt <= :cutoff', {
+      cutoff: new Date(fixedNow.getTime() - PENDING_SWEEP_STALENESS_MS),
+    });
+  });
 });

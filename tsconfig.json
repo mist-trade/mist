@@ -107,6 +107,7 @@
   "include": [
     "apps/**/*",
     "libs/**/*",
-    "tools/**/*"
+    "tools/**/*",
+    "test/**/*"
   ]
 }
