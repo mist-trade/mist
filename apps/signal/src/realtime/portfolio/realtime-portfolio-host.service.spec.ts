@@ -1,0 +1,1665 @@
+import { ConfigService } from '@nestjs/config';
+import { Test } from '@nestjs/testing';
+import { resolveRealtimePortfolioMode, signalEnvSchema } from '@app/config';
+import {
+  CANDLE_FINALIZED_JOB_NAME,
+  closedCandleKey,
+  type CandleFinalizedTriggerV1,
+  type RealtimeClosedCandleRecordV1,
+} from '@app/contracts';
+import type { StrategyBar } from '@app/market-data';
+import type { ContextBlackboardEvaluator } from '@app/portfolio-engine';
+import {
+  DataSource,
+  K,
+  Period,
+  StrategySignalKind,
+  VirtualFillEventEntity,
+} from '@app/shared-data';
+import {
+  CanonicalPolicyLoader,
+  ExternalFactorPluginLoader,
+  LegacyStrategyCompiler,
+  liToYuan,
+} from '@app/strategy';
+import { HealthStateService } from '../../health/health-state.service';
+import type {
+  SignalRegistryDefinition,
+  SignalRegistrySnapshot,
+} from '../../signal-registry.types';
+import { SignalRuntimeMutex } from '../../signal-runtime-mutex.service';
+import { CandleFinalizedJobProcessor } from '../candle-finalized-job.processor';
+import { signalPortfolioProvidersForMode } from '../signal-realtime.module';
+import { SignalRealtimeStartupService } from '../signal-realtime-startup.service';
+import {
+  PortfolioHydrationService,
+  resolveActiveFromWindow,
+} from './portfolio-hydration.service';
+import { RealtimePortfolioHostService } from './realtime-portfolio-host.service';
+import type {
+  RealtimePortfolioDecisionOutput,
+  RealtimePortfolioDecisionSink,
+  RealtimePortfolioFlushOutput,
+} from './realtime-portfolio-host.types';
+import { SIGNAL_CLOCK, type SignalClock } from './signal-clock';
+
+function makeClosedRecord(
+  open: number,
+  high: number,
+  low: number,
+  close: number,
+  volume = '100',
+  amount = '1000',
+  isoTime = '2026-09-08T01:30:00.000Z',
+): string {
+  const rec: RealtimeClosedCandleRecordV1 = {
+    o: open,
+    h: high,
+    l: low,
+    c: close,
+    v: volume,
+    a: amount,
+    cv: null,
+    ca: null,
+    cs: null,
+    fe: isoTime,
+    le: isoTime,
+    q: 'provisional',
+  };
+  return JSON.stringify(rec);
+}
+
+function makeMinuteBarWithSecurityId(params: {
+  readonly securityId: number;
+  readonly securityCode: string;
+  readonly shanghaiIso: string;
+  readonly open: number;
+  readonly high?: number;
+  readonly low?: number;
+  readonly close: number;
+  readonly volume?: string;
+  readonly amount?: string;
+  readonly source?: 'tdx' | 'qmt';
+}): StrategyBar {
+  const high = params.high ?? Math.max(params.open, params.close);
+  const low = params.low ?? Math.min(params.open, params.close);
+  return {
+    securityId: params.securityId,
+    securityCode: params.securityCode,
+    source: params.source ?? 'tdx',
+    period: 1,
+    timestamp: new Date(params.shanghaiIso),
+    open: params.open,
+    high,
+    low,
+    close: params.close,
+    volume: params.volume ?? '1000',
+    amount: params.amount ?? String(Math.round(params.close * 1000)),
+    type: 'complete',
+  };
+}
+
+function makeKEntity(params: {
+  readonly id: number;
+  readonly securityId: number;
+  readonly source: DataSource;
+  readonly period: Period;
+  readonly shanghaiIso: string;
+  readonly open: number;
+  readonly high?: number;
+  readonly low?: number;
+  readonly close: number;
+  readonly volume?: string;
+  readonly amount?: string;
+}): K {
+  const row = new K();
+  row.id = params.id;
+  row.securityId = params.securityId;
+  row.source = params.source;
+  row.period = params.period;
+  row.timestamp = new Date(params.shanghaiIso);
+  row.open = params.open;
+  row.high = params.high ?? Math.max(params.open, params.close);
+  row.low = params.low ?? Math.min(params.open, params.close);
+  row.close = params.close;
+  row.volume = params.volume ?? '10000';
+  row.amount = params.amount ?? String(Math.round(params.close * 10_000));
+  return row;
+}
+
+function makeRuleDefinition(params: {
+  readonly definitionId: number;
+  readonly versionId: number;
+  readonly universe: ReadonlyArray<{
+    readonly id: number;
+    readonly code: string;
+  }>;
+  readonly periods: readonly Period[];
+  readonly closeGt: number;
+  readonly sources?: readonly DataSource[];
+  readonly contextRequirements?: Readonly<Record<number, number>>;
+  readonly surveillancePeriods?: readonly number[];
+  readonly externalContextRequirements?: ReadonlyArray<{
+    readonly securityCode: string;
+    readonly securityId?: number;
+    readonly period: number;
+    readonly minBars: number;
+  }>;
+}): SignalRegistryDefinition {
+  const rule = { field: 'k.close', operator: 'gt', value: params.closeGt };
+  const flow = LegacyStrategyCompiler.compileRuleToDecisionFlow(rule, 'entry');
+  return Object.freeze({
+    definitionId: params.definitionId,
+    versionId: params.versionId,
+    signalKind: StrategySignalKind.ENTRY,
+    targetUniverse: Object.freeze(params.universe.map((u) => u.code)),
+    securityIds: new Set(params.universe.map((u) => u.id)),
+    periods: Object.freeze([...params.periods]),
+    sources: Object.freeze([...(params.sources ?? [DataSource.TDX])]),
+    executionPlan: Object.freeze({
+      kind: 'decision_flow' as const,
+      flow,
+      signalKind: StrategySignalKind.ENTRY,
+      requiredBarCount: 1,
+      contextRequirements: Object.freeze({
+        ...(params.contextRequirements ?? {}),
+      }),
+      ...(params.externalContextRequirements
+        ? {
+            externalContextRequirements: Object.freeze(
+              params.externalContextRequirements,
+            ),
+          }
+        : {}),
+      ...(params.surveillancePeriods
+        ? {
+            surveillancePeriods: Object.freeze([...params.surveillancePeriods]),
+          }
+        : {}),
+      sourceKind: 'rule_dsl' as const,
+    }),
+    ruleSnapshot: Object.freeze(rule),
+  });
+}
+
+function makeRegistrySnapshot(
+  definitions: readonly SignalRegistryDefinition[],
+  generation = 1,
+): SignalRegistrySnapshot {
+  return Object.freeze({
+    generation,
+    definitions: new Map(definitions.map((d) => [d.definitionId, d])),
+  });
+}
+
+function makeMockSecurityRepo(
+  rows: ReadonlyArray<{
+    readonly id: number;
+    readonly code: string;
+    readonly name?: string;
+  }>,
+) {
+  return {
+    find: jest.fn(async () =>
+      rows.map((r) => ({
+        id: r.id,
+        code: r.code,
+        name: r.name ?? `SEC-${r.code}`,
+      })),
+    ),
+  };
+}
+
+function makeMockKRepo(rows: readonly K[]) {
+  return {
+    createQueryBuilder: jest.fn(() => {
+      const filters: {
+        securityId?: number;
+        source?: string;
+        period?: number;
+        from?: Date;
+        before?: Date;
+        after?: Date;
+      } = {};
+      let orderDir: 'ASC' | 'DESC' = 'ASC';
+      let limitVal: number | undefined;
+      const qb: Record<string, jest.Mock> = {};
+      qb.select = jest.fn(() => qb);
+      qb.addSelect = jest.fn(() => qb);
+      qb.leftJoin = jest.fn(() => qb);
+      qb.where = jest.fn((_expr: string, params: Record<string, unknown>) => {
+        if (params.securityId !== undefined) {
+          filters.securityId = Number(params.securityId);
+        }
+        return qb;
+      });
+      qb.andWhere = jest.fn(
+        (_expr: string, params: Record<string, unknown>) => {
+          if (params.source !== undefined)
+            filters.source = String(params.source);
+          if (params.period !== undefined)
+            filters.period = Number(params.period);
+          if (params.from instanceof Date) filters.from = params.from;
+          if (params.before instanceof Date) filters.before = params.before;
+          if (params.after instanceof Date) filters.after = params.after;
+          return qb;
+        },
+      );
+      qb.orderBy = jest.fn((_col: string, dir: 'ASC' | 'DESC') => {
+        orderDir = dir;
+        return qb;
+      });
+      qb.limit = jest.fn((n: number) => {
+        limitVal = n;
+        return qb;
+      });
+      qb.getMany = jest.fn(async () => {
+        let filtered = rows.filter((r) => {
+          if (
+            filters.securityId !== undefined &&
+            r.securityId !== filters.securityId
+          ) {
+            return false;
+          }
+          if (
+            filters.source !== undefined &&
+            String(r.source) !== filters.source
+          ) {
+            return false;
+          }
+          if (
+            filters.period !== undefined &&
+            Number(r.period) !== filters.period
+          ) {
+            return false;
+          }
+          if (filters.from && r.timestamp.getTime() < filters.from.getTime()) {
+            return false;
+          }
+          if (
+            filters.before &&
+            r.timestamp.getTime() >= filters.before.getTime()
+          ) {
+            return false;
+          }
+          if (
+            filters.after &&
+            r.timestamp.getTime() <= filters.after.getTime()
+          ) {
+            return false;
+          }
+          return true;
+        });
+        filtered = [...filtered].sort((a, b) =>
+          orderDir === 'ASC'
+            ? a.timestamp.getTime() - b.timestamp.getTime()
+            : b.timestamp.getTime() - a.timestamp.getTime(),
+        );
+        if (limitVal !== undefined) {
+          filtered = filtered.slice(0, limitVal);
+        }
+        return filtered;
+      });
+      return qb;
+    }),
+  };
+}
+
+function makeMockVirtualFillRepo(
+  rows: readonly VirtualFillEventEntity[],
+  capturedParams?: Array<Record<string, unknown>>,
+) {
+  return {
+    createQueryBuilder: jest.fn(() => {
+      const filters: {
+        activeFromTradingDay?: string;
+        currentTradingDay?: string;
+      } = {};
+      const qb: Record<string, jest.Mock> = {};
+      qb.where = jest.fn((_expr: string, params: Record<string, unknown>) => {
+        Object.assign(filters, params);
+        return qb;
+      });
+      qb.andWhere = jest.fn(
+        (_expr: string, params: Record<string, unknown>) => {
+          Object.assign(filters, params);
+          return qb;
+        },
+      );
+      qb.orderBy = jest.fn(() => qb);
+      qb.addOrderBy = jest.fn(() => qb);
+      qb.getMany = jest.fn(async () => {
+        capturedParams?.push({ ...filters });
+        return rows
+          .filter((row) => {
+            if (
+              filters.activeFromTradingDay &&
+              row.tradingDay < filters.activeFromTradingDay
+            ) {
+              return false;
+            }
+            if (
+              filters.currentTradingDay &&
+              row.tradingDay > filters.currentTradingDay
+            ) {
+              return false;
+            }
+            return true;
+          })
+          .sort((a, b) =>
+            a.tradingDay !== b.tradingDay
+              ? a.tradingDay.localeCompare(b.tradingDay)
+              : Number(a.id) - Number(b.id),
+          );
+      });
+      return qb;
+    }),
+  };
+}
+
+function sealedTriggerPayload(bar: StrategyBar): CandleFinalizedTriggerV1 {
+  return {
+    contractVersion: 1,
+    securityId: bar.securityId!,
+    source: bar.source as 'tdx' | 'qmt',
+    period: '1m',
+    triggerTime: bar.timestamp.toISOString(),
+    outcome: 'sealed',
+    triggerPrice: bar.close,
+  };
+}
+
+function discardedTriggerPayload(
+  securityId: number,
+  shanghaiIso: string,
+  source: 'tdx' | 'qmt' = 'tdx',
+): CandleFinalizedTriggerV1 {
+  return {
+    contractVersion: 1,
+    securityId,
+    source,
+    period: '1m',
+    triggerTime: new Date(shanghaiIso).toISOString(),
+    outcome: 'discarded',
+    triggerPrice: null,
+  };
+}
+
+describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService', () => {
+  const prevPortfolioMode = process.env.REALTIME_PORTFOLIO_MODE;
+  const prevStrategyMode = process.env.REALTIME_STRATEGY_MODE;
+
+  beforeEach(() => {
+    ExternalFactorPluginLoader.setDisabled(true);
+    CanonicalPolicyLoader.setCustomPaths(['/non/existent/canonical-policy']);
+    delete process.env.REALTIME_PORTFOLIO_MODE;
+    delete process.env.REALTIME_STRATEGY_MODE;
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    ExternalFactorPluginLoader.resetConfiguration();
+    CanonicalPolicyLoader.resetConfiguration();
+    if (prevPortfolioMode === undefined) {
+      delete process.env.REALTIME_PORTFOLIO_MODE;
+    } else {
+      process.env.REALTIME_PORTFOLIO_MODE = prevPortfolioMode;
+    }
+    if (prevStrategyMode === undefined) {
+      delete process.env.REALTIME_STRATEGY_MODE;
+    } else {
+      process.env.REALTIME_STRATEGY_MODE = prevStrategyMode;
+    }
+  });
+
+  /* ─── 0. 配置校验（signalEnvSchema + resolveRealtimePortfolioMode） ─── */
+  describe('Config schema & mode resolver', () => {
+    it('validates REALTIME_PORTFOLIO_* defaults and rejects invalid mode', () => {
+      const { error, value } = signalEnvSchema.validate({
+        mysql_server_host: 'localhost',
+        mysql_server_username: 'root',
+        mysql_server_password: 'secret',
+        mysql_server_database: 'mist',
+      });
+      expect(error).toBeUndefined();
+      expect(value.REALTIME_PORTFOLIO_MODE).toBe('off');
+      expect(value.REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN).toBe(1_000_000);
+      expect(value.REALTIME_PORTFOLIO_HYDRATION_LOOKBACK_DAYS).toBe(30);
+      expect(value.REALTIME_PORTFOLIO_FLUSH_GRACE_MS).toBe(3_000);
+
+      expect(resolveRealtimePortfolioMode(undefined)).toBe('off');
+      expect(resolveRealtimePortfolioMode('SHADOW')).toBe('shadow');
+      expect(resolveRealtimePortfolioMode('on')).toBe('on');
+      expect(() => resolveRealtimePortfolioMode('invalid')).toThrow(
+        'Unsupported REALTIME_PORTFOLIO_MODE',
+      );
+    });
+  });
+
+  /* ─── 1. 宿主 1m 触发流与 SecurityIdentityMap 边界翻译测试 ─── */
+  describe('1. 1m trigger boundary translation & zero .securityId leakage', () => {
+    it('translates numeric securityId -> securityCode for sealed & discarded 1m triggers without leaking .securityId into engine', async () => {
+      const clock: SignalClock = {
+        now: () => new Date('2026-09-08T09:40:00.000+08:00'),
+      };
+      const health = new HealthStateService();
+      const mutex = new SignalRuntimeMutex();
+      const config = new ConfigService({
+        REALTIME_PORTFOLIO_MODE: 'on',
+        REALTIME_STRATEGY_MODE: 'shadow',
+        REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 500_000,
+        REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+      });
+
+      const securityRepo = makeMockSecurityRepo([
+        { id: 101, code: '600000.SH', name: 'BankA' },
+        { id: 102, code: '000001.SZ', name: 'BankB' },
+      ]);
+      const host = new RealtimePortfolioHostService(
+        config,
+        mutex,
+        health,
+        securityRepo as never,
+        undefined,
+        undefined,
+        clock,
+      );
+
+      const inspectedSliceBars: StrategyBar[] = [];
+      const inspectorEvaluator: ContextBlackboardEvaluator = {
+        id: 'test.boundary.inspector',
+        evaluate(_bb, slice) {
+          for (const bar of slice.barsBySecurity.values()) {
+            inspectedSliceBars.push(bar);
+          }
+        },
+      };
+
+      const snapshot = makeRegistrySnapshot([
+        makeRuleDefinition({
+          definitionId: 10,
+          versionId: 1,
+          universe: [
+            { id: 101, code: '600000.SH' },
+            { id: 102, code: '000001.SZ' },
+          ],
+          periods: [Period.FIVE_MIN],
+          closeGt: 10.2,
+        }),
+      ]);
+
+      const runtime = await host.assembleFromRegistry(snapshot, {
+        contextEvaluatorsOverride: [inspectorEvaluator],
+      });
+      expect(runtime).not.toBeNull();
+      expect(runtime!.batchFastMode).toBe(false);
+      expect(runtime!.enableSkipTickFastPath).toBe(true);
+
+      const ingestSpy = jest.spyOn(runtime!, 'ingestMinuteBar');
+
+      const barsByKey = new Map<string, StrategyBar>();
+      for (const [hhmm, close] of [
+        ['09:30', 10.0],
+        ['09:31', 10.1],
+        ['09:32', 10.2],
+        ['09:33', 10.3],
+        ['09:34', 10.5],
+      ] as const) {
+        const bar = makeMinuteBarWithSecurityId({
+          securityId: 101,
+          securityCode: '600000.SH',
+          shanghaiIso: `2026-09-08T${hhmm}:00.000+08:00`,
+          open: close - 0.05,
+          close,
+        });
+        barsByKey.set(`${bar.securityId}:${bar.timestamp.getTime()}`, bar);
+      }
+
+      const marketData = {
+        loadRealtimeWindow: jest.fn().mockResolvedValue({ bars: [] }),
+        resolveRealtimeObservation: jest.fn(async (trigger) => {
+          const bar = barsByKey.get(
+            `${trigger.securityId}:${trigger.timestamp.getTime()}`,
+          );
+          if (!bar) {
+            return {
+              outcome: 'discarded' as const,
+              securityId: trigger.securityId,
+              source: trigger.source,
+              period: 1 as const,
+              timestamp: trigger.timestamp,
+            };
+          }
+          return { outcome: 'sealed' as const, bar };
+        }),
+      };
+
+      const processor = new CandleFinalizedJobProcessor(
+        marketData,
+        () => [],
+        () => clock.now(),
+        undefined,
+        undefined,
+        30_000,
+        'shadow',
+        undefined,
+        undefined,
+        host,
+      );
+
+      // Feed 5 sealed 1m bars for securityId=101 (600000.SH) -> closes 09:35 5m bar, buffered waiting for 102
+      for (const hhmm of ['09:30', '09:31', '09:32', '09:33', '09:34']) {
+        const bar = barsByKey.get(
+          `101:${new Date(`2026-09-08T${hhmm}:00.000+08:00`).getTime()}`,
+        )!;
+        const res = await processor.process(
+          CANDLE_FINALIZED_JOB_NAME,
+          sealedTriggerPayload(bar),
+        );
+        expect(res.outcome).toBe('completed');
+      }
+      expect(runtime!.getRuntimeStats().pendingBucketCount).toBe(1);
+
+      // Feed boundary discarded 1m trigger for securityId=102 (000001.SZ) at 09:34 -> advances cross-section!
+      const discardedRes = await processor.process(
+        CANDLE_FINALIZED_JOB_NAME,
+        discardedTriggerPayload(102, '2026-09-08T09:34:00.000+08:00'),
+      );
+      expect(discardedRes.outcome).toBe('completed');
+      expect(runtime!.getRuntimeStats().pendingBucketCount).toBe(0);
+      expect(runtime!.getRuntimeStats().stepCount).toBe(1);
+
+      // Verify every event handed to RealtimePortfolioRuntime used securityCode & stripped .securityId
+      expect(ingestSpy).toHaveBeenCalledTimes(6);
+      for (const [minuteEv] of ingestSpy.mock.calls) {
+        expect(['600000.SH', '000001.SZ']).toContain(minuteEv.securityCode);
+        expect(
+          Object.prototype.hasOwnProperty.call(minuteEv, 'securityId'),
+        ).toBe(false);
+        expect(
+          Object.prototype.hasOwnProperty.call(minuteEv.bar, 'securityId'),
+        ).toBe(false);
+      }
+
+      // Verify [0] ContextBlackboardEvaluator observed pure StrategyBar without securityId
+      expect(inspectedSliceBars).toHaveLength(1);
+      expect(inspectedSliceBars[0].securityCode).toBe('600000.SH');
+      expect(
+        Object.prototype.hasOwnProperty.call(
+          inspectedSliceBars[0],
+          'securityId',
+        ),
+      ).toBe(false);
+    });
+
+    it('wires externalContextRequirements into externalContextTargets/contextSecurityCodes and forwards onPrewarmBar to external [4] exit plugin', async () => {
+      const prewarmCalls: Array<{
+        readonly strategyId: string;
+        readonly securityCode: string;
+        readonly period: number;
+      }> = [];
+      const extCtxEvalSpy = jest.fn();
+      const ctxSpy = jest
+        .spyOn(ExternalFactorPluginLoader, 'createPortfolioContextEvaluators')
+        .mockReturnValue([
+          {
+            id: 'test.mock.ext_ctx',
+            evaluate: extCtxEvalSpy,
+          },
+        ]);
+      const exitSpy = jest
+        .spyOn(ExternalFactorPluginLoader, 'createPortfolioExitPlugin')
+        .mockReturnValue({
+          id: 'test.mock.ext_exit',
+          onPrewarmBar(strategyId, securityCode, _bar, period) {
+            prewarmCalls.push({ strategyId, securityCode, period });
+          },
+          evaluateExit() {
+            return {};
+          },
+        });
+
+      try {
+        const host = new RealtimePortfolioHostService(
+          new ConfigService({
+            REALTIME_PORTFOLIO_MODE: 'shadow',
+            REALTIME_STRATEGY_MODE: 'shadow',
+            REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+          }),
+          new SignalRuntimeMutex(),
+          new HealthStateService(),
+          makeMockSecurityRepo([
+            { id: 101, code: '600000.SH' },
+            { id: 300, code: '000300.SH' },
+          ]) as never,
+        );
+
+        const snapshot = makeRegistrySnapshot([
+          makeRuleDefinition({
+            definitionId: 15,
+            versionId: 1,
+            universe: [{ id: 101, code: '600000.SH' }],
+            periods: [Period.FIVE_MIN],
+            closeGt: 10.0,
+            externalContextRequirements: [
+              {
+                securityCode: '000300.SH',
+                securityId: 300,
+                period: 1440,
+                minBars: 60,
+              },
+            ],
+          }),
+        ]);
+
+        const runtime = await host.assembleFromRegistry(snapshot);
+        expect(runtime).not.toBeNull();
+        expect(runtime!.tradableSecurityCodes).toEqual(['600000.SH']);
+        expect(runtime!.contextSecurityCodes).toEqual(['000300.SH']);
+        expect(
+          host
+            .getHydrationStreamSpecs()
+            .some(
+              (spec) =>
+                spec.securityCode === '000300.SH' && spec.period === 1440,
+            ),
+        ).toBe(true);
+
+        const prewarmBar: StrategyBar = {
+          securityCode: '600000.SH',
+          source: 'tdx',
+          period: 5,
+          timestamp: new Date('2026-09-04T09:35:00.000+08:00'),
+          open: 10,
+          high: 10.1,
+          low: 9.9,
+          close: 10.05,
+          volume: '1000',
+          amount: '10050',
+          type: 'complete',
+        };
+        await host.hydrateRuntime({
+          historicalEvents: [
+            {
+              securityCode: '600000.SH',
+              period: 5,
+              bar: prewarmBar,
+              barTimestampMs: prewarmBar.timestamp.getTime(),
+              effectiveMs: prewarmBar.timestamp.getTime(),
+              status: 'closed',
+            },
+          ],
+          activeFromEffectiveMs: new Date(
+            '2026-09-07T00:00:00.000+08:00',
+          ).getTime(),
+        });
+
+        expect(prewarmCalls).toHaveLength(1);
+        expect(prewarmCalls[0]).toEqual({
+          strategyId: 'def-15-v1-p5',
+          securityCode: '600000.SH',
+          period: 5,
+        });
+      } finally {
+        ctxSpy.mockRestore();
+        exitSpy.mockRestore();
+      }
+    });
+  });
+
+  /* ─── 2. 启动无损水合（MySQL 多周期 + Redis 当日 1m + virtual_fill_events 对账） ─── */
+  describe('2. Startup lossless hydration (MySQL multi-period + Redis 1m + virtual_fill_events reconciliation)', () => {
+    function buildHydrationFixture(
+      virtualFills: readonly VirtualFillEventEntity[],
+    ) {
+      const clock: SignalClock = {
+        now: () => new Date('2026-09-08T09:37:00.000+08:00'),
+      };
+      const health = new HealthStateService();
+      const mutex = new SignalRuntimeMutex();
+      const config = new ConfigService({
+        REALTIME_PORTFOLIO_MODE: 'shadow',
+        REALTIME_STRATEGY_MODE: 'shadow',
+        REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 100_000,
+        REALTIME_PORTFOLIO_HYDRATION_LOOKBACK_DAYS: 2,
+        REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+      });
+
+      const securityRepo = makeMockSecurityRepo([
+        { id: 101, code: '600000.SH', name: 'BankA' },
+      ]);
+      const host = new RealtimePortfolioHostService(
+        config,
+        mutex,
+        health,
+        securityRepo as never,
+        undefined,
+        undefined,
+        clock,
+      );
+
+      // Historical MySQL k rows:
+      // D0 = 2026-09-04 (prewarm: close > 10.5 triggers rule, MUST produce 0 fills!)
+      // D1 = 2026-09-07 (active: 09:35 close=10.6 triggers BUY -> fills on 09:40 next_bar_open=10.8)
+      const kRows: K[] = [
+        // Daily 1440m history
+        makeKEntity({
+          id: 1,
+          securityId: 101,
+          source: DataSource.TDX,
+          period: Period.DAY,
+          shanghaiIso: '2026-09-04T00:00:00.000+08:00',
+          open: 10.2,
+          close: 10.7,
+        }),
+        makeKEntity({
+          id: 2,
+          securityId: 101,
+          source: DataSource.TDX,
+          period: Period.DAY,
+          shanghaiIso: '2026-09-07T00:00:00.000+08:00',
+          open: 10.5,
+          close: 10.9,
+        }),
+        // 5m history on D0 (prewarm)
+        makeKEntity({
+          id: 3,
+          securityId: 101,
+          source: DataSource.TDX,
+          period: Period.FIVE_MIN,
+          shanghaiIso: '2026-09-04T09:35:00.000+08:00',
+          open: 10.6,
+          close: 10.8,
+        }),
+        makeKEntity({
+          id: 4,
+          securityId: 101,
+          source: DataSource.TDX,
+          period: Period.FIVE_MIN,
+          shanghaiIso: '2026-09-04T09:40:00.000+08:00',
+          open: 10.8,
+          close: 10.9,
+        }),
+        // 5m history on D1 (active)
+        makeKEntity({
+          id: 5,
+          securityId: 101,
+          source: DataSource.TDX,
+          period: Period.FIVE_MIN,
+          shanghaiIso: '2026-09-07T09:35:00.000+08:00',
+          open: 10.5,
+          close: 10.6,
+        }),
+        makeKEntity({
+          id: 6,
+          securityId: 101,
+          source: DataSource.TDX,
+          period: Period.FIVE_MIN,
+          shanghaiIso: '2026-09-07T09:40:00.000+08:00',
+          open: 10.8,
+          close: 10.85,
+        }),
+      ];
+
+      // Redis intraday 1m for D2 = 2026-09-08:
+      // 09:30..09:34 closes 09:35 5m bar; 09:35..09:36 stays as unclosed half-bucket for 09:40!
+      const redisHash: Record<string, string> = {};
+      const intradayMinutes: ReadonlyArray<
+        readonly [string, number, number, string]
+      > = [
+        ['09:30', 10.8, 10.82, '100'],
+        ['09:31', 10.82, 10.84, '100'],
+        ['09:32', 10.84, 10.85, '100'],
+        ['09:33', 10.85, 10.86, '100'],
+        ['09:34', 10.86, 10.88, '100'],
+        ['09:35', 11.15, 11.18, '250'], // Half-bucket open=11.15
+        ['09:36', 11.18, 11.2, '250'],
+      ];
+      for (const [hhmm, open, close, vol] of intradayMinutes) {
+        const tsMs = new Date(`2026-09-08T${hhmm}:00.000+08:00`).getTime();
+        redisHash[String(tsMs)] = makeClosedRecord(
+          open,
+          close + 0.02,
+          open - 0.02,
+          close,
+          vol,
+          String(Math.round(close * Number(vol))),
+          new Date(tsMs).toISOString(),
+        );
+      }
+
+      const expectedRedisKey = closedCandleKey('20260908', 'tdx', 101);
+      const redisService = {
+        client: {
+          hgetall: jest.fn(async (key: string) =>
+            key === expectedRedisKey ? redisHash : {},
+          ),
+        },
+      };
+
+      const kRepo = makeMockKRepo(kRows);
+      const vfeRepo = makeMockVirtualFillRepo(virtualFills);
+
+      const hydration = new PortfolioHydrationService(
+        config,
+        host,
+        kRepo as never,
+        vfeRepo as never,
+        redisService as never,
+        clock,
+      );
+
+      const snapshot = makeRegistrySnapshot([
+        makeRuleDefinition({
+          definitionId: 20,
+          versionId: 1,
+          universe: [{ id: 101, code: '600000.SH' }],
+          periods: [Period.FIVE_MIN],
+          contextRequirements: { [Period.DAY]: 1 },
+          closeGt: 10.55,
+        }),
+      ]);
+
+      return {
+        host,
+        hydration,
+        health,
+        mutex,
+        snapshot,
+        redisService,
+        expectedRedisKey,
+      };
+    }
+
+    it('hydrates prewarm (0 entries) + active MySQL & Redis 1m (preserving unclosed 5m bucket) and reconciles cleanly against virtual_fill_events', async () => {
+      // First discover the exact fill produced by hydration to construct matching DB fixture
+      const probe = buildHydrationFixture([]);
+      const probeRes = await probe.hydration.hydrateOnStartup(probe.snapshot);
+      expect(probeRes.hydrated).toBe(true);
+      expect(probeRes.activeFromTradingDay).toBe('2026-09-07');
+      expect(probeRes.summary?.prewarmEventCount).toBeGreaterThanOrEqual(2);
+      expect(probeRes.summary?.fillCount).toBe(1);
+
+      const actualFill = probe.host.getAllFills()[0];
+      expect(actualFill.securityCode).toBe('600000.SH');
+      expect(actualFill.side).toBe('BUY');
+      // Entry MUST occur on active day D1 (2026-09-07), NEVER on prewarm day D0 (2026-09-04)
+      expect(actualFill.effectiveTime.toISOString()).toBe(
+        new Date('2026-09-07T09:40:00.000+08:00').toISOString(),
+      );
+
+      const matchingDbRow = new VirtualFillEventEntity();
+      matchingDbRow.id = '1';
+      matchingDbRow.alertEventId = '9001';
+      matchingDbRow.securityId = 101;
+      matchingDbRow.securityCode = '600000.SH';
+      matchingDbRow.side = actualFill.side;
+      matchingDbRow.quantity = actualFill.shares;
+      matchingDbRow.price = liToYuan(actualFill.priceLi).toFixed(3);
+      matchingDbRow.fees = actualFill.fees.totalFeesLi.toString();
+      matchingDbRow.netAmount = actualFill.netCashDeltaLi.toString();
+      matchingDbRow.tradingDay = '2026-09-07';
+
+      const fixture = buildHydrationFixture([matchingDbRow]);
+      const result = await fixture.hydration.hydrateOnStartup(fixture.snapshot);
+
+      expect(result.hydrated).toBe(true);
+      expect(result.intradayMinuteEventCount).toBe(7);
+      expect(result.reconciliation).toEqual(
+        expect.objectContaining({
+          dbFillCount: 1,
+          runtimeFillCount: 1,
+          matchedCount: 1,
+          mismatchCount: 0,
+        }),
+      );
+      expect(fixture.redisService.client.hgetall).toHaveBeenCalledWith(
+        fixture.expectedRedisKey,
+      );
+
+      // Verify HealthStateService exposes portfolio observability fields cleanly
+      expect(fixture.health.snapshot().portfolio).toEqual(
+        expect.objectContaining({
+          mode: 'shadow',
+          hydrated: true,
+          stepCount: result.summary?.stepCount,
+          fillCount: 1,
+          duplicateCount: 0,
+          outOfOrderCount: 0,
+          activeLockoutCount: 0,
+          hasPendingNextBarBatch: result.summary?.hasPendingNextBarBatch,
+          reconciliationMismatchCount: 0,
+          lastFailureCode: null,
+        }),
+      );
+
+      // Verify unclosed 5m half-bucket (09:35..09:36) survived hydration:
+      // feed 09:37..09:39 live and verify stepCount increments at 09:40!
+      const stepCountBefore = fixture.host.getStats()!.stepCount;
+      for (const [hhmm, price] of [
+        ['09:37', 11.22],
+        ['09:38', 11.25],
+        ['09:39', 11.3],
+      ] as const) {
+        const bar = makeMinuteBarWithSecurityId({
+          securityId: 101,
+          securityCode: '600000.SH',
+          shanghaiIso: `2026-09-08T${hhmm}:00.000+08:00`,
+          open: price - 0.01,
+          close: price,
+          volume: '250',
+        });
+        await fixture.host.onMinuteCandleTrigger({
+          trigger: {
+            securityId: 101,
+            source: 'tdx',
+            period: 1,
+            timestamp: bar.timestamp,
+            outcome: 'sealed',
+          },
+          sealedBar: bar,
+        });
+      }
+      expect(fixture.host.getStats()!.stepCount).toBe(stepCountBefore + 1);
+    });
+
+    it('emits structured ERROR log and increments health reconciliationMismatchCount when virtual_fill_events diverges', async () => {
+      const mismatchedRow = new VirtualFillEventEntity();
+      mismatchedRow.id = '77';
+      mismatchedRow.alertEventId = '9077';
+      mismatchedRow.securityId = 101;
+      mismatchedRow.securityCode = '600000.SH';
+      mismatchedRow.side = 'BUY';
+      mismatchedRow.quantity = 999_900; // Deliberately inconsistent quantity
+      mismatchedRow.price = '10.805';
+      mismatchedRow.fees = '5000';
+      mismatchedRow.netAmount = '-999999999';
+      mismatchedRow.tradingDay = '2026-09-07';
+
+      const fixture = buildHydrationFixture([mismatchedRow]);
+      const errorSpy = jest
+        .spyOn(
+          (fixture.hydration as unknown as { logger: { error: jest.Mock } })
+            .logger,
+          'error',
+        )
+        .mockImplementation(() => undefined);
+
+      const result = await fixture.hydration.hydrateOnStartup(fixture.snapshot);
+      expect(result.reconciliation?.mismatchCount).toBe(1);
+      expect(result.reconciliation?.mismatches[0]?.reason).toBe(
+        'field_mismatch',
+      );
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          code: 'portfolio_hydration_reconciliation_mismatch',
+          mismatchCount: 1,
+        }),
+        expect.any(String),
+      );
+      expect(fixture.health.snapshot().portfolio).toEqual(
+        expect.objectContaining({
+          reconciliationMismatchCount: 1,
+          lastFailureCode: 'PORTFOLIO_RECONCILIATION_MISMATCH',
+        }),
+      );
+    });
+
+    it('executes portfolio hydration inside SignalRuntimeMutex before BullRegistrar starts queue consumption', async () => {
+      const order: string[] = [];
+      const mutex = new SignalRuntimeMutex();
+      const origRun = mutex.run.bind(mutex);
+      jest.spyOn(mutex, 'run').mockImplementation(async (op) =>
+        origRun(async () => {
+          order.push('mutex:enter');
+          try {
+            return await op();
+          } finally {
+            order.push('mutex:exit');
+          }
+        }),
+      );
+
+      const registry = {
+        initialize: jest.fn(async () => {
+          order.push('registry:init');
+        }),
+        capture: jest.fn(() => makeRegistrySnapshot([])),
+        subscribe: jest.fn(() => jest.fn()),
+      };
+      const registrar = {
+        register: jest.fn(() => {
+          order.push('bull:register');
+        }),
+      };
+      const processor = { reconcileRegistry: jest.fn() };
+      const warmup = {
+        handlePreMarketWarmup: jest.fn().mockResolvedValue(null),
+      };
+      const health = { recordWorkerRunning: jest.fn() };
+      const portfolioHydration = {
+        hydrateOnStartup: jest.fn(async () => {
+          order.push('portfolio:hydrate');
+        }),
+      };
+      const portfolioHost = {
+        mode: 'on' as const,
+        onRegistryUpdated: jest.fn(),
+      };
+
+      const startup = new SignalRealtimeStartupService(
+        registry as never,
+        registrar as never,
+        processor as never,
+        warmup as never,
+        health as never,
+        mutex,
+        portfolioHydration as never,
+        portfolioHost as never,
+      );
+
+      await startup.onApplicationBootstrap();
+
+      expect(order).toEqual([
+        'registry:init',
+        'mutex:enter',
+        'portfolio:hydrate',
+        'mutex:exit',
+        'bull:register',
+      ]);
+      // Portfolio on mode skips legacy single-asset pre-market warmup
+      expect(warmup.handlePreMarketWarmup).not.toHaveBeenCalled();
+    });
+  });
+
+  /* ─── 3. 跨标的横截面超时 flushUpTo 定时器与清理测试 ─── */
+  describe('3. Cross-section timeout flushUpTo guard & onModuleDestroy timer cleanup', () => {
+    it('automatically flushes incomplete cross-section inside SignalRuntimeMutex after REALTIME_PORTFOLIO_FLUSH_GRACE_MS and cleans up on destroy', async () => {
+      jest.useFakeTimers();
+
+      const clock: SignalClock = {
+        now: () => new Date('2026-09-08T09:40:00.000+08:00'),
+      };
+      const mutex = new SignalRuntimeMutex();
+      const mutexSpy = jest.spyOn(mutex, 'run');
+      const health = new HealthStateService();
+      const config = new ConfigService({
+        REALTIME_PORTFOLIO_MODE: 'shadow',
+        REALTIME_STRATEGY_MODE: 'shadow',
+        REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 200_000,
+        REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 3_000,
+      });
+
+      const host = new RealtimePortfolioHostService(
+        config,
+        mutex,
+        health,
+        makeMockSecurityRepo([
+          { id: 101, code: '600000.SH' },
+          { id: 102, code: '000001.SZ' },
+        ]) as never,
+        undefined,
+        undefined,
+        clock,
+      );
+
+      const snapshot = makeRegistrySnapshot([
+        makeRuleDefinition({
+          definitionId: 30,
+          versionId: 1,
+          universe: [
+            { id: 101, code: '600000.SH' },
+            { id: 102, code: '000001.SZ' },
+          ],
+          periods: [Period.FIVE_MIN],
+          closeGt: 10.0,
+        }),
+      ]);
+      const runtime = await host.assembleFromRegistry(snapshot);
+      expect(runtime).not.toBeNull();
+      const flushSpy = jest.spyOn(runtime!, 'flushUpTo');
+
+      // Only 600000.SH sends 09:30..09:34; 000001.SZ stalls without even sending discarded
+      for (const hhmm of ['09:30', '09:31', '09:32', '09:33', '09:34']) {
+        const bar = makeMinuteBarWithSecurityId({
+          securityId: 101,
+          securityCode: '600000.SH',
+          shanghaiIso: `2026-09-08T${hhmm}:00.000+08:00`,
+          open: 10.4,
+          close: 10.5,
+        });
+        await host.onMinuteCandleTrigger({
+          trigger: {
+            securityId: 101,
+            source: 'tdx',
+            period: 1,
+            timestamp: bar.timestamp,
+            outcome: 'sealed',
+          },
+          sealedBar: bar,
+        });
+      }
+
+      expect(runtime!.getRuntimeStats().pendingBucketCount).toBe(1);
+      expect(runtime!.getRuntimeStats().stepCount).toBe(0);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Before grace expiry: must NOT flush early
+      await jest.advanceTimersByTimeAsync(2_999);
+      expect(flushSpy).not.toHaveBeenCalled();
+      expect(runtime!.getRuntimeStats().pendingBucketCount).toBe(1);
+
+      // At 3000ms: timer fires, acquires SignalRuntimeMutex, and calls runtime.flushUpTo(09:35)
+      await jest.advanceTimersByTimeAsync(1);
+      expect(mutexSpy).toHaveBeenCalledTimes(1);
+      expect(flushSpy).toHaveBeenCalledTimes(1);
+      expect(flushSpy).toHaveBeenCalledWith(
+        new Date('2026-09-08T09:35:00.000+08:00').getTime(),
+      );
+      expect(runtime!.getRuntimeStats().pendingBucketCount).toBe(0);
+      expect(runtime!.getRuntimeStats().stepCount).toBe(1);
+
+      // Stall next 5m bucket (09:35..09:39) -> arm timer -> call onModuleDestroy() -> verify zero leaks
+      for (const hhmm of ['09:35', '09:36', '09:37', '09:38', '09:39']) {
+        const bar = makeMinuteBarWithSecurityId({
+          securityId: 101,
+          securityCode: '600000.SH',
+          shanghaiIso: `2026-09-08T${hhmm}:00.000+08:00`,
+          open: 10.5,
+          close: 10.6,
+        });
+        await host.onMinuteCandleTrigger({
+          trigger: {
+            securityId: 101,
+            source: 'tdx',
+            period: 1,
+            timestamp: bar.timestamp,
+            outcome: 'sealed',
+          },
+          sealedBar: bar,
+        });
+      }
+      expect(runtime!.getRuntimeStats().pendingBucketCount).toBe(1);
+      expect(jest.getTimerCount()).toBe(1);
+
+      host.onModuleDestroy();
+      expect(jest.getTimerCount()).toBe(0);
+
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(flushSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('disables automatic timer when REALTIME_PORTFOLIO_FLUSH_GRACE_MS=0 for deterministic replay', async () => {
+      jest.useFakeTimers();
+
+      const host = new RealtimePortfolioHostService(
+        new ConfigService({
+          REALTIME_PORTFOLIO_MODE: 'shadow',
+          REALTIME_STRATEGY_MODE: 'shadow',
+          REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+        }),
+        new SignalRuntimeMutex(),
+        new HealthStateService(),
+        makeMockSecurityRepo([
+          { id: 101, code: '600000.SH' },
+          { id: 102, code: '000001.SZ' },
+        ]) as never,
+      );
+
+      await host.assembleFromRegistry(
+        makeRegistrySnapshot([
+          makeRuleDefinition({
+            definitionId: 31,
+            versionId: 1,
+            universe: [
+              { id: 101, code: '600000.SH' },
+              { id: 102, code: '000001.SZ' },
+            ],
+            periods: [Period.FIVE_MIN],
+            closeGt: 10.0,
+          }),
+        ]),
+      );
+
+      for (const hhmm of ['09:30', '09:31', '09:32', '09:33', '09:34']) {
+        const bar = makeMinuteBarWithSecurityId({
+          securityId: 101,
+          securityCode: '600000.SH',
+          shanghaiIso: `2026-09-08T${hhmm}:00.000+08:00`,
+          open: 10.4,
+          close: 10.5,
+        });
+        await host.onMinuteCandleTrigger({
+          trigger: {
+            securityId: 101,
+            source: 'tdx',
+            period: 1,
+            timestamp: bar.timestamp,
+            outcome: 'sealed',
+          },
+          sealedBar: bar,
+        });
+      }
+
+      expect(jest.getTimerCount()).toBe(0);
+      expect(host.getStats()!.pendingBucketCount).toBe(1);
+
+      const flushed = await host.flushUpTo(
+        new Date('2026-09-08T09:35:00.000+08:00').getTime(),
+      );
+      expect(flushed?.flushedBucketCount).toBe(1);
+      expect(host.getStats()!.pendingBucketCount).toBe(0);
+    });
+  });
+
+  /* ─── 4. REALTIME_PORTFOLIO_MODE 三模式 (off / shadow / on) 隔离测试 ─── */
+  describe('4. REALTIME_PORTFOLIO_MODE (off / shadow / on) isolation', () => {
+    it('off mode omits portfolio providers, does not initialize runtime, and keeps legacy health snapshot unchanged', async () => {
+      expect(signalPortfolioProvidersForMode('off')).toEqual([]);
+      expect(signalPortfolioProvidersForMode('shadow')).toHaveLength(2);
+      expect(signalPortfolioProvidersForMode('on')).toHaveLength(2);
+
+      const health = new HealthStateService();
+      expect(health.snapshot().portfolio).toBeUndefined();
+
+      const host = new RealtimePortfolioHostService(
+        new ConfigService({ REALTIME_PORTFOLIO_MODE: 'off' }),
+        new SignalRuntimeMutex(),
+        health,
+      );
+      const runtime = await host.assembleFromRegistry(
+        makeRegistrySnapshot([
+          makeRuleDefinition({
+            definitionId: 40,
+            versionId: 1,
+            universe: [{ id: 101, code: '600000.SH' }],
+            periods: [Period.ONE_MIN],
+            closeGt: 10,
+          }),
+        ]),
+      );
+      expect(runtime).toBeNull();
+      expect(host.getRuntime()).toBeNull();
+      expect(health.snapshot().portfolio).toBeUndefined();
+    });
+
+    it('shadow mode runs legacy evaluation & persistence untouched while auditing portfolio runtime without extra writes', async () => {
+      const clock: SignalClock = {
+        now: () => new Date('2026-09-08T09:35:00.000+08:00'),
+      };
+      const health = new HealthStateService();
+      const host = new RealtimePortfolioHostService(
+        new ConfigService({
+          REALTIME_PORTFOLIO_MODE: 'shadow',
+          REALTIME_STRATEGY_MODE: 'on',
+          REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+        }),
+        new SignalRuntimeMutex(),
+        health,
+        makeMockSecurityRepo([{ id: 101, code: '600000.SH' }]) as never,
+        undefined,
+        undefined,
+        clock,
+      );
+
+      const auditLogSpy = jest
+        .spyOn(
+          (host as unknown as { logger: { log: jest.Mock } }).logger,
+          'log',
+        )
+        .mockImplementation(() => undefined);
+
+      const def = makeRuleDefinition({
+        definitionId: 41,
+        versionId: 1,
+        universe: [{ id: 101, code: '600000.SH' }],
+        periods: [Period.ONE_MIN],
+        closeGt: 10.0,
+      });
+      await host.assembleFromRegistry(makeRegistrySnapshot([def]));
+
+      const bar = makeMinuteBarWithSecurityId({
+        securityId: 101,
+        securityCode: '600000.SH',
+        shanghaiIso: '2026-09-08T09:30:00.000+08:00',
+        open: 10.4,
+        close: 10.5,
+      });
+      const marketData = {
+        loadRealtimeWindow: jest.fn().mockResolvedValue({ bars: [] }),
+        resolveRealtimeObservation: jest
+          .fn()
+          .mockResolvedValue({ outcome: 'sealed', bar }),
+      };
+      const persistence = {
+        persist: jest.fn(async (candidate) => ({
+          outcome: 'created' as const,
+          alertEventId: 501,
+          candidate,
+        })),
+        publishGroupedDeliveries: jest.fn().mockResolvedValue(undefined),
+      };
+
+      const processor = new CandleFinalizedJobProcessor(
+        marketData,
+        () => [
+          {
+            definitionId: 41,
+            versionId: 1,
+            source: 'tdx',
+            period: 1,
+            kind: 'decision_flow',
+            flow: def.executionPlan.flow,
+            signalKind: StrategySignalKind.ENTRY,
+            requiredBarCount: 1,
+            contextRequirements: {},
+            ruleSnapshot: def.ruleSnapshot,
+          },
+        ],
+        () => clock.now(),
+        undefined,
+        undefined,
+        30_000,
+        'on',
+        persistence,
+        undefined,
+        host,
+      );
+
+      const result = await processor.process(
+        CANDLE_FINALIZED_JOB_NAME,
+        sealedTriggerPayload(bar),
+      );
+
+      expect(result.outcome).toBe('completed');
+      // Legacy single-asset evaluation emitted 1 candidate and persisted exactly ONCE
+      expect(result.candidates).toHaveLength(1);
+      expect(persistence.persist).toHaveBeenCalledTimes(1);
+      expect(persistence.publishGroupedDeliveries).toHaveBeenCalledTimes(1);
+      // Portfolio shadow runtime ALSO stepped and logged structured audit without writing to persistence
+      expect(host.getStats()!.stepCount).toBe(1);
+      expect(auditLogSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          code: 'portfolio_shadow_step',
+          mode: 'shadow',
+          securityCode: '600000.SH',
+          stepCount: 1,
+        }),
+        expect.any(String),
+      );
+    });
+
+    it('on mode bypasses legacy RealtimeKernelPool and routes portfolio-approved decisions cleanly to persistence and sink', async () => {
+      const clock: SignalClock = {
+        now: () => new Date('2026-09-08T09:35:00.000+08:00'),
+      };
+      const sinkOutputs: Array<
+        RealtimePortfolioDecisionOutput | RealtimePortfolioFlushOutput
+      > = [];
+      const decisionSink: RealtimePortfolioDecisionSink = {
+        onDecision: (output) => {
+          sinkOutputs.push(output);
+        },
+      };
+
+      const host = new RealtimePortfolioHostService(
+        new ConfigService({
+          REALTIME_PORTFOLIO_MODE: 'on',
+          REALTIME_STRATEGY_MODE: 'on',
+          REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+        }),
+        new SignalRuntimeMutex(),
+        new HealthStateService(),
+        makeMockSecurityRepo([{ id: 101, code: '600000.SH' }]) as never,
+        undefined,
+        undefined,
+        clock,
+        decisionSink,
+      );
+
+      const def = makeRuleDefinition({
+        definitionId: 42,
+        versionId: 2,
+        universe: [{ id: 101, code: '600000.SH' }],
+        periods: [Period.ONE_MIN],
+        closeGt: 10.0,
+      });
+      await host.assembleFromRegistry(makeRegistrySnapshot([def]));
+
+      const bar = makeMinuteBarWithSecurityId({
+        securityId: 101,
+        securityCode: '600000.SH',
+        shanghaiIso: '2026-09-08T09:30:00.000+08:00',
+        open: 10.4,
+        close: 10.5,
+      });
+      const marketData = {
+        loadRealtimeWindow: jest.fn().mockResolvedValue({ bars: [] }),
+        resolveRealtimeObservation: jest
+          .fn()
+          .mockResolvedValue({ outcome: 'sealed', bar }),
+      };
+      const legacyEvaluation = {
+        evaluate: jest.fn(),
+        hasGroupsWarmedFor: jest.fn(() => false),
+        reset: jest.fn(),
+        retainRegistryScopes: jest.fn(),
+        externalPeriodsFor: jest.fn(() => []),
+        warmup: jest.fn(),
+        diagnostics: jest.fn(() => ({
+          groupCount: 0,
+          rawBarCount: 0,
+          derivedBarCount: 0,
+          lastOutcome: null,
+        })),
+      };
+      const persistence = {
+        persist: jest.fn(async (candidate) => ({
+          outcome: 'created' as const,
+          alertEventId: 601,
+          candidate,
+        })),
+        publishGroupedDeliveries: jest.fn().mockResolvedValue(undefined),
+      };
+
+      const processor = new CandleFinalizedJobProcessor(
+        marketData,
+        () => [
+          {
+            definitionId: 42,
+            versionId: 2,
+            source: 'tdx',
+            period: 1,
+            kind: 'decision_flow',
+            flow: def.executionPlan.flow,
+            signalKind: StrategySignalKind.ENTRY,
+            requiredBarCount: 1,
+            contextRequirements: {},
+            ruleSnapshot: def.ruleSnapshot,
+          },
+        ],
+        () => clock.now(),
+        undefined,
+        legacyEvaluation as never,
+        30_000,
+        'on',
+        persistence,
+        undefined,
+        host,
+      );
+
+      const result = await processor.process(
+        CANDLE_FINALIZED_JOB_NAME,
+        sealedTriggerPayload(bar),
+      );
+
+      expect(result.outcome).toBe('completed');
+      // Legacy single-asset evaluation MUST NOT run in portfolio on mode (zero duplicate entries)
+      expect(legacyEvaluation.evaluate).not.toHaveBeenCalled();
+      expect(result.candidates).toHaveLength(1);
+      expect(result.candidates[0]).toMatchObject({
+        definitionId: 42,
+        versionId: 2,
+        securityId: 101,
+        signalKind: 'entry',
+      });
+      expect(persistence.persist).toHaveBeenCalledTimes(1);
+      expect(persistence.publishGroupedDeliveries).toHaveBeenCalledTimes(1);
+      expect(sinkOutputs).toHaveLength(1);
+      expect(sinkOutputs[0].mode).toBe('on');
+      expect(processor.diagnostics().lastOutcome).toBe('evaluated_matched');
+    });
+  });
+
+  /* ─── 6. 注入式 SignalClock 确定性测试 ─── */
+  describe('6. Injectable SignalClock determinism', () => {
+    it('strictly derives trading day, Redis key, activeFromEffectiveMs, and health timestamps from injected SignalClock instead of host wall clock', async () => {
+      // Fixed historical Tuesday far away from host wall clock
+      const fixedNow = new Date('2025-03-11T10:05:00.000+08:00');
+      const customClock: SignalClock = { now: () => fixedNow };
+
+      const redisKeysQueried: string[] = [];
+      const vfeFilterCalls: Array<Record<string, unknown>> = [];
+
+      const moduleRef = await Test.createTestingModule({
+        providers: [
+          {
+            provide: ConfigService,
+            useValue: new ConfigService({
+              REALTIME_PORTFOLIO_MODE: 'shadow',
+              REALTIME_STRATEGY_MODE: 'shadow',
+              REALTIME_PORTFOLIO_HYDRATION_LOOKBACK_DAYS: 3,
+              REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+            }),
+          },
+          { provide: SIGNAL_CLOCK, useValue: customClock },
+          SignalRuntimeMutex,
+          HealthStateService,
+          {
+            provide: 'SecurityRepository',
+            useValue: makeMockSecurityRepo([
+              { id: 201, code: '510300.SH', name: 'ETF300' },
+            ]),
+          },
+          {
+            provide: 'KRepository',
+            useValue: makeMockKRepo([]),
+          },
+          {
+            provide: 'VirtualFillEventEntityRepository',
+            useValue: makeMockVirtualFillRepo([], vfeFilterCalls),
+          },
+          {
+            provide: 'SignalRealtimeRedisService',
+            useValue: {
+              client: {
+                hgetall: jest.fn(async (key: string) => {
+                  redisKeysQueried.push(key);
+                  return {};
+                }),
+              },
+            },
+          },
+          {
+            provide: RealtimePortfolioHostService,
+            inject: [
+              ConfigService,
+              SignalRuntimeMutex,
+              HealthStateService,
+              'SecurityRepository',
+              SIGNAL_CLOCK,
+            ],
+            useFactory: (
+              cfg: ConfigService,
+              mutex: SignalRuntimeMutex,
+              health: HealthStateService,
+              secRepo: unknown,
+              clock: SignalClock,
+            ) =>
+              new RealtimePortfolioHostService(
+                cfg,
+                mutex,
+                health,
+                secRepo as never,
+                undefined,
+                undefined,
+                clock,
+              ),
+          },
+          {
+            provide: PortfolioHydrationService,
+            inject: [
+              ConfigService,
+              RealtimePortfolioHostService,
+              'KRepository',
+              'VirtualFillEventEntityRepository',
+              'SignalRealtimeRedisService',
+              SIGNAL_CLOCK,
+            ],
+            useFactory: (
+              cfg: ConfigService,
+              host: RealtimePortfolioHostService,
+              kRepo: unknown,
+              vfeRepo: unknown,
+              redis: unknown,
+              clock: SignalClock,
+            ) =>
+              new PortfolioHydrationService(
+                cfg,
+                host,
+                kRepo as never,
+                vfeRepo as never,
+                redis as never,
+                clock,
+              ),
+          },
+        ],
+      }).compile();
+
+      const hydration = moduleRef.get(PortfolioHydrationService);
+      const health = moduleRef.get(HealthStateService);
+
+      const snapshot = makeRegistrySnapshot([
+        makeRuleDefinition({
+          definitionId: 60,
+          versionId: 1,
+          universe: [{ id: 201, code: '510300.SH' }],
+          periods: [Period.DAY],
+          closeGt: 3.5,
+        }),
+      ]);
+
+      const result = await hydration.hydrateOnStartup(snapshot);
+
+      // Tuesday 2025-03-11 with lookback=3 trading days -> Fri 2025-03-07, Mon 2025-03-10, Tue 2025-03-11
+      expect(result.tradingDay).toBe('2025-03-11');
+      expect(result.activeFromTradingDay).toBe('2025-03-07');
+      expect(result.activeFromEffectiveMs).toBe(
+        new Date('2025-03-07T00:00:00.000+08:00').getTime(),
+      );
+      expect(redisKeysQueried).toEqual([
+        closedCandleKey('20250311', 'tdx', 201),
+      ]);
+      expect(vfeFilterCalls).toEqual([
+        {
+          activeFromTradingDay: '2025-03-07',
+          currentTradingDay: '2025-03-11',
+        },
+      ]);
+      expect(health.snapshot().portfolio?.lastHydratedAt).toBe(
+        fixedNow.toISOString(),
+      );
+
+      // Direct unit check: weekend clock (Sat 2025-03-08) skips weekend cleanly
+      const weekendWindow = resolveActiveFromWindow(
+        new Date('2025-03-08T12:00:00.000+08:00'),
+        2,
+        [],
+        [],
+      );
+      expect(weekendWindow.activeFromTradingDay).toBe('2025-03-06');
+
+      await moduleRef.close();
+    });
+  });
+});

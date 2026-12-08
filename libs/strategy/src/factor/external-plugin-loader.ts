@@ -18,6 +18,7 @@ export interface ExternalVirtualExitPolicyOptions
 
 export interface ExternalPortfolioContextEvaluator {
   readonly id: string;
+  readonly subscribedTicks?: readonly string[];
   evaluate(blackboard: unknown, slice: unknown): Promise<void> | void;
 }
 
@@ -33,6 +34,7 @@ export interface ExternalPortfolioExitPluginOptions
   readonly definitionId?: number;
   readonly versionId?: number;
   readonly evaluationPeriod?: number;
+  readonly enforceT1?: boolean;
   readonly intradaySurveillancePeriods?: readonly number[];
   readonly rules?: readonly unknown[];
   readonly bindings?: readonly unknown[];
@@ -47,6 +49,21 @@ export interface ExternalPortfolioExitPlugin {
     period: number,
   ): void;
   evaluateExit(input: unknown): unknown;
+}
+
+/**
+ * 纯结构化外部多层插件注册表契约（零反向依赖 `@app/portfolio-engine`）。
+ */
+export interface ExternalLayeredPluginRegistry {
+  readonly createContextEvaluators?: (
+    options?: ExternalPortfolioContextOptions,
+  ) => readonly ExternalPortfolioContextEvaluator[];
+  readonly createPositionExitPlugin?: (
+    options?: Readonly<Record<string, unknown>>,
+  ) => ExternalPortfolioExitPlugin | null | undefined;
+  readonly createVirtualExitAdapter?: (
+    options?: Readonly<Record<string, unknown>>,
+  ) => ExternalPortfolioExitPlugin | null | undefined;
 }
 
 const CANDIDATE_INDEX_FILES: readonly string[] = Object.freeze([
@@ -74,6 +91,74 @@ const EXCLUDED_EXPORT_KEYS: readonly string[] = Object.freeze([
   'default',
   'getPlugins',
 ]);
+
+const CONTEXT_EVALUATOR_FACTORY_EXPORT_NAMES: readonly string[] = Object.freeze(
+  [
+    'createContextBlackboardEvaluators',
+    'createPrivateContextBlackboardEvaluators',
+  ],
+);
+
+const POSITION_EXIT_PLUGIN_FACTORY_EXPORT_NAMES: readonly string[] =
+  Object.freeze(['createPositionExitPlugin', 'createLegacyVirtualExitAdapter']);
+
+const LAYERED_REGISTRY_FACTORY_EXPORT_NAME = 'createLayeredPluginRegistry';
+
+const ALPHA_ENTRY_ANCHOR_WRAPPER_EXPORT_NAME =
+  'wrapAlphaPluginWithEntryAnchors';
+
+/**
+ * 校验对象是否满足外部 `[0]` 背景板求值器契约
+ */
+export function isExternalPortfolioContextEvaluator(
+  obj: unknown,
+): obj is ExternalPortfolioContextEvaluator {
+  if (!obj || typeof obj !== 'object') {
+    return false;
+  }
+  const cand = obj as Record<string, unknown>;
+  if (
+    typeof cand.id !== 'string' ||
+    cand.id.trim().length === 0 ||
+    typeof cand.evaluate !== 'function'
+  ) {
+    return false;
+  }
+  if (
+    cand.subscribedTicks !== undefined &&
+    (!Array.isArray(cand.subscribedTicks) ||
+      !cand.subscribedTicks.every((tick) => typeof tick === 'string'))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 校验对象是否满足外部 `[4]` 独立持仓出场插件契约（含可选 `onPrewarmBar` 钩子）
+ */
+export function isExternalPortfolioExitPlugin(
+  obj: unknown,
+): obj is ExternalPortfolioExitPlugin {
+  if (!obj || typeof obj !== 'object') {
+    return false;
+  }
+  const cand = obj as Record<string, unknown>;
+  if (
+    typeof cand.id !== 'string' ||
+    cand.id.trim().length === 0 ||
+    typeof cand.evaluateExit !== 'function'
+  ) {
+    return false;
+  }
+  if (
+    cand.onPrewarmBar !== undefined &&
+    typeof cand.onPrewarmBar !== 'function'
+  ) {
+    return false;
+  }
+  return true;
+}
 
 /**
  * 校验对象是否满足 FactorPlugin 契约
@@ -195,6 +280,8 @@ export class ExternalFactorPluginLoader {
 
   /**
    * 发现并加载 PortfolioEngine `[0. 背景板层]` 外部黑板求值器。
+   * 依次探测标准导出工厂（`createContextBlackboardEvaluators` 等）以及
+   * `createLayeredPluginRegistry().createContextEvaluators`；未发现时安全返回空数组。
    */
   public static createPortfolioContextEvaluators(
     options?: ExternalPortfolioContextOptions,
@@ -202,30 +289,40 @@ export class ExternalFactorPluginLoader {
     if (this.disabled) {
       return [];
     }
-    const factory = this.findExportedFunction(
-      'createPrivateContextBlackboardEvaluators',
+
+    const directFactory = this.findFirstExportedFunction(
+      CONTEXT_EVALUATOR_FACTORY_EXPORT_NAMES,
     );
-    if (!factory) {
-      return [];
+    if (directFactory) {
+      try {
+        const evaluators = directFactory(options);
+        const normalized = filterValidContextEvaluators(evaluators);
+        if (normalized.length > 0) {
+          return normalized;
+        }
+      } catch {
+        // 容错降级至分层注册表探测
+      }
     }
-    try {
-      const evaluators = factory(options);
-      if (!Array.isArray(evaluators)) {
+
+    const layeredRegistry = this.tryCreateLayeredRegistry(options);
+    if (typeof layeredRegistry?.createContextEvaluators === 'function') {
+      try {
+        const evaluators = layeredRegistry.createContextEvaluators(options);
+        return filterValidContextEvaluators(evaluators);
+      } catch {
         return [];
       }
-      return evaluators.filter(
-        (ev): ev is ExternalPortfolioContextEvaluator =>
-          Boolean(ev) &&
-          typeof (ev as { id?: unknown }).id === 'string' &&
-          typeof (ev as { evaluate?: unknown }).evaluate === 'function',
-      );
-    } catch {
-      return [];
     }
+
+    return [];
   }
 
   /**
    * 发现并创建 PortfolioEngine `[4. 持仓退场/风控层]` 外部适配器。
+   * 依次探测标准导出工厂（`createPositionExitPlugin` 等）以及
+   * `createLayeredPluginRegistry().createPositionExitPlugin / createVirtualExitAdapter`；
+   * 未发现时安全返回 `null`。
    */
   public static createPortfolioExitPlugin(
     options?: ExternalPortfolioExitPluginOptions,
@@ -233,26 +330,55 @@ export class ExternalFactorPluginLoader {
     if (this.disabled) {
       return null;
     }
-    const factory = this.findExportedFunction('createLegacyVirtualExitAdapter');
-    if (!factory) {
-      return null;
-    }
-    try {
-      const plugin = factory(
-        options ? buildPrivateExitAdapterOptions(options) : undefined,
-      );
-      if (
-        !plugin ||
-        typeof (plugin as { id?: unknown }).id !== 'string' ||
-        typeof (plugin as { evaluateExit?: unknown }).evaluateExit !==
-          'function'
-      ) {
-        return null;
+
+    const adapterOptions = options
+      ? buildExternalExitAdapterOptions(options)
+      : undefined;
+
+    const directFactory = this.findFirstExportedFunction(
+      POSITION_EXIT_PLUGIN_FACTORY_EXPORT_NAMES,
+    );
+    if (directFactory) {
+      try {
+        const plugin = directFactory(adapterOptions);
+        if (isExternalPortfolioExitPlugin(plugin)) {
+          return plugin;
+        }
+      } catch {
+        // 容错降级至分层注册表探测
       }
-      return plugin as ExternalPortfolioExitPlugin;
-    } catch {
-      return null;
     }
+
+    const layeredRegistry = this.tryCreateLayeredRegistry(adapterOptions);
+    if (layeredRegistry) {
+      const layeredFactory =
+        typeof layeredRegistry.createPositionExitPlugin === 'function'
+          ? layeredRegistry.createPositionExitPlugin.bind(layeredRegistry)
+          : typeof layeredRegistry.createVirtualExitAdapter === 'function'
+            ? layeredRegistry.createVirtualExitAdapter.bind(layeredRegistry)
+            : null;
+      if (layeredFactory) {
+        try {
+          const plugin = layeredFactory(adapterOptions);
+          if (isExternalPortfolioExitPlugin(plugin)) {
+            return plugin;
+          }
+        } catch {
+          return null;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * `createPortfolioExitPlugin` 的可选返回语义包装：未发现时返回 `undefined`。
+   */
+  public static createPositionExitPlugin(
+    options?: ExternalPortfolioExitPluginOptions,
+  ): ExternalPortfolioExitPlugin | undefined {
+    return this.createPortfolioExitPlugin(options) ?? undefined;
   }
 
   /**
@@ -265,7 +391,7 @@ export class ExternalFactorPluginLoader {
       return plugin;
     }
     const wrapper = this.findExportedFunction(
-      'wrapAlphaPluginWithEntryAnchors',
+      ALPHA_ENTRY_ANCHOR_WRAPPER_EXPORT_NAME,
     );
     if (!wrapper) {
       return plugin;
@@ -276,6 +402,40 @@ export class ExternalFactorPluginLoader {
     } catch {
       return plugin;
     }
+  }
+
+  private static tryCreateLayeredRegistry(
+    options?: unknown,
+  ): ExternalLayeredPluginRegistry | null {
+    const factory = this.findExportedFunction(
+      LAYERED_REGISTRY_FACTORY_EXPORT_NAME,
+    );
+    if (!factory) {
+      return null;
+    }
+    try {
+      const registry =
+        factory.length > 0 && options !== undefined
+          ? factory(options)
+          : factory();
+      return registry && typeof registry === 'object'
+        ? (registry as ExternalLayeredPluginRegistry)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private static findFirstExportedFunction(
+    exportNames: readonly string[],
+  ): ((...args: unknown[]) => unknown) | null {
+    for (const exportName of exportNames) {
+      const fn = this.findExportedFunction(exportName);
+      if (fn) {
+        return fn;
+      }
+    }
+    return null;
   }
 
   private static findExportedFunction(
@@ -600,7 +760,27 @@ function buildPrivatePolicyOptions(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function buildPrivateExitAdapterOptions(
+function filterValidContextEvaluators(
+  raw: unknown,
+): readonly ExternalPortfolioContextEvaluator[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const valid: ExternalPortfolioContextEvaluator[] = [];
+  for (const item of raw) {
+    if (!isExternalPortfolioContextEvaluator(item)) {
+      continue;
+    }
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      valid.push(item);
+    }
+  }
+  return Object.freeze(valid);
+}
+
+function buildExternalExitAdapterOptions(
   options: ExternalPortfolioExitPluginOptions,
 ): Readonly<Record<string, unknown>> {
   const out: Record<string, unknown> = {
@@ -617,6 +797,9 @@ function buildPrivateExitAdapterOptions(
   }
   if (options.evaluationPeriod !== undefined) {
     out.evaluationPeriod = options.evaluationPeriod;
+  }
+  if (options.enforceT1 !== undefined) {
+    out.enforceT1 = options.enforceT1;
   }
   if (
     options.surveillancePeriods !== undefined &&

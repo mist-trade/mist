@@ -1,5 +1,19 @@
-import type { RealtimeStrategyMode } from '@app/config';
+import type { RealtimePortfolioMode, RealtimeStrategyMode } from '@app/config';
 import type { BaseHealthVo, HealthStatus } from '@app/transport';
+
+export interface SignalPortfolioHealthVo {
+  readonly mode: RealtimePortfolioMode;
+  readonly hydrated: boolean;
+  readonly stepCount: number;
+  readonly fillCount: number;
+  readonly duplicateCount: number;
+  readonly outOfOrderCount: number;
+  readonly activeLockoutCount: number;
+  readonly hasPendingNextBarBatch: boolean;
+  readonly reconciliationMismatchCount: number;
+  readonly lastHydratedAt: string | null;
+  readonly lastFailureCode: string | null;
+}
 
 export interface SignalHealthVo extends BaseHealthVo {
   status: HealthStatus;
@@ -75,4 +89,5 @@ export interface SignalHealthVo extends BaseHealthVo {
     tradingDayRolloverCount: number;
     lastCleanupOutcome: 'consumer_removed' | 'trading_day_rolled_over' | null;
   };
+  portfolio?: SignalPortfolioHealthVo;
 }

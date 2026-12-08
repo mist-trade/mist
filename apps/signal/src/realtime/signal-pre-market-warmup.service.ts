@@ -12,6 +12,11 @@ import { HealthStateService } from '../health/health-state.service';
 import { TimezoneService } from '@app/timezone';
 import { CandleFinalizedJobProcessor } from './candle-finalized-job.processor';
 import { SignalRuntimeMutex } from '../signal-runtime-mutex.service';
+import {
+  SIGNAL_CLOCK,
+  SYSTEM_SIGNAL_CLOCK,
+  type SignalClock,
+} from './portfolio';
 
 /**
  * 盘前策略内核池预热编排（09:20 屏障）：
@@ -23,6 +28,8 @@ import { SignalRuntimeMutex } from '../signal-runtime-mutex.service';
 export class SignalPreMarketWarmupService {
   private readonly logger = new Logger(SignalPreMarketWarmupService.name);
 
+  private readonly clock: SignalClock;
+
   constructor(
     private readonly registry: SignalRegistryService,
     private readonly processor: CandleFinalizedJobProcessor,
@@ -31,13 +38,18 @@ export class SignalPreMarketWarmupService {
     @Optional()
     @Inject(SignalRuntimeMutex)
     private readonly runtimeMutex?: SignalRuntimeMutex,
-  ) {}
+    @Optional()
+    @Inject(SIGNAL_CLOCK)
+    clock?: SignalClock,
+  ) {
+    this.clock = clock ?? SYSTEM_SIGNAL_CLOCK;
+  }
 
   @Cron(CRON_PRE_MARKET_STRATEGY_WARMUP_0920, {
     timeZone: ASIA_SHANGHAI_TIMEZONE,
   })
   async handlePreMarketWarmup(): Promise<void> {
-    const now = new Date();
+    const now = this.clock.now();
     try {
       if (!(await this.timezoneService.isTradingDay(now))) {
         this.logger.log('pre-market warmup skipped: non-trading day');

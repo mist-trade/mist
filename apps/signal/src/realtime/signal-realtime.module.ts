@@ -1,8 +1,8 @@
-import { Module } from '@nestjs/common';
+import { Module, type Provider } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BullModule } from '@nestjs/bullmq';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { K } from '@app/shared-data';
+import { K, Security, VirtualFillEventEntity } from '@app/shared-data';
 import {
   parseRedisConnectionUrl,
   STRATEGY_TRIGGER_BULLMQ_PREFIX,
@@ -17,18 +17,45 @@ import { SignalRegistryService } from '../signal-registry.service';
 import { SignalRealtimeStartupService } from './signal-realtime-startup.service';
 import { LiveStrategyPersistenceService } from './live-strategy-persistence.service';
 import { StrategyAlertDeliveryHandoffModule } from './notification/strategy-alert-delivery-handoff.module';
-import { resolveRealtimeStrategyMode } from '@app/config';
+import {
+  resolveRealtimePortfolioMode,
+  resolveRealtimeStrategyMode,
+  type RealtimePortfolioMode,
+} from '@app/config';
 import { TimezoneModule } from '@app/timezone';
 import { SignalPreMarketWarmupService } from './signal-pre-market-warmup.service';
 import { RuntimeObservabilityService } from '../observability/runtime-observability.service';
 import { RealtimeKernelPool } from '@app/strategy';
 import { RealtimeStrategyEvaluationService } from '@app/signal';
+import {
+  PORTFOLIO_MODE_OFF,
+  PortfolioHydrationService,
+  RealtimePortfolioHostService,
+  SIGNAL_CLOCK,
+  SYSTEM_SIGNAL_CLOCK,
+  type SignalClock,
+} from './portfolio';
+
+const DEFAULT_STRATEGY_JOB_TIMEOUT_MS = 30_000;
+const ENV_KEY_REDIS_URL = 'MIST_REALTIME_REDIS_URL';
+const ENV_KEY_JOB_TIMEOUT_MS = 'REALTIME_STRATEGY_JOB_TIMEOUT_MS';
+const ENV_KEY_STRATEGY_MODE = 'REALTIME_STRATEGY_MODE';
+
+/** 按 `REALTIME_PORTFOLIO_MODE` 条件注册组合运行时宿主与水合服务（`off` 模式零注册）。 */
+export function signalPortfolioProvidersForMode(
+  mode: RealtimePortfolioMode,
+): Provider[] {
+  if (mode === PORTFOLIO_MODE_OFF) {
+    return [];
+  }
+  return [RealtimePortfolioHostService, PortfolioHydrationService];
+}
 
 @Module({
   imports: [
     SignalRegistryModule,
     TimezoneModule,
-    TypeOrmModule.forFeature([K]),
+    TypeOrmModule.forFeature([K, Security, VirtualFillEventEntity]),
     BullModule.forRootAsync({
       inject: [ConfigService],
       extraOptions: { manualRegistration: true },
@@ -36,7 +63,7 @@ import { RealtimeStrategyEvaluationService } from '@app/signal';
         return {
           prefix: STRATEGY_TRIGGER_BULLMQ_PREFIX,
           connection: redisConnectionOptions(
-            config.get<string>('MIST_REALTIME_REDIS_URL') ?? '',
+            config.get<string>(ENV_KEY_REDIS_URL) ?? '',
           ),
         };
       },
@@ -45,9 +72,16 @@ import { RealtimeStrategyEvaluationService } from '@app/signal';
     StrategyAlertDeliveryHandoffModule,
   ],
   providers: [
+    {
+      provide: SIGNAL_CLOCK,
+      useValue: SYSTEM_SIGNAL_CLOCK,
+    },
     SignalRealtimeRedisService,
     SignalStrategyMarketDataAdapter,
     LiveStrategyPersistenceService,
+    ...signalPortfolioProvidersForMode(
+      resolveRealtimePortfolioMode(process.env.REALTIME_PORTFOLIO_MODE),
+    ),
     {
       provide: RealtimeKernelPool,
       inject: [SignalStrategyMarketDataAdapter],
@@ -69,6 +103,8 @@ import { RealtimeStrategyEvaluationService } from '@app/signal';
         LiveStrategyPersistenceService,
         RuntimeObservabilityService,
         RealtimeStrategyEvaluationService,
+        SIGNAL_CLOCK,
+        { token: RealtimePortfolioHostService, optional: true },
       ],
       useFactory(
         marketData: SignalStrategyMarketDataAdapter,
@@ -77,20 +113,24 @@ import { RealtimeStrategyEvaluationService } from '@app/signal';
         persistence: LiveStrategyPersistenceService,
         runtimeObservability: RuntimeObservabilityService,
         evaluation: RealtimeStrategyEvaluationService,
+        clock: SignalClock,
+        portfolioHost?: RealtimePortfolioHostService,
       ) {
         return new CandleFinalizedJobProcessor(
           marketData,
           (securityId, source) =>
             registry.executionPlansFor(securityId, source),
-          () => new Date(),
+          () => clock.now(),
           undefined,
           evaluation,
-          config.get<number>('REALTIME_STRATEGY_JOB_TIMEOUT_MS') ?? 30_000,
+          config.get<number>(ENV_KEY_JOB_TIMEOUT_MS) ??
+            DEFAULT_STRATEGY_JOB_TIMEOUT_MS,
           resolveRealtimeStrategyMode(
-            config.get<string>('REALTIME_STRATEGY_MODE'),
+            config.get<string>(ENV_KEY_STRATEGY_MODE),
           ) as 'shadow' | 'on',
           persistence,
           runtimeObservability,
+          portfolioHost,
         );
       },
     },

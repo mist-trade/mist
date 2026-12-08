@@ -29,6 +29,16 @@ import {
 } from './live-strategy-persistence.service';
 import type { RuntimeObservabilityService } from '../observability/runtime-observability.service';
 import { formatShanghaiDateString } from '@app/timezone';
+import {
+  PORTFOLIO_DECISION_OUTCOME_MATCHED,
+  PORTFOLIO_DECISION_OUTCOME_NOT_MATCHED,
+  PORTFOLIO_MODE_OFF,
+  PORTFOLIO_MODE_ON,
+  PORTFOLIO_MODE_SHADOW,
+  type RealtimePortfolioTriggerPort,
+} from './portfolio';
+
+const STAGE_ANALYSIS_EVALUATION = 'analysis_evaluation';
 
 export type CandleFinalizedJobOutcome =
   | 'completed'
@@ -79,6 +89,10 @@ export class CandleFinalizedJobProcessor {
   private lastJobAcceptedTriggerTime: string | null = null;
   private lastJobEvaluationStarted = false;
   private lastJobEvaluated = false;
+  private lastPortfolioOutcome:
+    | typeof PORTFOLIO_DECISION_OUTCOME_MATCHED
+    | typeof PORTFOLIO_DECISION_OUTCOME_NOT_MATCHED
+    | null = null;
   private warmedTradingDay: string | null = null;
   private lastWarmupReport: PreMarketWarmupReport | null = null;
 
@@ -104,6 +118,7 @@ export class CandleFinalizedJobProcessor {
       RuntimeObservabilityService,
       'recordTradingDayRollover' | 'recordConsumerRemoval'
     >,
+    private readonly portfolioHost?: RealtimePortfolioTriggerPort,
   ) {}
 
   async process(
@@ -113,6 +128,7 @@ export class CandleFinalizedJobProcessor {
     this.lastJobAcceptedTriggerTime = null;
     this.lastJobEvaluationStarted = false;
     this.lastJobEvaluated = false;
+    this.lastPortfolioOutcome = null;
     this.lastPersistenceOutcome = null;
     const deadlineAt = this.now().getTime() + this.jobTimeoutMs;
     if (jobName !== CANDLE_FINALIZED_JOB_NAME) {
@@ -176,12 +192,29 @@ export class CandleFinalizedJobProcessor {
       throw new Error('conflicting candle finalization identity');
     }
 
+    const portfolioMode = this.portfolioHost?.mode ?? PORTFOLIO_MODE_OFF;
+    const isPortfolioOn =
+      this.portfolioHost !== undefined && portfolioMode === PORTFOLIO_MODE_ON;
+    const isPortfolioShadow =
+      this.portfolioHost !== undefined &&
+      portfolioMode === PORTFOLIO_MODE_SHADOW;
+
     let pendingCommit: PendingFinalizationCommit;
     if (pendingPrior && triggerMs === pendingPrior.timestampMs) {
       if (!sameFinalizationIdentity(pendingPrior, trigger.outcome, sealedBar)) {
         throw new Error('conflicting candle finalization identity');
       }
       pendingCommit = pendingPrior;
+    } else if (isPortfolioOn) {
+      pendingCommit = {
+        timestampMs: triggerMs,
+        outcome: trigger.outcome,
+        bar: sealedBar,
+        emitted: [],
+        evaluatedByBar: new Map(),
+        persistedByCandidate: new Map(),
+      };
+      this.pendingCommits.set(cursorKey, pendingCommit);
     } else {
       const derivedPeriods = collectDerivedPeriods(
         executionPlans,
@@ -210,29 +243,68 @@ export class CandleFinalizedJobProcessor {
       readonly candKey: string;
       readonly candidate: ShadowStrategyCandidate;
     }[] = [];
-    for (
-      let barIndex = 0;
-      barIndex < pendingCommit.emitted.length;
-      barIndex += 1
-    ) {
-      const bar = pendingCommit.emitted[barIndex];
+
+    if (isPortfolioOn) {
       this.lastJobEvaluationStarted = true;
-      let evaluated = pendingCommit.evaluatedByBar.get(barIndex);
-      if (!evaluated) {
-        evaluated = await this.runStage(deadlineAt, 'analysis_evaluation', () =>
-          this.evaluation.evaluate(bar, executionPlans),
+      let portfolioCandidates = pendingCommit.evaluatedByBar.get(0);
+      if (!portfolioCandidates) {
+        const portfolioOutput = await this.runStage(
+          deadlineAt,
+          STAGE_ANALYSIS_EVALUATION,
+          () =>
+            this.portfolioHost!.onMinuteCandleTrigger({
+              trigger,
+              sealedBar,
+            }),
         );
-        pendingCommit.evaluatedByBar.set(barIndex, evaluated);
+        portfolioCandidates = portfolioOutput?.candidates ?? [];
+        pendingCommit.evaluatedByBar.set(0, portfolioCandidates);
       }
       this.lastJobEvaluated = true;
+      this.lastPortfolioOutcome =
+        portfolioCandidates.length > 0
+          ? PORTFOLIO_DECISION_OUTCOME_MATCHED
+          : PORTFOLIO_DECISION_OUTCOME_NOT_MATCHED;
 
-      for (let candIndex = 0; candIndex < evaluated.length; candIndex += 1) {
-        const candidate = evaluated[candIndex];
+      for (
+        let candIndex = 0;
+        candIndex < portfolioCandidates.length;
+        candIndex += 1
+      ) {
+        const candidate = portfolioCandidates[candIndex];
         indexedCandidates.push({
-          candKey: `${barIndex}:${candIndex}`,
+          candKey: `0:${candIndex}`,
           candidate,
         });
         candidates.push(candidate);
+      }
+    } else {
+      for (
+        let barIndex = 0;
+        barIndex < pendingCommit.emitted.length;
+        barIndex += 1
+      ) {
+        const bar = pendingCommit.emitted[barIndex];
+        this.lastJobEvaluationStarted = true;
+        let evaluated = pendingCommit.evaluatedByBar.get(barIndex);
+        if (!evaluated) {
+          evaluated = await this.runStage(
+            deadlineAt,
+            STAGE_ANALYSIS_EVALUATION,
+            () => this.evaluation.evaluate(bar, executionPlans),
+          );
+          pendingCommit.evaluatedByBar.set(barIndex, evaluated);
+        }
+        this.lastJobEvaluated = true;
+
+        for (let candIndex = 0; candIndex < evaluated.length; candIndex += 1) {
+          const candidate = evaluated[candIndex];
+          indexedCandidates.push({
+            candKey: `${barIndex}:${candIndex}`,
+            candidate,
+          });
+          candidates.push(candidate);
+        }
       }
     }
 
@@ -321,6 +393,20 @@ export class CandleFinalizedJobProcessor {
         );
       }
     }
+
+    if (isPortfolioShadow) {
+      try {
+        await this.portfolioHost!.onMinuteCandleTrigger({
+          trigger,
+          sealedBar,
+        });
+      } catch (error) {
+        this.logger?.warn?.(
+          `portfolio shadow trigger failed (primary signal flow unaffected): ${String(error)}`,
+        );
+      }
+    }
+
     return Object.freeze({
       outcome: 'completed',
       candidates: Object.freeze(candidates),
@@ -331,7 +417,9 @@ export class CandleFinalizedJobProcessor {
     const evaluation = this.evaluation.diagnostics();
     return Object.freeze({
       ...evaluation,
-      lastOutcome: this.lastJobEvaluated ? evaluation.lastOutcome : null,
+      lastOutcome: this.lastJobEvaluated
+        ? (this.lastPortfolioOutcome ?? evaluation.lastOutcome)
+        : null,
       lastPersistenceOutcome: this.lastPersistenceOutcome,
       acceptedTriggerTime: this.lastJobAcceptedTriggerTime,
       evaluationStarted: this.lastJobEvaluationStarted,

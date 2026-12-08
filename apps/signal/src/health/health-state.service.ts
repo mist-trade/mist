@@ -1,10 +1,14 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import {
+  resolveRealtimePortfolioMode,
   resolveRealtimeStrategyMode,
+  type RealtimePortfolioMode,
   type RealtimeStrategyMode,
 } from '@app/config';
-import type { SignalHealthVo } from './health.vo';
+import type { SignalHealthVo, SignalPortfolioHealthVo } from './health.vo';
 import { RuntimeObservabilityService } from '../observability/runtime-observability.service';
+
+const PORTFOLIO_OFF_MODE: RealtimePortfolioMode = 'off';
 
 @Injectable()
 export class HealthStateService {
@@ -21,6 +25,10 @@ export class HealthStateService {
   }
   private readonly realtimeMode: RealtimeStrategyMode =
     resolveRealtimeStrategyMode(process.env.REALTIME_STRATEGY_MODE);
+  private portfolio: SignalPortfolioHealthVo | undefined =
+    initialPortfolioHealthState(
+      resolveRealtimePortfolioMode(process.env.REALTIME_PORTFOLIO_MODE),
+    );
   private registry: SignalHealthVo['registry'] = {
     ready: false,
     generation: 0,
@@ -210,7 +218,12 @@ export class HealthStateService {
       evaluation: { ...this.evaluation },
       preMarketWarmup: { ...this.preMarketWarmup },
       runtime: this.runtime.snapshot(),
+      ...(this.portfolio ? { portfolio: { ...this.portfolio } } : {}),
     };
+  }
+
+  recordPortfolioState(state: SignalPortfolioHealthVo): void {
+    this.portfolio = { ...state };
   }
 
   /** 盘前预热结果上屏：失败只记有界原因，绝不置服务 unready。 */
@@ -241,4 +254,25 @@ export class HealthStateService {
       lastFailureCode: report.failedTargets[0]?.reason ?? null,
     };
   }
+}
+
+function initialPortfolioHealthState(
+  mode: RealtimePortfolioMode,
+): SignalPortfolioHealthVo | undefined {
+  if (mode === PORTFOLIO_OFF_MODE) {
+    return undefined;
+  }
+  return {
+    mode,
+    hydrated: false,
+    stepCount: 0,
+    fillCount: 0,
+    duplicateCount: 0,
+    outOfOrderCount: 0,
+    activeLockoutCount: 0,
+    hasPendingNextBarBatch: false,
+    reconciliationMismatchCount: 0,
+    lastHydratedAt: null,
+    lastFailureCode: null,
+  };
 }

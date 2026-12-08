@@ -335,6 +335,32 @@ export const signalEnvSchema = commonEnvSchema.append({
     .integer()
     .positive()
     .default(30_000),
+  REALTIME_PORTFOLIO_MODE: Joi.string()
+    .valid('off', 'shadow', 'on')
+    .default('off')
+    .description(
+      'off=disabled (default); shadow=mirror 1m triggers into portfolio runtime with audit log only; on=portfolio runtime drives decisions',
+    ),
+  REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: Joi.number()
+    .positive()
+    .default(1_000_000)
+    .description(
+      'Initial seed capital in yuan for RealtimePortfolioRuntime ledger',
+    ),
+  REALTIME_PORTFOLIO_HYDRATION_LOOKBACK_DAYS: Joi.number()
+    .integer()
+    .positive()
+    .default(30)
+    .description(
+      'Active replay lookback window in trading days for startup portfolio hydration',
+    ),
+  REALTIME_PORTFOLIO_FLUSH_GRACE_MS: Joi.number()
+    .integer()
+    .min(0)
+    .default(3_000)
+    .description(
+      'Bounded grace period in ms before forcing flushUpTo on incomplete cross-section (0=explicit flush only)',
+    ),
 });
 
 /**
@@ -477,6 +503,7 @@ export const backtestEnvSchema = commonEnvSchema
   }, 'backtest listener port relationship');
 
 export type RealtimeStrategyMode = RealtimeProductizationMode;
+export type RealtimePortfolioMode = RealtimeProductizationMode;
 
 /**
  * Mock mode reads the same env the schema validates; single source of truth.
@@ -497,5 +524,17 @@ export function resolveRealtimeStrategyMode(
   }
   throw new Error(
     `Unsupported REALTIME_STRATEGY_MODE=${JSON.stringify(value)}; expected off, shadow or on`,
+  );
+}
+
+export function resolveRealtimePortfolioMode(
+  value: string | undefined,
+): RealtimePortfolioMode {
+  const normalized = (value ?? 'off').trim().toLowerCase();
+  if (normalized === 'off' || normalized === 'shadow' || normalized === 'on') {
+    return normalized;
+  }
+  throw new Error(
+    `Unsupported REALTIME_PORTFOLIO_MODE=${JSON.stringify(value)}; expected off, shadow or on`,
   );
 }

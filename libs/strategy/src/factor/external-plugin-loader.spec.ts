@@ -3,6 +3,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   ExternalFactorPluginLoader,
+  isExternalPortfolioContextEvaluator,
+  isExternalPortfolioExitPlugin,
   isFactorPlugin,
 } from './external-plugin-loader';
 import { InMemoryFactorPluginRegistry } from './factor-plugin-registry';
@@ -466,6 +468,157 @@ describe('ExternalFactorPluginLoader', () => {
         }
         discoverSpy.mockRestore();
       }
+    });
+  });
+
+  describe('Generic [0] context blackboard & [4] position exit discovery ports', () => {
+    it('discovers direct createContextBlackboardEvaluators and createPositionExitPlugin (with onPrewarmBar)', () => {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mist-plugin-l0l4-'));
+      const testFile = path.join(tempDir, 'index.js');
+      fs.writeFileSync(
+        testFile,
+        `
+        const prewarmEvents = [];
+        exports.createContextBlackboardEvaluators = (opts) => [
+          {
+            id: 'ext.context.synthetic_regime',
+            subscribedTicks: ['BAR_CLOSE_5M', 'MARKET_CLOSE_1500'],
+            evaluate(blackboard, slice) {
+              return { ok: true, securityCodes: opts?.securityCodes ?? [], slice };
+            },
+          },
+          { id: '', evaluate: () => {} },
+        ];
+        exports.createPositionExitPlugin = (opts) => ({
+          id: 'ext.exit.synthetic_guard',
+          onPrewarmBar(strategyId, securityCode, bar, period) {
+            prewarmEvents.push({ strategyId, securityCode, bar, period, opts });
+          },
+          evaluateExit(input) {
+            return { nextState: { mode: 'MERGED', meta: { prewarmCount: prewarmEvents.length, input } } };
+          },
+        });
+      `,
+        'utf8',
+      );
+
+      ExternalFactorPluginLoader.setCustomPaths([tempDir]);
+
+      const evaluators =
+        ExternalFactorPluginLoader.createPortfolioContextEvaluators({
+          securityCodes: ['600000.SH'],
+        });
+      expect(evaluators).toHaveLength(1);
+      expect(evaluators[0].id).toBe('ext.context.synthetic_regime');
+      expect(evaluators[0].subscribedTicks).toEqual([
+        'BAR_CLOSE_5M',
+        'MARKET_CLOSE_1500',
+      ]);
+      expect(isExternalPortfolioContextEvaluator(evaluators[0])).toBe(true);
+
+      const exitPlugin = ExternalFactorPluginLoader.createPositionExitPlugin({
+        executionMode: 'next_bar_open',
+        enforceT1: true,
+        evaluationPeriod: 30,
+        surveillancePeriods: [5],
+      });
+      expect(exitPlugin).toBeDefined();
+      expect(exitPlugin?.id).toBe('ext.exit.synthetic_guard');
+      expect(typeof exitPlugin?.onPrewarmBar).toBe('function');
+      expect(isExternalPortfolioExitPlugin(exitPlugin)).toBe(true);
+
+      exitPlugin?.onPrewarmBar?.('s1', '600000.SH', { close: 10 }, 30);
+      const evalRes = exitPlugin?.evaluateExit({ tick: 1 }) as {
+        nextState: { meta: { prewarmCount: number } };
+      };
+      expect(evalRes.nextState.meta.prewarmCount).toBe(1);
+    });
+
+    it('discovers [0] and [4] adapters via createLayeredPluginRegistry fallback', () => {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mist-plugin-layered-'));
+      const testFile = path.join(tempDir, 'index.js');
+      fs.writeFileSync(
+        testFile,
+        `
+        exports.createLayeredPluginRegistry = () => ({
+          createContextEvaluators(opts) {
+            return [
+              {
+                id: 'ext.layered.ctx_eval',
+                evaluate() {},
+                meta: opts,
+              },
+            ];
+          },
+          createVirtualExitAdapter(opts) {
+            return {
+              id: 'ext.layered.exit_adapter',
+              onPrewarmBar() {},
+              evaluateExit() {
+                return { nextState: { mode: 'MERGED', meta: { opts } } };
+              },
+            };
+          },
+        });
+      `,
+        'utf8',
+      );
+
+      ExternalFactorPluginLoader.setCustomPaths([tempDir]);
+
+      const evaluators =
+        ExternalFactorPluginLoader.createPortfolioContextEvaluators({
+          securityCodes: ['000001.SZ'],
+        });
+      expect(evaluators).toHaveLength(1);
+      expect(evaluators[0].id).toBe('ext.layered.ctx_eval');
+
+      const exitPlugin = ExternalFactorPluginLoader.createPortfolioExitPlugin({
+        evaluationPeriod: 1440,
+        surveillancePeriods: [5],
+      });
+      expect(exitPlugin).not.toBeNull();
+      expect(exitPlugin?.id).toBe('ext.layered.exit_adapter');
+      expect(typeof exitPlugin?.onPrewarmBar).toBe('function');
+    });
+
+    it('safely falls back to empty array / null / undefined when optional [0]/[4] exports are absent or disabled', () => {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mist-plugin-absent-'));
+      const testFile = path.join(tempDir, 'index.js');
+      fs.writeFileSync(
+        testFile,
+        `
+        exports.plugins = [
+          {
+            id: 'plugin.synthetic.alpha_only',
+            name: 'Alpha Only',
+            category: 'TECHNICAL',
+            version: '1.0.0',
+            description: 'No layered hooks',
+            evaluate: async () => ({ action: 'NEUTRAL', reason: 'ok' }),
+          },
+        ];
+      `,
+        'utf8',
+      );
+
+      ExternalFactorPluginLoader.setCustomPaths([tempDir]);
+      expect(
+        ExternalFactorPluginLoader.createPortfolioContextEvaluators(),
+      ).toEqual([]);
+      expect(ExternalFactorPluginLoader.createPortfolioExitPlugin()).toBeNull();
+      expect(
+        ExternalFactorPluginLoader.createPositionExitPlugin(),
+      ).toBeUndefined();
+
+      ExternalFactorPluginLoader.setDisabled(true);
+      expect(
+        ExternalFactorPluginLoader.createPortfolioContextEvaluators(),
+      ).toEqual([]);
+      expect(ExternalFactorPluginLoader.createPortfolioExitPlugin()).toBeNull();
+      expect(
+        ExternalFactorPluginLoader.createPositionExitPlugin(),
+      ).toBeUndefined();
     });
   });
 });
