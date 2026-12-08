@@ -8,11 +8,9 @@ import {
 import { BullRegistrar } from '@nestjs/bullmq';
 import { SignalRegistryService } from '../signal-registry.service';
 import { CandleFinalizedJobProcessor } from './candle-finalized-job.processor';
-import { SignalPreMarketWarmupService } from './signal-pre-market-warmup.service';
 import { HealthStateService } from '../health/health-state.service';
 import { SignalRuntimeMutex } from '../signal-runtime-mutex.service';
 import {
-  PORTFOLIO_MODE_ON,
   PortfolioHydrationService,
   RealtimePortfolioHostService,
 } from './portfolio';
@@ -27,7 +25,6 @@ export class SignalRealtimeStartupService
     private readonly registry: SignalRegistryService,
     private readonly registrar: BullRegistrar,
     private readonly processor: CandleFinalizedJobProcessor,
-    private readonly warmupService: SignalPreMarketWarmupService,
     private readonly healthState: HealthStateService,
     @Optional()
     @Inject(SignalRuntimeMutex)
@@ -60,11 +57,6 @@ export class SignalRealtimeStartupService
     });
     this.registrar.register();
     this.healthState.recordWorkerRunning(true);
-    // 注册表就绪后异步补热（幂等、不阻塞启动）；09:20 cron 为每日主屏障
-    // 组合运行时 on 模式已由 PortfolioHydrationService 完成全量水合，跳过老单标内核预热
-    if (this.portfolioHost?.mode !== PORTFOLIO_MODE_ON) {
-      void this.warmupService.handlePreMarketWarmup();
-    }
   }
 
   onModuleDestroy(): void {

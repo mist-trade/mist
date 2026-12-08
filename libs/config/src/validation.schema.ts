@@ -329,18 +329,15 @@ export const signalEnvSchema = commonEnvSchema.append({
   SIGNAL_RPC_PORT: Joi.number().port().default(9010),
   REALTIME_STRATEGY_MODE: Joi.string()
     .valid('off', 'shadow', 'on')
-    .default('off'),
+    .default('off')
+    .description(
+      'off=disabled (zero Redis/BullMQ/portfolio runtime); shadow=hydrate & run portfolio runtime with audit log only (0 DB writes / 0 alerts); on=live portfolio runtime persistence & alert dispatch',
+    ),
   MIST_REALTIME_REDIS_URL: Joi.string().uri().allow('').default(''),
   REALTIME_STRATEGY_JOB_TIMEOUT_MS: Joi.number()
     .integer()
     .positive()
     .default(30_000),
-  REALTIME_PORTFOLIO_MODE: Joi.string()
-    .valid('off', 'shadow', 'on')
-    .default('off')
-    .description(
-      'off=disabled (default); shadow=mirror 1m triggers into portfolio runtime with audit log only; on=portfolio runtime drives decisions',
-    ),
   REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: Joi.number()
     .positive()
     .default(1_000_000)
@@ -503,7 +500,6 @@ export const backtestEnvSchema = commonEnvSchema
   }, 'backtest listener port relationship');
 
 export type RealtimeStrategyMode = RealtimeProductizationMode;
-export type RealtimePortfolioMode = RealtimeProductizationMode;
 
 /**
  * Mock mode reads the same env the schema validates; single source of truth.
@@ -524,17 +520,5 @@ export function resolveRealtimeStrategyMode(
   }
   throw new Error(
     `Unsupported REALTIME_STRATEGY_MODE=${JSON.stringify(value)}; expected off, shadow or on`,
-  );
-}
-
-export function resolveRealtimePortfolioMode(
-  value: string | undefined,
-): RealtimePortfolioMode {
-  const normalized = (value ?? 'off').trim().toLowerCase();
-  if (normalized === 'off' || normalized === 'shadow' || normalized === 'on') {
-    return normalized;
-  }
-  throw new Error(
-    `Unsupported REALTIME_PORTFOLIO_MODE=${JSON.stringify(value)}; expected off, shadow or on`,
   );
 }

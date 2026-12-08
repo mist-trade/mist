@@ -27,7 +27,6 @@ import {
 } from '../../apps/mist/src/realtime/realtime-security-allowlist.service';
 import type { SignalRegistryDefinition } from '../../apps/signal/src/signal-registry.types';
 import { PENDING_SWEEP_STALENESS_MS } from '../../apps/notification/src/delivery/pending-alert-delivery-sweep.service';
-import { NotificationTradingEngine } from '../../apps/notification/src/trading/trading-engine.provider';
 import {
   EndToEndRealtimeReplayHarness,
   assertVirtualFillsZeroLiParityWithPortfolioFills,
@@ -349,7 +348,6 @@ function assertAllSignalsCarryPortfolioAlertV1(
 
 describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> apps/notification)', () => {
   let globalFetchSpy: jest.SpyInstance;
-  let legacyEngineDecideSpy: jest.SpyInstance;
 
   beforeEach(() => {
     ExternalFactorPluginLoader.setDisabled(true);
@@ -359,14 +357,9 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
       .mockRejectedValue(
         new Error('FORBIDDEN: real network fetch must never run during replay'),
       );
-    legacyEngineDecideSpy = jest.spyOn(
-      NotificationTradingEngine.prototype,
-      'decide',
-    );
   });
 
   afterEach(() => {
-    legacyEngineDecideSpy.mockRestore();
     globalFetchSpy.mockRestore();
     jest.restoreAllMocks();
     ExternalFactorPluginLoader.resetConfiguration();
@@ -576,7 +569,6 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
       assertAllNotificationsDeliveredViaSpy(view, 2, globalFetchSpy);
       assertAllSignalsCarryPortfolioAlertV1(view);
       assertVirtualFillsZeroLiParityWithPortfolioFills(view);
-      expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
       expect(
         view.signals.some((s) => s.signalKind === StrategySignalKind.ENTRY),
       ).toBe(true);
@@ -749,7 +741,6 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
     assertAllNotificationsDeliveredViaSpy(finalView, 1, globalFetchSpy);
     assertAllSignalsCarryPortfolioAlertV1(finalView);
     assertVirtualFillsZeroLiParityWithPortfolioFills(finalView);
-    expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
     expect(
       finalView.feishuRequests
         .map(extractFeishuText)
@@ -911,7 +902,6 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
     assertAllNotificationsDeliveredViaSpy(finalView, 2, globalFetchSpy);
     assertAllSignalsCarryPortfolioAlertV1(finalView);
     assertVirtualFillsZeroLiParityWithPortfolioFills(finalView);
-    expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
   });
 
   /* ─── 场景 4：停牌缺席与涨跌停顺延（Suspension & Limit-Down/Limit-Up Deferral） ─── */
@@ -1164,7 +1154,6 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
       assertAllNotificationsDeliveredViaSpy(finalView, 3, globalFetchSpy);
       assertAllSignalsCarryPortfolioAlertV1(finalView);
       assertVirtualFillsZeroLiParityWithPortfolioFills(finalView);
-      expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
       expect(
         finalView.feishuRequests
           .map(extractFeishuText)
@@ -1418,7 +1407,6 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
       assertAllNotificationsDeliveredViaSpy(finalView, 3, globalFetchSpy);
       assertAllSignalsCarryPortfolioAlertV1(finalView);
       assertVirtualFillsZeroLiParityWithPortfolioFills(finalView);
-      expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
       expect(
         finalView.feishuRequests
           .map(extractFeishuText)
@@ -1831,7 +1819,6 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
     assertAllNotificationsDeliveredViaSpy(view, 6, globalFetchSpy);
     assertAllSignalsCarryPortfolioAlertV1(view);
     assertVirtualFillsZeroLiParityWithPortfolioFills(view);
-    expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
   });
 
   /* ─── 场景 6：S3-C 回放期半失败重启 + 扫表补偿 0 重复推送验收 ─── */
@@ -1953,7 +1940,6 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
 
     assertAllSignalsCarryPortfolioAlertV1(finalView);
     assertVirtualFillsZeroLiParityWithPortfolioFills(finalView);
-    expect(legacyEngineDecideSpy).not.toHaveBeenCalled();
     expect(globalFetchSpy).not.toHaveBeenCalled();
   });
 });

@@ -1,7 +1,7 @@
 import { SignalRealtimeStartupService } from './signal-realtime-startup.service';
 
 describe('SignalRealtimeStartupService', () => {
-  it('registers BullMQ only after the initial registry succeeds', async () => {
+  it('registers BullMQ only after initial registry load and portfolio hydration succeed', async () => {
     const order: string[] = [];
     const registry = {
       initialize: jest.fn().mockImplementation(async () => {
@@ -14,24 +14,36 @@ describe('SignalRealtimeStartupService', () => {
     };
     const processor = { reconcileRegistry: jest.fn() };
     const health = { recordWorkerRunning: jest.fn() };
+    const portfolioHydration = {
+      hydrateOnStartup: jest.fn().mockImplementation(async () => {
+        order.push('hydrate');
+      }),
+    };
     const service = new SignalRealtimeStartupService(
       registry as never,
       {
         register: jest.fn().mockImplementation(() => order.push('worker')),
       } as never,
       processor as never,
-      { handlePreMarketWarmup: jest.fn().mockResolvedValue(null) } as never,
       health as never,
+      undefined,
+      portfolioHydration as never,
     );
 
     await service.onApplicationBootstrap();
 
-    expect(order).toEqual(['registry', 'worker']);
+    expect(order).toEqual(['registry', 'hydrate', 'worker']);
     expect(processor.reconcileRegistry).toHaveBeenCalledWith(
+      registry.capture(),
+    );
+    expect(portfolioHydration.hydrateOnStartup).toHaveBeenCalledWith(
       registry.capture(),
     );
     expect(registry.subscribe).toHaveBeenCalledTimes(1);
     expect(health.recordWorkerRunning).toHaveBeenCalledWith(true);
+
+    service.onModuleDestroy();
+    expect(health.recordWorkerRunning).toHaveBeenCalledWith(false);
   });
 
   it('does not register a worker after initial registry failure', async () => {
@@ -42,7 +54,6 @@ describe('SignalRealtimeStartupService', () => {
       } as never,
       registrar as never,
       { reconcileRegistry: jest.fn() } as never,
-      { handlePreMarketWarmup: jest.fn().mockResolvedValue(null) } as never,
       { recordWorkerRunning: jest.fn() } as never,
     );
 

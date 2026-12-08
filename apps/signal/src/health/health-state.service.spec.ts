@@ -67,6 +67,7 @@ describe('HealthStateService (signal)', () => {
       },
     });
     expect(state.snapshot().timestamp).toEqual(expect.any(String));
+    expect(state.snapshot().portfolio).toBeUndefined();
   });
 
   it('records bounded process-local worker and evaluation aggregates', () => {
@@ -180,6 +181,23 @@ describe('HealthStateService (signal)', () => {
       consumerRemovalCount: 4,
       tradingDayRolloverCount: 1,
       lastCleanupOutcome: 'trading_day_rolled_over',
+    });
+    expect(state.snapshot().portfolio).toMatchObject({
+      mode: 'shadow',
+      hydrated: false,
+      stepCount: 0,
+    });
+  });
+
+  it('enables health.portfolio directly when REALTIME_STRATEGY_MODE is on', () => {
+    process.env.REALTIME_STRATEGY_MODE = 'on';
+    const state = new HealthStateService();
+
+    expect(state.snapshot().portfolio).toMatchObject({
+      mode: 'on',
+      hydrated: false,
+      stepCount: 0,
+      fillCount: 0,
     });
   });
 });

@@ -1,11 +1,10 @@
-import type { RealtimePortfolioMode } from '@app/config';
+import type { RealtimeStrategyMode } from '@app/config';
 import type { StrategyRealtimeSource } from '@app/market-data';
 
-export const PORTFOLIO_MODE_OFF: RealtimePortfolioMode = 'off';
-export const PORTFOLIO_MODE_SHADOW: RealtimePortfolioMode = 'shadow';
-export const PORTFOLIO_MODE_ON: RealtimePortfolioMode = 'on';
+export const PORTFOLIO_MODE_OFF: RealtimeStrategyMode = 'off';
+export const PORTFOLIO_MODE_SHADOW: RealtimeStrategyMode = 'shadow';
+export const PORTFOLIO_MODE_ON: RealtimeStrategyMode = 'on';
 
-export const CONFIG_KEY_PORTFOLIO_MODE = 'REALTIME_PORTFOLIO_MODE';
 export const CONFIG_KEY_SEED_CAPITAL_YUAN =
   'REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN';
 export const CONFIG_KEY_HYDRATION_LOOKBACK_DAYS =

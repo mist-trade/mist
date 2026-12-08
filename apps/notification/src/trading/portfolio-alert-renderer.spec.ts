@@ -8,6 +8,8 @@ import {
   type PortfolioAlertPayloadV1,
 } from '@app/contracts';
 import {
+  formatPeriod,
+  formatYuan,
   PORTFOLIO_BARK_GROUP_RISK,
   PORTFOLIO_BARK_GROUP_TRADE,
   PORTFOLIO_BARK_LEVEL_TIME_SENSITIVE,
@@ -216,5 +218,21 @@ describe('portfolio-alert-renderer (Feishu & Bark)', () => {
     expect(bark.group).toBe(PORTFOLIO_BARK_GROUP_RISK);
     expect(bark.text).toContain('INTRADAY_5M_TRAILING_STOP');
     expect(bark.text).toContain('same_day_exit_lockout');
+  });
+
+  it('formats periods and integer-li yuan amounts consistently', () => {
+    expect(formatPeriod(5)).toBe('5m');
+    expect(formatPeriod(30)).toBe('30m');
+    expect(formatPeriod(60)).toBe('1h');
+    expect(formatPeriod(90)).toBe('90m');
+    expect(formatPeriod(1440)).toBe('日线');
+    expect(formatPeriod(1500)).toBe('1500m');
+    expect(formatPeriod(undefined)).toBe('');
+
+    expect(formatYuan(0n)).toBe('0');
+    expect(formatYuan(200_000_000n)).toBe('200,000');
+    expect(formatYuan(59_684n)).toBe('59.684');
+    expect(formatYuan(-199_006_684n)).toBe('-199,006.684');
+    expect(formatYuan(12_500n)).toBe('12.5');
   });
 });

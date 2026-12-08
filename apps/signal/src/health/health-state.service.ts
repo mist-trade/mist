@@ -1,14 +1,12 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import {
-  resolveRealtimePortfolioMode,
   resolveRealtimeStrategyMode,
-  type RealtimePortfolioMode,
   type RealtimeStrategyMode,
 } from '@app/config';
 import type { SignalHealthVo, SignalPortfolioHealthVo } from './health.vo';
 import { RuntimeObservabilityService } from '../observability/runtime-observability.service';
 
-const PORTFOLIO_OFF_MODE: RealtimePortfolioMode = 'off';
+const STRATEGY_OFF_MODE: RealtimeStrategyMode = 'off';
 
 @Injectable()
 export class HealthStateService {
@@ -26,9 +24,7 @@ export class HealthStateService {
   private readonly realtimeMode: RealtimeStrategyMode =
     resolveRealtimeStrategyMode(process.env.REALTIME_STRATEGY_MODE);
   private portfolio: SignalPortfolioHealthVo | undefined =
-    initialPortfolioHealthState(
-      resolveRealtimePortfolioMode(process.env.REALTIME_PORTFOLIO_MODE),
-    );
+    initialPortfolioHealthState(this.realtimeMode);
   private registry: SignalHealthVo['registry'] = {
     ready: false,
     generation: 0,
@@ -63,16 +59,6 @@ export class HealthStateService {
     lastEvaluatedAt: null,
     lastOutcome: null,
     lastPersistenceOutcome: null,
-    lastFailureCode: null,
-  };
-  private preMarketWarmup: SignalHealthVo['preMarketWarmup'] = {
-    state: 'off',
-    warmedAt: null,
-    anchorTradingDay: null,
-    total: 0,
-    succeeded: 0,
-    skipped: 0,
-    failed: 0,
     lastFailureCode: null,
   };
 
@@ -216,7 +202,6 @@ export class HealthStateService {
       marketData: { ...this.marketData },
       queue: { ...this.queue },
       evaluation: { ...this.evaluation },
-      preMarketWarmup: { ...this.preMarketWarmup },
       runtime: this.runtime.snapshot(),
       ...(this.portfolio ? { portfolio: { ...this.portfolio } } : {}),
     };
@@ -225,41 +210,12 @@ export class HealthStateService {
   recordPortfolioState(state: SignalPortfolioHealthVo): void {
     this.portfolio = { ...state };
   }
-
-  /** 盘前预热结果上屏：失败只记有界原因，绝不置服务 unready。 */
-  recordPreMarketWarmup(
-    report: Readonly<{
-      total: number;
-      succeeded: number;
-      skipped: number;
-      failed: number;
-      failedTargets: readonly { reason: string }[];
-    }>,
-    warmedAt: string,
-    anchorTradingDay: string,
-  ): void {
-    this.preMarketWarmup = {
-      state:
-        report.failed > 0
-          ? report.succeeded > 0
-            ? 'partial'
-            : 'error'
-          : 'ready',
-      warmedAt,
-      anchorTradingDay,
-      total: report.total,
-      succeeded: report.succeeded,
-      skipped: report.skipped,
-      failed: report.failed,
-      lastFailureCode: report.failedTargets[0]?.reason ?? null,
-    };
-  }
 }
 
 function initialPortfolioHealthState(
-  mode: RealtimePortfolioMode,
+  mode: RealtimeStrategyMode,
 ): SignalPortfolioHealthVo | undefined {
-  if (mode === PORTFOLIO_OFF_MODE) {
+  if (mode === STRATEGY_OFF_MODE) {
     return undefined;
   }
   return {

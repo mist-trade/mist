@@ -17,10 +17,6 @@ import {
 } from '@app/shared-data';
 import { OoAlertModule } from '../oo-alert/oo-alert.module';
 import { VirtualFillLogService } from '../trading/virtual-fill-log.service';
-import {
-  seedCapitalProvider,
-  tradingEngineProvider,
-} from '../trading/trading-engine.provider';
 import { BarkChannelAdapter } from '../channels/bark.channel-adapter';
 import { CHANNEL_ADAPTERS } from '../channels/channel-adapter.port';
 import { FeishuChannelAdapter } from '../channels/feishu.channel-adapter';
@@ -80,8 +76,6 @@ import { StrategyAlertDeliveryWorker } from './strategy-alert-delivery.worker';
     NotificationMetricsBootstrap,
     PendingAlertDeliverySweepService,
     VirtualFillLogService,
-    tradingEngineProvider,
-    seedCapitalProvider,
     {
       provide: NOTIFICATION_HTTP_TRANSPORT,
       useValue: DEFAULT_NOTIFICATION_HTTP_TRANSPORT,

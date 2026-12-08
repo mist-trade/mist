@@ -59,7 +59,6 @@ import { AlertFanoutService } from '../../apps/notification/src/delivery/alert-f
 import type { NotificationClock } from '../../apps/notification/src/delivery/notification-clock';
 import { NotificationDeliveryCounters } from '../../apps/notification/src/delivery/notification-delivery-counters';
 import { PendingAlertDeliverySweepService } from '../../apps/notification/src/delivery/pending-alert-delivery-sweep.service';
-import { NotificationTradingEngine } from '../../apps/notification/src/trading/trading-engine.provider';
 import { VirtualFillLogService } from '../../apps/notification/src/trading/virtual-fill-log.service';
 import { HealthStateService } from '../../apps/signal/src/health/health-state.service';
 import { CandleFinalizedJobProcessor } from '../../apps/signal/src/realtime/candle-finalized-job.processor';
@@ -756,10 +755,6 @@ export class EndToEndRealtimeReplayHarness {
       definitionRepo as never,
       adapters,
       new NotificationDeliveryCounters(),
-      new NotificationTradingEngine({
-        enableSystemicCrunchSurveillance: false,
-      }),
-      yuanToLi(this.seedCapitalYuan),
       fillLogService,
       notificationClock,
     );
@@ -789,7 +784,6 @@ export class EndToEndRealtimeReplayHarness {
     this.runtimeMutex = new SignalRuntimeMutex();
     this.healthState = new HealthStateService();
     const signalConfig = new ConfigService({
-      REALTIME_PORTFOLIO_MODE: 'on',
       REALTIME_STRATEGY_MODE: 'on',
       REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: this.seedCapitalYuan,
       REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
@@ -854,15 +848,11 @@ export class EndToEndRealtimeReplayHarness {
 
     this.processor = new CandleFinalizedJobProcessor(
       marketDataPort,
-      () => [],
+      this.portfolioHost,
       () => signalClock.now(),
-      undefined,
-      undefined,
       30_000,
       'on',
       this.persistence,
-      undefined,
-      this.portfolioHost,
     );
   }
 

@@ -26,12 +26,10 @@ import {
   StrategySignalKind,
   VirtualFillEventEntity,
 } from '@app/shared-data';
-import { yuanToLi } from '@app/strategy';
 import { FindOperator, QueryFailedError } from 'typeorm';
 import { BarkChannelAdapter } from '../channels/bark.channel-adapter';
 import { FeishuChannelAdapter } from '../channels/feishu.channel-adapter';
 import type { NotificationHttpTransport } from '../channels/notification-http-transport';
-import { NotificationTradingEngine } from '../trading/trading-engine.provider';
 import { VirtualFillLogService } from '../trading/virtual-fill-log.service';
 import { AlertChannelDeliveryService } from './alert-channel-delivery.service';
 import { AlertFanoutService } from './alert-fanout.service';
@@ -402,8 +400,6 @@ function createNotificationBench(initialNowIso: string) {
     definitionsRepo as never,
     adapters,
     new NotificationDeliveryCounters(),
-    new NotificationTradingEngine({ enableSystemicCrunchSurveillance: false }),
-    yuanToLi(200_000),
     fillLogService,
     clock,
   );

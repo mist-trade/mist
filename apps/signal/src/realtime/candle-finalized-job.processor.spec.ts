@@ -1,42 +1,105 @@
-import { LegacyStrategyCompiler } from '@app/strategy';
 import type { StrategyBar } from '@app/market-data';
 import type { ShadowStrategyCandidate } from '@app/signal';
-import { StrategySignalKind } from '@app/shared-data';
+import { DataSource, Period, StrategySignalKind } from '@app/shared-data';
 import type { SignalRegistryDefinition } from '../signal-registry.types';
 import { CANDLE_FINALIZED_JOB_NAME } from '@app/contracts';
 import {
   CandleFinalizedJobProcessor,
   RealtimeStrategyJobDeadlineExceededError,
 } from './candle-finalized-job.processor';
+import type {
+  RealtimePortfolioDecisionOutput,
+  RealtimePortfolioTriggerPort,
+} from './portfolio';
 
-describe('CandleFinalizedJobProcessor', () => {
-  it('resolves one sealed observation, hydrates once and emits a shadow candidate', async () => {
+function makeCandidate(
+  overrides: Partial<ShadowStrategyCandidate> = {},
+): ShadowStrategyCandidate {
+  return {
+    definitionId: 3,
+    versionId: 7,
+    securityId: 9,
+    source: 'tdx',
+    period: 1,
+    signalKind: 'entry',
+    signalTime: new Date('2026-08-04T06:44:00.000Z'),
+    triggerPrice: 28,
+    pivotTime: null,
+    pivotPrice: null,
+    signalType: 'PORTFOLIO_BUY_INTENT',
+    barType: 'complete',
+    decisionTrace: { eventCategory: 'BUY_INTENT' },
+    contextSnapshot: { triggerPrice: 28 },
+    ruleSnapshot: { field: 'k.close', operator: 'gt', value: 27 },
+    ...overrides,
+  };
+}
+
+function makePortfolioOutput(
+  candidates: readonly ShadowStrategyCandidate[] = [],
+  overrides: Partial<RealtimePortfolioDecisionOutput> = {},
+): RealtimePortfolioDecisionOutput {
+  return {
+    mode: 'on',
+    trigger: {
+      securityId: 9,
+      securityCode: '000001.SZ',
+      source: 'tdx',
+      barTimestampMs: new Date('2026-08-04T06:44:00.000Z').getTime(),
+      effectiveMs: new Date('2026-08-04T06:45:00.000Z').getTime(),
+      outcome: 'sealed',
+    },
+    ingestStatus: 'committed',
+    steps: [],
+    alphaSignals: [],
+    exitSignals: [],
+    fills: [],
+    rejections: [],
+    candidates,
+    ...overrides,
+  };
+}
+
+function makePortfolioHost(
+  mode: 'shadow' | 'on' = 'shadow',
+  onMinuteCandleTrigger?: jest.Mock,
+): RealtimePortfolioTriggerPort & { onMinuteCandleTrigger: jest.Mock } {
+  return {
+    mode,
+    onMinuteCandleTrigger:
+      onMinuteCandleTrigger ??
+      jest.fn().mockResolvedValue(makePortfolioOutput([], { mode })),
+  };
+}
+
+describe('CandleFinalizedJobProcessor (single portfolio path)', () => {
+  it('resolves one sealed observation and routes directly to RealtimePortfolioHostService', async () => {
     const bar = makeBar('2026-08-04T06:44:00.000Z', 28);
+    const candidate = makeCandidate({ signalTime: bar.timestamp });
     const marketData = {
-      loadRealtimeWindow: jest.fn().mockResolvedValue({ bars: [] }),
       resolveRealtimeObservation: jest
         .fn()
         .mockResolvedValue({ outcome: 'sealed', bar }),
     };
+    const portfolioHost = makePortfolioHost(
+      'on',
+      jest.fn().mockResolvedValue(makePortfolioOutput([candidate])),
+    );
+    const persistence = {
+      persist: jest.fn(async (c) => ({
+        outcome: 'created' as const,
+        alertEventId: 101,
+        candidate: c,
+      })),
+      publishGroupedDeliveries: jest.fn(async () => undefined),
+    };
     const processor = new CandleFinalizedJobProcessor(
       marketData,
-      () => [
-        {
-          definitionId: 3,
-          versionId: 7,
-          source: 'tdx',
-          period: 1,
-          ruleSnapshot: { field: 'k.close', operator: 'gt', value: 27 },
-          kind: 'decision_flow',
-          flow: LegacyStrategyCompiler.compileRuleToDecisionFlow(
-            { field: 'k.close', operator: 'gt', value: 27 },
-            'entry',
-          ),
-          requiredBarCount: 1,
-          contextRequirements: {},
-        },
-      ],
+      portfolioHost,
       () => new Date('2026-08-04T07:00:00.000Z'),
+      30_000,
+      'on',
+      persistence,
     );
 
     const result = await processor.process(
@@ -45,105 +108,41 @@ describe('CandleFinalizedJobProcessor', () => {
     );
 
     expect(result.outcome).toBe('completed');
-    expect(result.candidates).toHaveLength(1);
-    expect(result.candidates[0]).toMatchObject({
-      definitionId: 3,
-      versionId: 7,
-      securityId: 9,
-      source: 'tdx',
-      period: 1,
-      signalKind: 'entry',
-      signalTime: bar.timestamp,
-      triggerPrice: 28,
-      pivotTime: null,
-      pivotPrice: null,
-      barType: 'complete',
-      contextSnapshot: {
-        action: 'BUY',
-        signalTag: 'LEGACY_DSL',
-      },
-    });
+    expect(result.candidates).toEqual([candidate]);
     expect(marketData.resolveRealtimeObservation).toHaveBeenCalledTimes(1);
-    expect(marketData.loadRealtimeWindow).toHaveBeenCalledTimes(1);
+    expect(portfolioHost.onMinuteCandleTrigger).toHaveBeenCalledWith({
+      trigger: expect.objectContaining({
+        securityId: 9,
+        source: 'tdx',
+        period: 1,
+        outcome: 'sealed',
+      }),
+      sealedBar: bar,
+    });
+    expect(persistence.persist).toHaveBeenCalledTimes(1);
+    expect(persistence.publishGroupedDeliveries).toHaveBeenCalledTimes(1);
+    expect(processor.diagnostics()).toMatchObject({
+      groupCount: 1,
+      rawBarCount: 1,
+      derivedBarCount: 0,
+      lastOutcome: 'evaluated_matched',
+      lastPersistenceOutcome: 'created',
+      acceptedTriggerTime: bar.timestamp.toISOString(),
+      evaluationStarted: true,
+      evaluated: true,
+    });
   });
 
-  it('derives surveillancePeriods bars when closed 1m triggers surveillance boundary without firing main flow', async () => {
-    const bar5mClose = makeBar('2026-08-04T01:34:00.000Z', 9.5); // 09:35 5m close boundary
+  it('does not read Redis for discarded triggers and still forwards discarded event to portfolioHost', async () => {
     const marketData = {
-      loadRealtimeWindow: jest.fn().mockResolvedValue({ bars: [] }),
-      resolveRealtimeObservation: jest
-        .fn()
-        .mockResolvedValue({ outcome: 'sealed', bar: bar5mClose }),
+      resolveRealtimeObservation: jest.fn(),
     };
+    const portfolioHost = makePortfolioHost('shadow');
     const processor = new CandleFinalizedJobProcessor(
       marketData,
-      () => [
-        {
-          definitionId: 6,
-          versionId: 1,
-          source: 'tdx',
-          period: 1440,
-          ruleSnapshot: { field: 'k.close', operator: 'gt', value: 100 },
-          kind: 'decision_flow',
-          flow: LegacyStrategyCompiler.compileRuleToDecisionFlow(
-            { field: 'k.close', operator: 'gt', value: 100 },
-            'entry',
-          ),
-          requiredBarCount: 1,
-          contextRequirements: {},
-          surveillancePeriods: [5],
-        },
-      ],
-      () => new Date('2026-08-04T01:36:00.000Z'),
-    );
-
-    const result = await processor.process(
-      CANDLE_FINALIZED_JOB_NAME,
-      sealedPayload(bar5mClose),
-    );
-    expect(result.outcome).toBe('completed');
-    // 确认 loadRealtimeWindow 为主周期(1440)及监控周期(5m)均完成了水合调度
-    expect(marketData.loadRealtimeWindow).toHaveBeenCalledWith(
-      expect.objectContaining({ period: 1440 }),
-    );
-    expect(marketData.loadRealtimeWindow).toHaveBeenCalledWith(
-      expect.objectContaining({ period: 5 }),
-    );
-  });
-
-  it('does not read a 1m bar for discarded and can close an incomplete period', async () => {
-    const first = makeBar('2026-08-04T06:40:00.000Z', 28);
-    const marketData = {
-      loadRealtimeWindow: jest.fn().mockResolvedValue({ bars: [] }),
-      resolveRealtimeObservation: jest
-        .fn()
-        .mockResolvedValue({ outcome: 'sealed', bar: first }),
-    };
-    const processor = new CandleFinalizedJobProcessor(
-      marketData,
-      () => [
-        {
-          definitionId: 4,
-          versionId: 8,
-          source: 'tdx',
-          period: 5,
-          ruleSnapshot: {
-            field: 'k.type',
-            operator: 'eq',
-            value: 'incomplete',
-          },
-          kind: 'decision_flow',
-          flow: LegacyStrategyCompiler.compileRuleToDecisionFlow(
-            { field: 'k.type', operator: 'eq', value: 'incomplete' },
-            'entry',
-          ),
-          requiredBarCount: 1,
-          contextRequirements: {},
-        },
-      ],
+      portfolioHost,
       () => new Date('2026-08-04T07:00:00.000Z'),
     );
-    await processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(first));
 
     const result = await processor.process(CANDLE_FINALIZED_JOB_NAME, {
       contractVersion: 1,
@@ -155,24 +154,28 @@ describe('CandleFinalizedJobProcessor', () => {
       triggerPrice: null,
     });
 
-    expect(marketData.resolveRealtimeObservation).toHaveBeenCalledTimes(1);
-    expect(result.candidates).toHaveLength(1);
-    expect(result.candidates[0]).toMatchObject({
-      period: 5,
-      signalTime: new Date('2026-08-04T06:45:00.000Z'),
-      triggerPrice: 28,
-      barType: 'incomplete',
+    expect(result).toEqual({ outcome: 'completed', candidates: [] });
+    expect(marketData.resolveRealtimeObservation).not.toHaveBeenCalled();
+    expect(portfolioHost.onMinuteCandleTrigger).toHaveBeenCalledWith({
+      trigger: expect.objectContaining({
+        securityId: 9,
+        outcome: 'discarded',
+      }),
+      sealedBar: null,
+    });
+    expect(processor.diagnostics()).toMatchObject({
+      groupCount: 1,
+      rawBarCount: 0,
+      lastOutcome: 'evaluated_not_matched',
     });
   });
 
   it('rejects unsupported jobs before market resolution', async () => {
-    const marketData = {
-      loadRealtimeWindow: jest.fn(),
-      resolveRealtimeObservation: jest.fn(),
-    };
+    const marketData = { resolveRealtimeObservation: jest.fn() };
+    const portfolioHost = makePortfolioHost('shadow');
     const processor = new CandleFinalizedJobProcessor(
       marketData,
-      () => [],
+      portfolioHost,
       () => new Date('2026-08-04T07:00:00.000Z'),
     );
 
@@ -180,21 +183,36 @@ describe('CandleFinalizedJobProcessor', () => {
       processor.process('snapshot_update', { anything: true }),
     ).rejects.toThrow('unsupported strategy trigger job');
     expect(marketData.resolveRealtimeObservation).not.toHaveBeenCalled();
+    expect(portfolioHost.onMinuteCandleTrigger).not.toHaveBeenCalled();
+  });
+
+  it('rejects future-day triggers before market resolution', async () => {
+    const marketData = { resolveRealtimeObservation: jest.fn() };
+    const portfolioHost = makePortfolioHost('shadow');
+    const processor = new CandleFinalizedJobProcessor(
+      marketData,
+      portfolioHost,
+      () => new Date('2026-08-04T07:00:00.000Z'),
+    );
+
+    await expect(
+      processor.process(
+        CANDLE_FINALIZED_JOB_NAME,
+        sealedPayload(makeBar('2026-08-05T01:30:00.000Z', 28)),
+      ),
+    ).rejects.toThrow('future day');
+    expect(marketData.resolveRealtimeObservation).not.toHaveBeenCalled();
   });
 
   it('does not start Redis observation after the overall deadline', async () => {
-    const marketData = {
-      loadRealtimeWindow: jest.fn(),
-      resolveRealtimeObservation: jest.fn(),
-    };
+    const marketData = { resolveRealtimeObservation: jest.fn() };
+    const portfolioHost = makePortfolioHost('shadow');
     let call = 0;
     const times = [0, 1, 2, 2, 10];
     const processor = new CandleFinalizedJobProcessor(
       marketData,
-      () => [],
+      portfolioHost,
       () => new Date(Date.UTC(2026, 7, 4, 7, 0, 0, times[call++] ?? 10)),
-      undefined,
-      undefined,
       10,
     );
 
@@ -217,19 +235,17 @@ describe('CandleFinalizedJobProcessor', () => {
   it('fails after a stage that consumes the remaining budget', async () => {
     const bar = makeBar('2026-08-04T06:44:00.000Z', 28);
     const marketData = {
-      loadRealtimeWindow: jest.fn(),
       resolveRealtimeObservation: jest
         .fn()
         .mockResolvedValue({ outcome: 'sealed', bar }),
     };
+    const portfolioHost = makePortfolioHost('shadow');
     let call = 0;
     const times = [0, 1, 2, 3, 4, 10];
     const processor = new CandleFinalizedJobProcessor(
       marketData,
-      () => [],
+      portfolioHost,
       () => new Date(Date.UTC(2026, 7, 4, 7, 0, 0, times[call++] ?? 10)),
-      undefined,
-      undefined,
       10,
     );
 
@@ -240,19 +256,26 @@ describe('CandleFinalizedJobProcessor', () => {
       stage: 'redis_observation:after',
     });
     expect(marketData.resolveRealtimeObservation).toHaveBeenCalledTimes(1);
+    expect(portfolioHost.onMinuteCandleTrigger).not.toHaveBeenCalled();
   });
 
-  it('rejects a trigger price that conflicts with the sealed Redis candle', async () => {
+  it('rejects a trigger price that conflicts with the sealed Redis candle or discarded observation', async () => {
     const bar = makeBar('2026-08-04T06:44:00.000Z', 28);
     const marketData = {
-      loadRealtimeWindow: jest.fn(),
       resolveRealtimeObservation: jest
         .fn()
-        .mockResolvedValue({ outcome: 'sealed', bar }),
+        .mockResolvedValueOnce({ outcome: 'sealed', bar })
+        .mockResolvedValueOnce({
+          outcome: 'discarded',
+          securityId: 9,
+          source: 'tdx',
+          period: 1,
+          timestamp: bar.timestamp,
+        }),
     };
     const processor = new CandleFinalizedJobProcessor(
       marketData,
-      () => [],
+      makePortfolioHost('shadow'),
       () => new Date('2026-08-04T07:00:00.000Z'),
     );
 
@@ -262,12 +285,15 @@ describe('CandleFinalizedJobProcessor', () => {
         triggerPrice: 29,
       }),
     ).rejects.toThrow('conflicts with Redis candle close');
+
+    await expect(
+      processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(bar)),
+    ).rejects.toThrow('sealed trigger resolved to a discarded observation');
   });
 
   it('ignores identical finalization and rejects conflicting content', async () => {
     const bar = makeBar('2026-08-04T06:44:00.000Z', 28);
     const marketData = {
-      loadRealtimeWindow: jest.fn().mockResolvedValue({ bars: [] }),
       resolveRealtimeObservation: jest
         .fn()
         .mockResolvedValueOnce({ outcome: 'sealed', bar })
@@ -277,9 +303,10 @@ describe('CandleFinalizedJobProcessor', () => {
           bar: { ...bar, high: 29 },
         }),
     };
+    const portfolioHost = makePortfolioHost('shadow');
     const processor = new CandleFinalizedJobProcessor(
       marketData,
-      () => [],
+      portfolioHost,
       () => new Date('2026-08-04T07:00:00.000Z'),
     );
     const payload = sealedPayload(bar);
@@ -288,19 +315,19 @@ describe('CandleFinalizedJobProcessor', () => {
     await expect(
       processor.process(CANDLE_FINALIZED_JOB_NAME, payload),
     ).resolves.toEqual({ outcome: 'completed', candidates: [] });
+    expect(portfolioHost.onMinuteCandleTrigger).toHaveBeenCalledTimes(1);
+
     await expect(
       processor.process(CANDLE_FINALIZED_JOB_NAME, payload),
     ).rejects.toThrow('conflicting candle finalization identity');
   });
 
   it('expires a prior-day job before reading market data', async () => {
-    const marketData = {
-      loadRealtimeWindow: jest.fn(),
-      resolveRealtimeObservation: jest.fn(),
-    };
+    const marketData = { resolveRealtimeObservation: jest.fn() };
+    const portfolioHost = makePortfolioHost('shadow');
     const processor = new CandleFinalizedJobProcessor(
       marketData,
-      () => [],
+      portfolioHost,
       () => new Date('2026-08-05T01:00:00.000Z'),
     );
 
@@ -314,19 +341,20 @@ describe('CandleFinalizedJobProcessor', () => {
       candidates: [],
     });
     expect(marketData.resolveRealtimeObservation).not.toHaveBeenCalled();
+    expect(portfolioHost.onMinuteCandleTrigger).not.toHaveBeenCalled();
   });
 
   it('discards an older trigger after a newer terminal was accepted', async () => {
     const newer = makeBar('2026-08-04T06:44:00.000Z', 28);
     const marketData = {
-      loadRealtimeWindow: jest.fn().mockResolvedValue({ bars: [] }),
       resolveRealtimeObservation: jest
         .fn()
         .mockResolvedValue({ outcome: 'sealed', bar: newer }),
     };
+    const portfolioHost = makePortfolioHost('shadow');
     const processor = new CandleFinalizedJobProcessor(
       marketData,
-      () => [],
+      portfolioHost,
       () => new Date('2026-08-04T07:00:00.000Z'),
     );
     await processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(newer));
@@ -346,379 +374,197 @@ describe('CandleFinalizedJobProcessor', () => {
       candidates: [],
     });
     expect(marketData.resolveRealtimeObservation).toHaveBeenCalledTimes(1);
+    expect(portfolioHost.onMinuteCandleTrigger).toHaveBeenCalledTimes(1);
   });
 
-  it('emits raw candidates per matched bar in shadow mode (no delivery-level suppression)', async () => {
-    const first = makeBar('2026-08-04T06:43:00.000Z', 28);
-    const second = makeBar('2026-08-04T06:44:00.000Z', 29);
-    const marketData = sequentialMarketData(first, second);
-    const persistence = {
-      persist: jest.fn(),
-      publishGroupedDeliveries: jest.fn(async () => undefined),
-    };
-    const processor = modeProcessor(
-      marketData,
-      'shadow',
-      persistence,
-      () => new Date('2026-08-04T07:00:00.000Z'),
-    );
-
-    await expect(
-      processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(first)),
-    ).resolves.toMatchObject({ candidates: [expect.any(Object)] });
-    await expect(
-      processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(second)),
-    ).resolves.toMatchObject({ candidates: [expect.any(Object)] });
-    expect(persistence.persist).not.toHaveBeenCalled();
-  });
-
-  it('persists every matched bar in on mode after a rollback (delivery dedup moved downstream)', async () => {
-    const first = makeBar('2026-08-04T06:42:00.000Z', 28);
-    const second = makeBar('2026-08-04T06:43:00.000Z', 29);
-    const third = makeBar('2026-08-04T06:44:00.000Z', 30);
-    const failure = new Error('rollback');
-    const persistence = {
-      persist: jest
-        .fn()
-        .mockRejectedValueOnce(failure)
-        .mockResolvedValueOnce({
-          outcome: 'created',
-          alertEventId: null,
-          candidate: null,
-        })
-        .mockResolvedValueOnce({
-          outcome: 'created',
-          alertEventId: null,
-          candidate: null,
-        }),
-      publishGroupedDeliveries: jest.fn(async () => undefined),
-    };
-    const processor = modeProcessor(
-      sequentialMarketData(first, second, third),
-      'on',
-      persistence,
-      () => new Date('2026-08-04T07:00:00.000Z'),
-    );
-
-    await expect(
-      processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(first)),
-    ).rejects.toBe(failure);
-    await expect(
-      processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(second)),
-    ).resolves.toMatchObject({ candidates: [expect.any(Object)] });
-    await expect(
-      processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(third)),
-    ).resolves.toMatchObject({ candidates: [expect.any(Object)] });
-    expect(persistence.persist).toHaveBeenCalledTimes(3);
-  });
-
-  it('clears episode continuity on the first trigger of a new Shanghai day', async () => {
-    const first = makeBar('2026-08-04T06:44:00.000Z', 28);
-    const nextDay = makeBar('2026-08-05T01:30:00.000Z', 29);
-    const marketData = sequentialMarketData(first, nextDay);
-    let now = new Date('2026-08-04T07:00:00.000Z');
-    const processor = modeProcessor(
-      marketData,
-      'shadow',
-      {
-        persist: jest.fn(),
-        publishGroupedDeliveries: jest.fn(async () => undefined),
-      },
-      () => now,
-    );
-
-    const firstResult = await processor.process(
-      CANDLE_FINALIZED_JOB_NAME,
-      sealedPayload(first),
-    );
-    now = new Date('2026-08-05T02:00:00.000Z');
-    const nextResult = await processor.process(
-      CANDLE_FINALIZED_JOB_NAME,
-      sealedPayload(nextDay),
-    );
-
-    expect(firstResult.candidates).toHaveLength(1);
-    expect(nextResult.candidates).toHaveLength(1);
-  });
-
-  it('does not persist a quantity plan when the field is unavailable', async () => {
-    const bar = makeBar('2026-08-04T06:44:00.000Z', 28);
+  it('never writes DB or dispatches alerts in shadow mode while marking matched activity in diagnostics', async () => {
+    const bar = makeBar('2026-08-04T06:43:00.000Z', 28);
     const marketData = sequentialMarketData(bar);
+    const portfolioHost = makePortfolioHost(
+      'shadow',
+      jest.fn().mockResolvedValue(
+        makePortfolioOutput([], {
+          mode: 'shadow',
+          alphaSignals: [{ strategyId: 'def-3-v7-p1' } as never],
+        }),
+      ),
+    );
     const persistence = {
       persist: jest.fn(),
-      publishGroupedDeliveries: jest.fn(async () => undefined),
+      publishGroupedDeliveries: jest.fn(),
     };
     const processor = new CandleFinalizedJobProcessor(
       marketData,
-      () => [
-        {
-          definitionId: 3,
-          versionId: 7,
-          source: 'tdx',
-          period: 1,
-          ruleSnapshot: { field: 'k.volume', operator: 'gt', value: '0' },
-          kind: 'decision_flow',
-          flow: LegacyStrategyCompiler.compileRuleToDecisionFlow(
-            { field: 'k.volume', operator: 'gt', value: '0' },
-            'entry',
-          ),
-          requiredBarCount: 1,
-          contextRequirements: {},
-        },
-      ],
+      portfolioHost,
       () => new Date('2026-08-04T07:00:00.000Z'),
-      undefined,
-      undefined,
+      30_000,
+      'shadow',
+      persistence,
+    );
+
+    const result = await processor.process(
+      CANDLE_FINALIZED_JOB_NAME,
+      sealedPayload(bar),
+    );
+
+    expect(result).toEqual({ outcome: 'completed', candidates: [] });
+    expect(portfolioHost.onMinuteCandleTrigger).toHaveBeenCalledTimes(1);
+    expect(persistence.persist).not.toHaveBeenCalled();
+    expect(persistence.publishGroupedDeliveries).not.toHaveBeenCalled();
+    expect(processor.diagnostics().lastOutcome).toBe('evaluated_matched');
+  });
+
+  it('throws in on mode when candidates exist but persistence is unavailable', async () => {
+    const bar = makeBar('2026-08-04T06:44:00.000Z', 28);
+    const processor = new CandleFinalizedJobProcessor(
+      sequentialMarketData(bar),
+      makePortfolioHost(
+        'on',
+        jest.fn().mockResolvedValue(makePortfolioOutput([makeCandidate()])),
+      ),
+      () => new Date('2026-08-04T07:00:00.000Z'),
       30_000,
       'on',
-      persistence,
     );
 
     await expect(
       processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(bar)),
-    ).resolves.toEqual({ outcome: 'completed', candidates: [] });
-    expect(persistence.persist).not.toHaveBeenCalled();
+    ).rejects.toThrow('on-mode live strategy persistence is unavailable');
   });
 
-  it('reconciles window, period and episode scope after registry cutover', () => {
-    const periodBuilder = {
-      accept: jest.fn(),
-      reset: jest.fn(),
-      retainGroups: jest.fn(),
-    };
-    const evaluation = {
-      evaluate: jest.fn(),
-      reset: jest.fn(),
-      retainRegistryScopes: jest.fn(),
+  it('clears cursors and records rollover on the first trigger of a new Shanghai day', async () => {
+    const first = makeBar('2026-08-04T06:44:00.000Z', 28);
+    const nextDay = makeBar('2026-08-05T01:30:00.000Z', 29);
+    let now = new Date('2026-08-04T07:00:00.000Z');
+    const observability = {
+      recordTradingDayRollover: jest.fn(),
+      recordConsumerRemoval: jest.fn(),
     };
     const processor = new CandleFinalizedJobProcessor(
-      {
-        loadRealtimeWindow: jest.fn(),
-        resolveRealtimeObservation: jest.fn(),
-      },
-      () => [],
-      () => new Date('2026-08-04T07:00:00.000Z'),
-      periodBuilder as never,
-      evaluation as never,
+      sequentialMarketData(first, nextDay),
+      makePortfolioHost('shadow'),
+      () => now,
+      30_000,
+      'shadow',
+      undefined,
+      observability,
     );
 
-    const definitions = new Map<number, SignalRegistryDefinition>([
-      [
-        1,
-        {
-          definitionId: 1,
-          versionId: 3,
-          signalKind: StrategySignalKind.ENTRY,
-          targetUniverse: ['000001.SZ'],
-          securityIds: new Set([9]),
-          periods: [1, 5],
-          sources: ['tdx' as never],
-          executionPlan: {
-            kind: 'decision_flow',
-            flow: {
-              id: 'guard_legacy_rule',
-              type: 'GUARD',
-              name: '存量规则门禁',
-              pluginId: 'plugin.legacy.rule-dsl',
-              params: {},
-              requiredAction: 'BUY',
-              onPass: {
-                id: 'term_pass',
-                type: 'TERMINAL',
-                action: 'BUY',
-                signalTag: 'LEGACY_DSL',
-                reason: 'matched',
-              },
-              onFail: {
-                id: 'term_fail',
-                type: 'TERMINAL',
-                action: 'ABORT',
-                reason: 'unmatched',
-              },
-            },
-            signalKind: StrategySignalKind.ENTRY,
-            requiredBarCount: 1,
-            contextRequirements: {},
-            sourceKind: 'rule_dsl',
-          },
-          ruleSnapshot: { field: 'k.close', operator: 'gt', value: 1 },
-        },
-      ],
-    ]);
-    processor.reconcileRegistry({
-      generation: 2,
-      definitions,
-    });
+    await processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(first));
+    expect(processor.diagnostics().rawBarCount).toBe(1);
 
-    expect(periodBuilder.retainGroups).toHaveBeenCalledWith([
-      { securityId: 9, source: 'tdx', period: 1 },
-      { securityId: 9, source: 'tdx', period: 5 },
-    ]);
-    expect(evaluation.retainRegistryScopes).toHaveBeenCalledWith([
-      { securityId: 9, source: 'tdx', period: 1 },
-      { securityId: 9, source: 'tdx', period: 5 },
-    ]);
+    now = new Date('2026-08-05T02:00:00.000Z');
+    await processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(nextDay));
+    expect(observability.recordTradingDayRollover).toHaveBeenCalledTimes(1);
+    expect(processor.diagnostics().rawBarCount).toBe(1);
   });
 
-  it('releases listener-bound cursor memory when a series leaves the registry', async () => {
+  it('releases listener-bound cursor memory when a series leaves the registry while retaining external context series', async () => {
     const bar = makeBar('2026-08-04T06:44:00.000Z', 28);
-    const marketData = sequentialMarketData(bar);
+    const extBar: StrategyBar = {
+      ...bar,
+      securityId: 77,
+      securityCode: '880003',
+    };
+    const marketData = {
+      resolveRealtimeObservation: jest
+        .fn()
+        .mockResolvedValueOnce({ outcome: 'sealed', bar })
+        .mockResolvedValueOnce({ outcome: 'sealed', bar: extBar })
+        .mockResolvedValueOnce({
+          outcome: 'sealed',
+          bar: makeBar('2026-08-04T06:45:00.000Z', 29),
+        }),
+    };
+    const observability = {
+      recordTradingDayRollover: jest.fn(),
+      recordConsumerRemoval: jest.fn(),
+    };
+    const portfolioHost = makePortfolioHost('shadow');
     const processor = new CandleFinalizedJobProcessor(
       marketData,
-      () => [
-        {
-          definitionId: 3,
-          versionId: 7,
-          source: 'tdx',
-          period: 1,
-          ruleSnapshot: { field: 'k.close', operator: 'gt', value: 27 },
-          kind: 'decision_flow',
-          flow: LegacyStrategyCompiler.compileRuleToDecisionFlow(
-            { field: 'k.close', operator: 'gt', value: 27 },
-            'entry',
-          ),
-          requiredBarCount: 1,
-          contextRequirements: {},
-        },
-      ],
+      portfolioHost,
       () => new Date('2026-08-04T07:00:00.000Z'),
+      30_000,
+      'shadow',
+      undefined,
+      observability,
     );
     await processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(bar));
+    await processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(extBar));
+    expect(processor.diagnostics().groupCount).toBe(2);
 
-    // After the first trigger, a cursor for series (9, tdx) must exist.
-    // reconcileRegistry with an EMPTY registry drops it, releasing memory.
+    // Registry keeps only definition with securityId=10 and external securityId=77 -> evicts 9, keeps 77
+    const def: SignalRegistryDefinition = {
+      definitionId: 1,
+      versionId: 1,
+      signalKind: StrategySignalKind.ENTRY,
+      targetUniverse: ['600000.SH'],
+      securityIds: new Set([10]),
+      periods: [Period.FIVE_MIN],
+      sources: [DataSource.TDX],
+      executionPlan: {
+        kind: 'decision_flow',
+        flow: { id: 't', type: 'TERMINAL', action: 'ABORT', reason: 'noop' },
+        requiredBarCount: 1,
+        contextRequirements: {},
+        externalContextRequirements: [
+          { securityCode: '880003', securityId: 77, period: 1440, minBars: 5 },
+        ],
+        sourceKind: 'decision_flow',
+      },
+      ruleSnapshot: {},
+    };
     processor.reconcileRegistry({
       generation: 1,
-      definitions: new Map(),
+      definitions: new Map([[1, def]]),
     });
 
-    // A second identical trigger must be treated as a NEW first observation
-    // (not a duplicate) because the cursor was released — proving the cursor
-    // map is listener-bound and does not leak after removal.
-    marketData.resolveRealtimeObservation.mockClear();
-    const bar2 = makeBar('2026-08-04T06:45:00.000Z', 29);
-    marketData.resolveRealtimeObservation.mockResolvedValueOnce({
-      outcome: 'sealed',
-      bar: bar2,
+    expect(observability.recordConsumerRemoval).toHaveBeenCalledWith(1);
+    expect(processor.diagnostics().groupCount).toBe(1);
+
+    // Emptying registry drops remaining cursor
+    processor.reconcileRegistry({
+      generation: 2,
+      definitions: new Map(),
     });
+    expect(observability.recordConsumerRemoval).toHaveBeenLastCalledWith(1);
+    expect(processor.diagnostics().groupCount).toBe(0);
+
+    const bar2 = makeBar('2026-08-04T06:45:00.000Z', 29);
     const result = await processor.process(
       CANDLE_FINALIZED_JOB_NAME,
       sealedPayload(bar2),
     );
     expect(result.outcome).toBe('completed');
-    expect(result.candidates).toHaveLength(1);
-    expect(marketData.resolveRealtimeObservation).toHaveBeenCalledTimes(1);
+    expect(processor.diagnostics().groupCount).toBe(1);
   });
 
-  it('batches persisted results across all emitted timeframes sharing effectiveTime into one publishGroupedDeliveries call', async () => {
-    const minutes = [
-      makeBar('2026-08-04T01:30:00.000Z', 25),
-      makeBar('2026-08-04T01:31:00.000Z', 25),
-      makeBar('2026-08-04T01:32:00.000Z', 25),
-      makeBar('2026-08-04T01:33:00.000Z', 25),
-      makeBar('2026-08-04T01:34:00.000Z', 35),
-    ];
-    const marketData = sequentialMarketData(...minutes);
-    const persistence = {
-      persist: jest
-        .fn()
-        .mockImplementationOnce(async (candidate) => ({
-          outcome: 'created' as const,
-          alertEventId: 101,
-          candidate,
-        }))
-        .mockImplementationOnce(async (candidate) => ({
-          outcome: 'created' as const,
-          alertEventId: 102,
-          candidate,
-        })),
-      publishGroupedDeliveries: jest.fn(async () => undefined),
-    };
-    const processor = new CandleFinalizedJobProcessor(
-      marketData,
-      () => [
-        {
-          definitionId: 3,
-          versionId: 7,
-          source: 'tdx',
-          period: 1,
-          ruleSnapshot: { field: 'k.close', operator: 'gt', value: 30 },
-          kind: 'decision_flow',
-          flow: LegacyStrategyCompiler.compileRuleToDecisionFlow(
-            { field: 'k.close', operator: 'gt', value: 30 },
-            'entry',
-          ),
-          requiredBarCount: 1,
-          contextRequirements: {},
-        },
-        {
-          definitionId: 4,
-          versionId: 8,
-          source: 'tdx',
-          period: 5,
-          ruleSnapshot: { field: 'k.close', operator: 'gt', value: 30 },
-          kind: 'decision_flow',
-          flow: LegacyStrategyCompiler.compileRuleToDecisionFlow(
-            { field: 'k.close', operator: 'gt', value: 30 },
-            'entry',
-          ),
-          requiredBarCount: 1,
-          contextRequirements: {},
-        },
-      ],
-      () => new Date('2026-08-04T02:00:00.000Z'),
-      undefined,
-      undefined,
-      30_000,
-      'on',
-      persistence,
-    );
-
-    for (const bar of minutes.slice(0, 4)) {
-      const res = await processor.process(
-        CANDLE_FINALIZED_JOB_NAME,
-        sealedPayload(bar),
-      );
-      expect(res.candidates).toEqual([]);
-    }
-
-    const closing = await processor.process(
-      CANDLE_FINALIZED_JOB_NAME,
-      sealedPayload(minutes[4]),
-    );
-
-    expect(closing.outcome).toBe('completed');
-    expect(closing.candidates.map((c) => c.period)).toEqual([1, 5]);
-    expect(persistence.persist).toHaveBeenCalledTimes(2);
-    expect(persistence.publishGroupedDeliveries).toHaveBeenCalledTimes(1);
-    expect(persistence.publishGroupedDeliveries).toHaveBeenCalledWith([
-      expect.objectContaining({ alertEventId: 101 }),
-      expect.objectContaining({ alertEventId: 102 }),
-    ]);
-  });
-
-  it('retries cleanly after transient persistence failure without losing closed multi-period bars or cursor', async () => {
-    const minutes = [
-      makeBar('2026-08-04T01:30:00.000Z', 25),
-      makeBar('2026-08-04T01:31:00.000Z', 25),
-      makeBar('2026-08-04T01:32:00.000Z', 25),
-      makeBar('2026-08-04T01:33:00.000Z', 25),
-      makeBar('2026-08-04T01:34:00.000Z', 35),
-    ];
-    // Closing bar resolved twice (attempt 1 fails on persist, attempt 2 retries) + attempt 3 idempotent check
-    const marketData = sequentialMarketData(...minutes, minutes[4], minutes[4]);
+  it('retries cleanly after transient persistence failure without re-invoking portfolioHost or duplicating committed candidates', async () => {
+    const bar = makeBar('2026-08-04T01:34:00.000Z', 35);
+    const cand1 = makeCandidate({
+      definitionId: 3,
+      period: 1,
+      signalTime: bar.timestamp,
+      triggerPrice: 35,
+    });
+    const cand2 = makeCandidate({
+      definitionId: 4,
+      period: 5,
+      signalTime: new Date('2026-08-04T01:35:00.000Z'),
+      triggerPrice: 35,
+    });
+    const marketData = sequentialMarketData(bar, bar, bar);
     const dbLockTimeout = new Error('Lock wait timeout exceeded');
     const persistence = {
       persist: jest
         .fn()
-        // Attempt 1: 1m commits, 5m fails with DB lock timeout
         .mockImplementationOnce(async (candidate) => ({
           outcome: 'created' as const,
           alertEventId: 201,
           candidate,
         }))
         .mockRejectedValueOnce(dbLockTimeout)
-        // Attempt 2: 5m completes on retry
         .mockImplementationOnce(async (candidate) => ({
           outcome: 'created' as const,
           alertEventId: 202,
@@ -726,63 +572,37 @@ describe('CandleFinalizedJobProcessor', () => {
         })),
       publishGroupedDeliveries: jest.fn(async () => undefined),
     };
+    const portfolioHost = makePortfolioHost(
+      'on',
+      jest
+        .fn()
+        .mockResolvedValue(makePortfolioOutput([cand1, cand2], { mode: 'on' })),
+    );
     const processor = new CandleFinalizedJobProcessor(
       marketData,
-      () => [
-        {
-          definitionId: 3,
-          versionId: 7,
-          source: 'tdx',
-          period: 1,
-          ruleSnapshot: { field: 'k.close', operator: 'gt', value: 30 },
-          kind: 'decision_flow',
-          flow: LegacyStrategyCompiler.compileRuleToDecisionFlow(
-            { field: 'k.close', operator: 'gt', value: 30 },
-            'entry',
-          ),
-          requiredBarCount: 1,
-          contextRequirements: {},
-        },
-        {
-          definitionId: 4,
-          versionId: 8,
-          source: 'tdx',
-          period: 5,
-          ruleSnapshot: { field: 'k.close', operator: 'gt', value: 30 },
-          kind: 'decision_flow',
-          flow: LegacyStrategyCompiler.compileRuleToDecisionFlow(
-            { field: 'k.close', operator: 'gt', value: 30 },
-            'entry',
-          ),
-          requiredBarCount: 1,
-          contextRequirements: {},
-        },
-      ],
+      portfolioHost,
       () => new Date('2026-08-04T02:00:00.000Z'),
-      undefined,
-      undefined,
       30_000,
       'on',
       persistence,
     );
 
-    for (const bar of minutes.slice(0, 4)) {
-      await processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(bar));
-    }
-
-    // Attempt 1 fails transiently during persistence
+    // Attempt 1 fails transiently during persistence of candidate 2
     await expect(
-      processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(minutes[4])),
+      processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(bar)),
     ).rejects.toBe(dbLockTimeout);
     expect(persistence.publishGroupedDeliveries).not.toHaveBeenCalled();
+    expect(processor.diagnostics().lastPersistenceOutcome).toBe('failed');
 
-    // Attempt 2 retries the exact same trigger: must emit BOTH 1m and 5m without loss
+    // Attempt 2 retries the exact same trigger: portfolioHost is NOT re-called, candidate 1 is cached, candidate 2 persists
     const retried = await processor.process(
       CANDLE_FINALIZED_JOB_NAME,
-      sealedPayload(minutes[4]),
+      sealedPayload(bar),
     );
     expect(retried.outcome).toBe('completed');
     expect(retried.candidates.map((c) => c.period)).toEqual([1, 5]);
+    expect(portfolioHost.onMinuteCandleTrigger).toHaveBeenCalledTimes(1);
+    expect(persistence.persist).toHaveBeenCalledTimes(3);
     expect(persistence.publishGroupedDeliveries).toHaveBeenCalledTimes(1);
     expect(persistence.publishGroupedDeliveries).toHaveBeenCalledWith([
       expect.objectContaining({ alertEventId: 201 }),
@@ -791,7 +611,7 @@ describe('CandleFinalizedJobProcessor', () => {
 
     // Attempt 3 after successful commit is idempotently ignored
     await expect(
-      processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(minutes[4])),
+      processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(bar)),
     ).resolves.toEqual({ outcome: 'completed', candidates: [] });
   });
 
@@ -799,7 +619,6 @@ describe('CandleFinalizedJobProcessor', () => {
     const bar = makeBar('2026-08-04T06:44:00.000Z', 28);
     const conflictingBar = { ...bar, high: 99 };
     const marketData = {
-      loadRealtimeWindow: jest.fn().mockResolvedValue({ bars: [] }),
       resolveRealtimeObservation: jest
         .fn()
         .mockResolvedValueOnce({ outcome: 'sealed', bar })
@@ -810,11 +629,16 @@ describe('CandleFinalizedJobProcessor', () => {
       persist: jest.fn().mockRejectedValueOnce(failure),
       publishGroupedDeliveries: jest.fn(async () => undefined),
     };
-    const processor = modeProcessor(
+    const processor = new CandleFinalizedJobProcessor(
       marketData,
+      makePortfolioHost(
+        'on',
+        jest.fn().mockResolvedValue(makePortfolioOutput([makeCandidate()])),
+      ),
+      () => new Date('2026-08-04T07:00:00.000Z'),
+      30_000,
       'on',
       persistence,
-      () => new Date('2026-08-04T07:00:00.000Z'),
     );
 
     await expect(
@@ -826,15 +650,10 @@ describe('CandleFinalizedJobProcessor', () => {
     ).rejects.toThrow('conflicting candle finalization identity');
   });
 
-  it('uses persistBatch once when multiple candidates fire in a trigger and persistBatch is available', async () => {
-    const minutes = [
-      makeBar('2026-08-04T01:30:00.000Z', 25),
-      makeBar('2026-08-04T01:31:00.000Z', 25),
-      makeBar('2026-08-04T01:32:00.000Z', 25),
-      makeBar('2026-08-04T01:33:00.000Z', 25),
-      makeBar('2026-08-04T01:34:00.000Z', 35),
-    ];
-    const marketData = sequentialMarketData(...minutes);
+  it('uses persistBatch once when multiple candidates fire in a trigger and tolerates best-effort delivery handoff failure', async () => {
+    const bar = makeBar('2026-08-04T01:34:00.000Z', 35);
+    const cand1 = makeCandidate({ period: 1, triggerPrice: 35 });
+    const cand2 = makeCandidate({ period: 5, triggerPrice: 35 });
     const persistence = {
       persist: jest.fn(),
       persistBatch: jest.fn(
@@ -845,67 +664,31 @@ describe('CandleFinalizedJobProcessor', () => {
             candidate,
           })),
       ),
-      publishGroupedDeliveries: jest.fn(async () => undefined),
+      publishGroupedDeliveries: jest
+        .fn()
+        .mockRejectedValueOnce(new Error('redis temporarily unreachable')),
     };
     const processor = new CandleFinalizedJobProcessor(
-      marketData,
-      () => [
-        {
-          definitionId: 3,
-          versionId: 7,
-          source: 'tdx',
-          period: 1,
-          ruleSnapshot: { field: 'k.close', operator: 'gt', value: 30 },
-          kind: 'decision_flow',
-          flow: LegacyStrategyCompiler.compileRuleToDecisionFlow(
-            { field: 'k.close', operator: 'gt', value: 30 },
-            'entry',
-          ),
-          requiredBarCount: 1,
-          contextRequirements: {},
-        },
-        {
-          definitionId: 4,
-          versionId: 8,
-          source: 'tdx',
-          period: 5,
-          ruleSnapshot: { field: 'k.close', operator: 'gt', value: 30 },
-          kind: 'decision_flow',
-          flow: LegacyStrategyCompiler.compileRuleToDecisionFlow(
-            { field: 'k.close', operator: 'gt', value: 30 },
-            'entry',
-          ),
-          requiredBarCount: 1,
-          contextRequirements: {},
-        },
-      ],
+      sequentialMarketData(bar),
+      makePortfolioHost(
+        'on',
+        jest.fn().mockResolvedValue(makePortfolioOutput([cand1, cand2])),
+      ),
       () => new Date('2026-08-04T02:00:00.000Z'),
-      undefined,
-      undefined,
       30_000,
       'on',
       persistence,
     );
 
-    for (const bar of minutes.slice(0, 4)) {
-      await processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(bar));
-    }
-
     const closing = await processor.process(
       CANDLE_FINALIZED_JOB_NAME,
-      sealedPayload(minutes[4]),
+      sealedPayload(bar),
     );
 
     expect(closing.outcome).toBe('completed');
     expect(closing.candidates.map((c) => c.period)).toEqual([1, 5]);
     expect(persistence.persist).not.toHaveBeenCalled();
     expect(persistence.persistBatch).toHaveBeenCalledTimes(1);
-    expect(persistence.persistBatch).toHaveBeenCalledWith(
-      expect.arrayContaining([
-        expect.objectContaining({ period: 1 }),
-        expect.objectContaining({ period: 5 }),
-      ]),
-    );
     expect(persistence.publishGroupedDeliveries).toHaveBeenCalledWith([
       expect.objectContaining({ alertEventId: 301 }),
       expect.objectContaining({ alertEventId: 302 }),
@@ -951,43 +734,6 @@ function sequentialMarketData(...bars: StrategyBar[]) {
     }),
   );
   return {
-    loadRealtimeWindow: jest.fn().mockResolvedValue({ bars: [] }),
     resolveRealtimeObservation,
   };
-}
-
-function modeProcessor(
-  marketData: ReturnType<typeof sequentialMarketData>,
-  mode: 'shadow' | 'on',
-  persistence: {
-    persist: jest.Mock;
-    publishGroupedDeliveries: jest.Mock;
-  },
-  now: () => Date,
-) {
-  return new CandleFinalizedJobProcessor(
-    marketData,
-    () => [
-      {
-        definitionId: 3,
-        versionId: 7,
-        source: 'tdx',
-        period: 1,
-        ruleSnapshot: { field: 'k.close', operator: 'gt', value: 27 },
-        kind: 'decision_flow',
-        flow: LegacyStrategyCompiler.compileRuleToDecisionFlow(
-          { field: 'k.close', operator: 'gt', value: 27 },
-          'entry',
-        ),
-        requiredBarCount: 1,
-        contextRequirements: {},
-      },
-    ],
-    now,
-    undefined,
-    undefined,
-    30_000,
-    mode,
-    persistence,
-  );
 }

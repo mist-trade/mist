@@ -1,3 +1,4 @@
+import type { StrategyRealtimeSource } from '@app/market-data';
 import type { DataSource, Period, StrategySignalKind } from '@app/shared-data';
 import type {
   DecisionFlowNode,
@@ -42,3 +43,11 @@ export interface SignalRegistrySnapshot {
   readonly generation: number;
   readonly definitions: ReadonlyMap<number, SignalRegistryDefinition>;
 }
+
+export type RealtimeStrategyExecutionPlan = SignalRegistryExecutionPlan & {
+  readonly definitionId: number;
+  readonly versionId: number;
+  readonly source: StrategyRealtimeSource;
+  readonly period: number;
+  readonly ruleSnapshot: Readonly<Record<string, unknown>>;
+};

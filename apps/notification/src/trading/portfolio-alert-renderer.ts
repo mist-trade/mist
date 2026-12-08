@@ -17,12 +17,11 @@ import {
   type PortfolioAlertPayloadV1,
 } from '@app/contracts';
 import { liToYuan } from '@app/strategy';
-import { formatShanghaiDateTimeString } from '@app/timezone';
+import { formatShanghaiDateTimeString, MINUTES_PER_HOUR } from '@app/timezone';
 import type {
   BarkNotificationLevel,
   NotificationSeverity,
 } from '../channels/channel-adapter.port';
-import { formatPeriod, formatYuan } from './trading-manual';
 
 export const PORTFOLIO_BARK_GROUP_RISK = 'mist-risk' as const;
 export const PORTFOLIO_BARK_GROUP_TRADE = 'mist-trade' as const;
@@ -60,7 +59,13 @@ const MARKET_CLOSE_TICK_KIND = 'MARKET_CLOSE_1500';
 const LOCALE_EN_US = 'en-US';
 const PRICE_MIN_DECIMALS = 2;
 const PRICE_MAX_DECIMALS = 3;
+const YUAN_LI_ROUNDING_SCALE = 1_000;
+const YUAN_LI_MAX_DECIMALS = 3;
 const PERCENT_DECIMALS = 1;
+const DAILY_PERIOD_LABEL = '日线';
+const HOUR_PERIOD_SUFFIX = 'h';
+const MINUTE_PERIOD_SUFFIX = 'm';
+const ZERO_DECIMAL_SUFFIX = '0';
 const DIRECTION_BUY_TEXT = '买入';
 const DIRECTION_SELL_TEXT = '卖出';
 const PIPE_SEP = ' | ';
@@ -381,9 +386,46 @@ function formatPortfolioTimeLabel(payload: PortfolioAlertPayloadV1): string {
 
 function formatPriceYuan(yuan: number): string {
   const text3 = yuan.toFixed(PRICE_MAX_DECIMALS);
-  return text3.endsWith('0') ? yuan.toFixed(PRICE_MIN_DECIMALS) : text3;
+  return text3.endsWith(ZERO_DECIMAL_SUFFIX)
+    ? yuan.toFixed(PRICE_MIN_DECIMALS)
+    : text3;
 }
 
 function formatLiPriceYuan(priceLi: bigint): string {
   return formatPriceYuan(liToYuan(priceLi));
+}
+
+/** 厘 → 元展示（整数省小数；非整数保留至厘位）。 */
+export function formatYuan(li: bigint): string {
+  if (li < 0n) {
+    return `-${formatYuan(-li)}`;
+  }
+  const yuan = liToYuan(li);
+  const rounded =
+    Math.round(yuan * YUAN_LI_ROUNDING_SCALE) / YUAN_LI_ROUNDING_SCALE;
+  const text = Number.isInteger(rounded)
+    ? String(rounded)
+    : rounded
+        .toFixed(YUAN_LI_MAX_DECIMALS)
+        .replace(/0+$/, '')
+        .replace(/\.$/, '');
+  const [intPart, decimalPart] = text.split('.');
+  const withCommas = Number(intPart).toLocaleString(LOCALE_EN_US);
+  return decimalPart ? `${withCommas}.${decimalPart}` : withCommas;
+}
+
+/** 周期标签（分钟 / 小时 / 日线）。 */
+export function formatPeriod(period: unknown): string {
+  if (typeof period !== 'number') return '';
+  if (period >= PERIOD_MINUTES['1d']) {
+    return period % PERIOD_MINUTES['1d'] === 0
+      ? DAILY_PERIOD_LABEL
+      : `${period}${MINUTE_PERIOD_SUFFIX}`;
+  }
+  if (period >= MINUTES_PER_HOUR) {
+    return period % MINUTES_PER_HOUR === 0
+      ? `${period / MINUTES_PER_HOUR}${HOUR_PERIOD_SUFFIX}`
+      : `${period}${MINUTE_PERIOD_SUFFIX}`;
+  }
+  return `${period}${MINUTE_PERIOD_SUFFIX}`;
 }

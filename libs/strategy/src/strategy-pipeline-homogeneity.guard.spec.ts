@@ -1,36 +1,69 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import ts from 'typescript';
 import type { StrategyBar } from '@app/market-data';
 import {
   compileStoredStrategyRule,
   HistoricalBarSource,
-  RealtimeKernelPool,
   StrategyEvaluationKernel,
-  type RealtimeStrategyExecutionPlan,
 } from '@app/strategy';
 import { StrategySimulationSession } from './simulation/strategy-simulation.session';
 import { availabilityKey } from './kernel/availability';
 import { mapKernelSignalToSimulationSignal } from './simulation/kernel-signal-mapper';
 
 /**
- * 策略求值管线同构门禁（Pipeline Homogeneity Guard）
+ * 策略求值管线同构门禁（Pipeline Homogeneity Guard — S3-D AST 强化版）
  *
- * 架构契约：实时链路、单步推演、批量回测必须走同一实时引擎数据流
- * （bar 输入 → 滑窗 → 策略树 → 当期增量信号），仅输入/输出适配不同。
- * 1) 静态扫描：apps/* 禁止绕过统一内核直连 chan-bsp detector/cursor 或
- *    legacy DSL 求值器；求值执行层禁止 legacy kind 运行时分派。
- * 2) 运行时三路 parity：同一 bar 序列分别经 HistoricalBarSource→内核、
- *    RealtimeKernelPool→内核、会话驱动，逐条信号必须一致。
+ * 架构契约：实时链路（`@app/portfolio-engine` `RealtimePortfolioRuntime`）、单步推演、
+ * 批量回测必须走同一策略求值内核数据流（bar 输入 → 滑窗 → 策略树 → 当期增量信号），
+ * 仅输入/输出适配不同。
+ * 1) AST 静态扫描：
+ *    - `apps/*` 禁止 import chan-bsp detector/cursor、legacy DSL 求值器及已退役的
+ *      `RealtimeKernelPool` / `RealtimeStrategyEvaluationService`；
+ *    - 求值执行层禁止 legacy kind 运行时分派；
+ *    - `apps/signal/src/**` 不得绕过 `@app/portfolio-engine` 自行构造旧单标评估循环
+ *      （严禁 import/实例化 `StrategyEvaluationKernel`、`RealtimePeriodBuilder`、
+ *      `DecisionFlowEvaluator`、`RealtimeKernelPool`、`RealtimeStrategyEvaluationService`）。
+ * 2) 运行时三路 parity：同一 bar 序列分别经 HistoricalBarSource→内核、增量 push→内核
+ *    （与组合运行时内置的 `DecisionFlowAlphaPlugin` 同核）、会话驱动，逐条信号必须一致。
  */
 
+const REPO_ROOT = path.join(__dirname, '../../..');
+
 const APP_SOURCE_ROOTS = [
-  path.join(__dirname, '../../../apps/signal/src'),
-  path.join(__dirname, '../../../apps/backtest/src'),
-  path.join(__dirname, '../../../apps/mist/src'),
+  path.join(REPO_ROOT, 'apps/signal/src'),
+  path.join(REPO_ROOT, 'apps/backtest/src'),
+  path.join(REPO_ROOT, 'apps/mist/src'),
 ];
 
-const FORBIDDEN_IMPORT_PATTERN =
-  /from\s+'[^']*(ChanBspDetector|chan-bsp\.detector|ChanBspEpisodeCursor|chan-bsp\.episode|evaluateStrategyPlan)/;
+const SIGNAL_SRC_ROOT = path.join(REPO_ROOT, 'apps/signal/src');
+
+const FORBIDDEN_IMPORT_SPECIFIER_FRAGMENTS = [
+  'ChanBspDetector',
+  'chan-bsp.detector',
+  'ChanBspEpisodeCursor',
+  'chan-bsp.episode',
+  'evaluateStrategyPlan',
+  'realtime-kernel-pool',
+  'realtime-strategy-evaluation',
+] as const;
+
+const FORBIDDEN_APP_IMPORTED_SYMBOLS = new Set([
+  'ChanBspDetector',
+  'ChanBspEpisodeCursor',
+  'evaluateStrategyPlan',
+  'RealtimeKernelPool',
+  'RealtimeStrategyEvaluationService',
+]);
+
+const FORBIDDEN_SIGNAL_BYPASS_SYMBOLS = new Set([
+  'StrategyEvaluationKernel',
+  'RealtimePeriodBuilder',
+  'DecisionFlowEvaluator',
+  'RealtimeKernelPool',
+  'RealtimeStrategyEvaluationService',
+  'SignalPreMarketWarmupService',
+]);
 
 const FORBIDDEN_KIND_DISPATCH =
   /(plan|execution|run)\.kind\s*===\s*'(chan_bsp|rule_dsl)'/;
@@ -38,8 +71,8 @@ const FORBIDDEN_KIND_DISPATCH =
 /** 编译边界的 kind 快照枚举映射允许（backtest_runs.kind 落库语义），非求值分派。 */
 const ALLOWLIST_FILES = new Set<string>([
   path.join(
-    __dirname,
-    '../../../apps/mist/src/strategy/services/backtest-run-command.service.ts',
+    REPO_ROOT,
+    'apps/mist/src/strategy/services/backtest-run-command.service.ts',
   ),
 ]);
 
@@ -59,16 +92,118 @@ function listTsFiles(root: string): string[] {
   return out;
 }
 
-describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
-  describe('1. 静态源码扫描', () => {
-    it('apps/* 禁止 import chan-bsp detector/cursor 与 legacy DSL 求值器', () => {
+interface AstModuleUsage {
+  readonly specifiers: readonly string[];
+  readonly importedNames: readonly string[];
+  readonly instantiatedNames: readonly string[];
+  readonly calledPropertyNames: readonly string[];
+}
+
+function inspectTsAst(filePath: string, sourceText?: string): AstModuleUsage {
+  const content = sourceText ?? fs.readFileSync(filePath, 'utf8');
+  const sourceFile = ts.createSourceFile(
+    filePath,
+    content,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  const specifiers: string[] = [];
+  const importedNames: string[] = [];
+  const instantiatedNames: string[] = [];
+  const calledPropertyNames: string[] = [];
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node)) {
+      if (ts.isStringLiteralLike(node.moduleSpecifier)) {
+        specifiers.push(node.moduleSpecifier.text);
+      }
+      const clause = node.importClause;
+      if (clause?.name) {
+        importedNames.push(clause.name.text);
+      }
+      if (clause?.namedBindings) {
+        if (ts.isNamedImports(clause.namedBindings)) {
+          for (const element of clause.namedBindings.elements) {
+            importedNames.push(element.propertyName?.text ?? element.name.text);
+          }
+        } else if (ts.isNamespaceImport(clause.namedBindings)) {
+          importedNames.push(clause.namedBindings.name.text);
+        }
+      }
+    } else if (ts.isExportDeclaration(node)) {
+      if (
+        node.moduleSpecifier &&
+        ts.isStringLiteralLike(node.moduleSpecifier)
+      ) {
+        specifiers.push(node.moduleSpecifier.text);
+      }
+      if (node.exportClause && ts.isNamedExports(node.exportClause)) {
+        for (const element of node.exportClause.elements) {
+          importedNames.push(element.propertyName?.text ?? element.name.text);
+        }
+      }
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      node.moduleReference.expression &&
+      ts.isStringLiteralLike(node.moduleReference.expression)
+    ) {
+      specifiers.push(node.moduleReference.expression.text);
+      importedNames.push(node.name.text);
+    } else if (
+      ts.isCallExpression(node) &&
+      node.arguments.length === 1 &&
+      ts.isStringLiteralLike(node.arguments[0]) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) &&
+          node.expression.text === 'require'))
+    ) {
+      specifiers.push(node.arguments[0].text);
+    } else if (ts.isNewExpression(node)) {
+      if (ts.isIdentifier(node.expression)) {
+        instantiatedNames.push(node.expression.text);
+      } else if (ts.isPropertyAccessExpression(node.expression)) {
+        instantiatedNames.push(node.expression.name.text);
+      }
+    }
+
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression)
+    ) {
+      calledPropertyNames.push(node.expression.name.text);
+    }
+
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sourceFile);
+  return { specifiers, importedNames, instantiatedNames, calledPropertyNames };
+}
+
+describe('Strategy Pipeline Homogeneity Guard (三链路同构与组合单通路门禁)', () => {
+  describe('1. AST 静态源码扫描', () => {
+    it('apps/* 禁止 import chan-bsp detector/cursor、legacy DSL 求值器与已退役单标实时池', () => {
       const violations: string[] = [];
       for (const root of APP_SOURCE_ROOTS) {
         for (const file of listTsFiles(root)) {
           if (ALLOWLIST_FILES.has(file)) continue;
-          const source = fs.readFileSync(file, 'utf8');
-          if (FORBIDDEN_IMPORT_PATTERN.test(source)) {
-            violations.push(path.relative(process.cwd(), file));
+          const usage = inspectTsAst(file);
+          const rel = path.relative(REPO_ROOT, file);
+          for (const spec of usage.specifiers) {
+            if (
+              FORBIDDEN_IMPORT_SPECIFIER_FRAGMENTS.some((frag) =>
+                spec.includes(frag),
+              )
+            ) {
+              violations.push(`${rel} imports forbidden module ${spec}`);
+            }
+          }
+          for (const name of usage.importedNames) {
+            if (FORBIDDEN_APP_IMPORTED_SYMBOLS.has(name)) {
+              violations.push(`${rel} imports forbidden symbol ${name}`);
+            }
           }
         }
       }
@@ -82,11 +217,78 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
           if (ALLOWLIST_FILES.has(file)) continue;
           const source = fs.readFileSync(file, 'utf8');
           if (FORBIDDEN_KIND_DISPATCH.test(source)) {
-            violations.push(path.relative(process.cwd(), file));
+            violations.push(path.relative(REPO_ROOT, file));
           }
         }
       }
       expect(violations).toEqual([]);
+    });
+
+    it('apps/signal/src/** 不得绕过 @app/portfolio-engine 自行构造旧单标评估循环（AST 守卫）', () => {
+      const signalRuntimeFiles = listTsFiles(SIGNAL_SRC_ROOT).filter(
+        (file) => !file.endsWith('.spec.ts'),
+      );
+      expect(signalRuntimeFiles.length).toBeGreaterThan(0);
+
+      const violations: string[] = [];
+      for (const file of signalRuntimeFiles) {
+        const usage = inspectTsAst(file);
+        const rel = path.relative(REPO_ROOT, file);
+        for (const name of usage.importedNames) {
+          if (FORBIDDEN_SIGNAL_BYPASS_SYMBOLS.has(name)) {
+            violations.push(
+              `${rel} imports single-symbol bypass symbol ${name}`,
+            );
+          }
+        }
+        for (const ctor of usage.instantiatedNames) {
+          if (FORBIDDEN_SIGNAL_BYPASS_SYMBOLS.has(ctor)) {
+            violations.push(
+              `${rel} instantiates single-symbol bypass class ${ctor}`,
+            );
+          }
+        }
+      }
+      expect(violations).toEqual([]);
+
+      // 正向结构自检：确保 apps/signal 真实经由 @app/portfolio-engine 的 RealtimePortfolioRuntime 运行
+      const hostFile = path.join(
+        SIGNAL_SRC_ROOT,
+        'realtime/portfolio/realtime-portfolio-host.service.ts',
+      );
+      const hostUsage = inspectTsAst(hostFile);
+      expect(hostUsage.specifiers).toContain('@app/portfolio-engine');
+      expect(hostUsage.importedNames).toContain('RealtimePortfolioRuntime');
+
+      const processorFile = path.join(
+        SIGNAL_SRC_ROOT,
+        'realtime/candle-finalized-job.processor.ts',
+      );
+      const processorUsage = inspectTsAst(processorFile);
+      expect(processorUsage.calledPropertyNames).toContain(
+        'onMinuteCandleTrigger',
+      );
+      expect(processorUsage.importedNames).not.toContain(
+        'RealtimePeriodBuilder',
+      );
+
+      // AST 检测器反例自检：防止扫描失效空转
+      const synthetic = inspectTsAst(
+        'synthetic.ts',
+        `import { StrategyEvaluationKernel, RealtimePeriodBuilder } from '@app/strategy';
+         const k = new StrategyEvaluationKernel({} as never);
+         const p = new RealtimePeriodBuilder();`,
+      );
+      expect(
+        synthetic.importedNames.filter((n) =>
+          FORBIDDEN_SIGNAL_BYPASS_SYMBOLS.has(n),
+        ),
+      ).toEqual(['StrategyEvaluationKernel', 'RealtimePeriodBuilder']);
+      expect(
+        synthetic.instantiatedNames.filter((n) =>
+          FORBIDDEN_SIGNAL_BYPASS_SYMBOLS.has(n),
+        ),
+      ).toEqual(['StrategyEvaluationKernel', 'RealtimePeriodBuilder']);
     });
   });
 
@@ -177,23 +379,25 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
       };
     }
 
-    it('HistoricalBarSource→内核 与 RealtimeKernelPool→内核 与 会话驱动 三路一致', async () => {
+    it('HistoricalBarSource→内核 与 增量推送→内核 与 会话驱动 三路一致', async () => {
+      const kernelPlans = [
+        {
+          definitionId: 1,
+          versionId: 1,
+          flow,
+          ruleSnapshot,
+          period: 1,
+          requiredBarCount: REQUIRED_BAR_COUNT,
+          contextRequirements: {},
+        },
+      ];
+
       // Lane A：历史回放（回测）— 预热段 + 单页公开区间
       const laneA: ComparableSimulationSignal[] = [];
       const kernelA = new StrategyEvaluationKernel({
         securityCode: '600000.SH',
         publicFrom,
-        plans: [
-          {
-            definitionId: 1,
-            versionId: 1,
-            flow,
-            ruleSnapshot,
-            period: 1,
-            requiredBarCount: REQUIRED_BAR_COUNT,
-            contextRequirements: {},
-          },
-        ],
+        plans: kernelPlans,
       });
       const source = new HistoricalBarSource(
         {
@@ -223,30 +427,15 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
         );
       });
 
-      // Lane B：实时（封存 bar 逐根触发）— hydration 预热段 + 逐根公开 bar
-      const kernelPool = new RealtimeKernelPool({
-        loadRealtimeWindow: jest
-          .fn()
-          .mockResolvedValue({ bars: [...preWarmBars] }),
-        resolveRealtimeObservation: jest.fn(),
+      // Lane B：在线增量 push（与 @app/portfolio-engine DecisionFlowAlphaPlugin 同核）
+      const kernelB = new StrategyEvaluationKernel({
+        securityCode: '600000.SH',
+        publicFrom,
+        plans: kernelPlans,
       });
-      const plans: RealtimeStrategyExecutionPlan[] = [
-        {
-          definitionId: 1,
-          versionId: 1,
-          source: 'tdx',
-          period: 1,
-          ruleSnapshot,
-          kind: 'decision_flow',
-          flow,
-          signalKind: 'entry',
-          requiredBarCount: REQUIRED_BAR_COUNT,
-          contextRequirements: {},
-        },
-      ];
       const laneB: ComparableSimulationSignal[] = [];
-      for (const bar of publicBars) {
-        const signals = await kernelPool.push(bar, plans);
+      for (const bar of allBars) {
+        const signals = await kernelB.push(bar);
         for (const signal of signals) {
           const mapped = mapKernelSignalToSimulationSignal(signal, {
             securityCode: '600000.SH',
@@ -340,7 +529,6 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
         });
       }
 
-      // 5m 覆盖 [base-15min, base+210min]；30m 覆盖 [base-30min, base+210min]
       const bars5Pre = make5(3, -3);
       const bars5Public = make5(43, 0);
       const bars30Pre = make30(PRE_WARM_30, -1);
@@ -356,49 +544,37 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
         return leftKey - rightKey || left.period - right.period;
       });
 
-      const plans = [
-        {
-          definitionId: 1,
-          versionId: 1,
-          flow: {
-            id: 'guard_legacy_rule',
-            type: 'GUARD' as const,
-            name: '存量规则门禁',
-            pluginId: 'plugin.legacy.rule-dsl',
-            params: {
-              plan: compileStoredStrategyRule(
-                { field: 'k.close', operator: 'gt', value: 1 },
-                'entry',
-              ),
-            },
-            requiredAction: 'BUY' as const,
-            onPass: {
-              id: 'term_pass',
-              type: 'TERMINAL' as const,
-              action: 'BUY' as const,
-              signalTag: 'LEGACY_DSL',
-              reason: 'matched',
-            },
-          },
-          ruleSnapshot: Object.freeze({
-            field: 'k.close',
-            operator: 'gt',
-            value: 1,
-          }),
-          source: 'tdx' as const,
-          period: 30,
-          requiredBarCount: EVAL_REQUIRED,
-          contextRequirements: { 5: CONTEXT_REQUIRED },
-          kind: 'decision_flow' as const,
-          signalKind: 'entry' as const,
+      const multiPeriodFlow = {
+        id: 'guard_legacy_rule',
+        type: 'GUARD' as const,
+        name: '存量规则门禁',
+        pluginId: 'plugin.legacy.rule-dsl',
+        params: {
+          plan: compileStoredStrategyRule(
+            { field: 'k.close', operator: 'gt', value: 1 },
+            'entry',
+          ),
         },
-      ];
+        requiredAction: 'BUY' as const,
+        onPass: {
+          id: 'term_pass',
+          type: 'TERMINAL' as const,
+          action: 'BUY' as const,
+          signalTag: 'LEGACY_DSL',
+          reason: 'matched',
+        },
+      };
+      const multiRuleSnapshot = Object.freeze({
+        field: 'k.close',
+        operator: 'gt',
+        value: 1,
+      });
       const kernelPlan = [
         {
           definitionId: 1,
           versionId: 1,
-          flow: plans[0].flow,
-          ruleSnapshot: plans[0].ruleSnapshot,
+          flow: multiPeriodFlow,
+          ruleSnapshot: multiRuleSnapshot,
           period: 30,
           requiredBarCount: EVAL_REQUIRED,
           contextRequirements: { 5: CONTEXT_REQUIRED },
@@ -423,7 +599,7 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
         }));
       }
 
-      it('HistoricalBarSource 与 RealtimeKernelPool 与 会话驱动 三路一致（多周期）', async () => {
+      it('HistoricalBarSource 与 增量推送内核 与 会话驱动 三路一致（多周期）', async () => {
         // Lane A：历史回放（多序列归并）
         const laneA: {
           signalTime: string;
@@ -484,21 +660,11 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
           );
         });
 
-        // Lane B：实时（合并流逐根入池；hydration 与流重复的部分由内核游标去重）
-        const kernelPool = new RealtimeKernelPool({
-          loadRealtimeWindow: jest
-            .fn()
-            .mockImplementation(
-              (criteria: { period: number; anchorAvailabilityMs: number }) => ({
-                bars: merged.filter(
-                  (bar) =>
-                    bar.period === criteria.period &&
-                    availabilityKey(bar).getTime() <
-                      criteria.anchorAvailabilityMs,
-                ),
-              }),
-            ),
-          resolveRealtimeObservation: jest.fn(),
+        // Lane B：在线增量 push（合并流逐根推进统一内核）
+        const kernelB = new StrategyEvaluationKernel({
+          securityCode: '600000.SH',
+          publicFrom,
+          plans: kernelPlan,
         });
         const laneB: {
           signalTime: string;
@@ -508,7 +674,7 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
           isBuy: boolean;
         }[] = [];
         for (const bar of merged) {
-          const signals = await kernelPool.push(bar, plans);
+          const signals = await kernelB.push(bar);
           for (const signal of signals) {
             laneB.push(
               mapKernelSignalToSimulationSignal(signal, {
@@ -524,7 +690,7 @@ describe('Strategy Pipeline Homogeneity Guard (三链路同构门禁)', () => {
           securityCode: '600000.SH',
           period: 30,
           startDate: publicFrom,
-          flow: plans[0].flow,
+          flow: multiPeriodFlow,
           windowBudget: EVAL_REQUIRED,
           contextRequirements: { 5: CONTEXT_REQUIRED },
         });

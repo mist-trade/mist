@@ -11,7 +11,7 @@ import { liToYuan, yuanToLi } from '@app/strategy';
  *
  * - append：追加成交事实，unique(alert_event_id) 幂等锚点（REQ-LEDGER-03）——
  *   投递重试 / 幂等重放的重复插入按 no-op 处理（ER_DUP_ENTRY 吞掉）；
- * - loadBySecurity：按 id 序加载，供 foldVirtualFills 重建账户快照（REQ-LEDGER-01）。
+ * - loadBySecurity / loadAll：按 id 序加载成交审计记录（REQ-LEDGER-01）。
  * 实时锚点必须为正整数 alertEventId（离线合成键走内存日志，禁入 DB 端口）。
  */
 @Injectable()

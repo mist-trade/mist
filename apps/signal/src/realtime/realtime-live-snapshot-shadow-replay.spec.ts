@@ -1,7 +1,18 @@
 import { ConfigService } from '@nestjs/config';
-import { compileStoredStrategyRule } from '@app/strategy';
+import {
+  CANDLE_FINALIZED_JOB_NAME,
+  decodePortfolioAlertPayloadV1,
+  PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+  PORTFOLIO_ALERT_CONTEXT_KEY,
+} from '@app/contracts';
+import type { ShadowStrategyCandidate } from '@app/signal';
 import type { StrategyBar } from '@app/market-data';
-import { CANDLE_FINALIZED_JOB_NAME } from '@app/contracts';
+import { DataSource, Period, StrategySignalKind } from '@app/shared-data';
+import {
+  compileStoredStrategyRule,
+  ExternalFactorPluginLoader,
+} from '@app/strategy';
+import { normalizeSecurityCode } from '@app/utils';
 import { QmtRealtimeClient } from '../../../mist/src/sources/qmt/realtime/realtime.client';
 import { QmtRealtimeStore } from '../../../mist/src/sources/qmt/realtime/realtime.store';
 import { TdxRealtimeClient } from '../../../mist/src/sources/tdx/realtime/realtime.client';
@@ -17,7 +28,11 @@ import { CandleFinalizer } from '../../../mist/src/realtime/candle/candle-finali
 import { OpenCandleAggregator } from '../../../mist/src/realtime/candle/open-candle-aggregator';
 import { RealtimeMarketDataProductService } from '../../../mist/src/realtime/candle/realtime-market-data-product.service';
 import { BullMqCandleFinalizationHandoffService } from '../../../mist/src/realtime/strategy-trigger/bullmq-candle-finalization-handoff.service';
+import { HealthStateService } from '../health/health-state.service';
+import type { SignalRegistrySnapshot } from '../signal-registry.types';
+import { SignalRuntimeMutex } from '../signal-runtime-mutex.service';
 import { CandleFinalizedJobProcessor } from './candle-finalized-job.processor';
+import { RealtimePortfolioHostService, type SignalClock } from './portfolio';
 
 interface RecordedCommand {
   readonly command: string;
@@ -25,9 +40,17 @@ interface RecordedCommand {
 }
 
 describe.each(REALTIME_LIVE_SNAPSHOT_FIXTURES)(
-  '$source captured snapshot shadow vertical replay',
+  '$source captured snapshot vertical replay (apps/mist -> CandleFinalizedJobProcessor -> RealtimePortfolioHostService)',
   (fixture) => {
-    it('runs snapshot -> sealed commit -> post-commit job -> window/evaluator -> shadow candidate', async () => {
+    beforeEach(() => {
+      ExternalFactorPluginLoader.setDisabled(true);
+    });
+
+    afterEach(() => {
+      ExternalFactorPluginLoader.resetConfiguration();
+    });
+
+    function runMistSealedStage() {
       const aggregator = new OpenCandleAggregator();
       const ingress = new RealtimeSnapshotIngressService({
         handleSnapshot(snapshot: CanonicalRealtimeSnapshot) {
@@ -52,14 +75,91 @@ describe.each(REALTIME_LIVE_SNAPSHOT_FIXTURES)(
         new BullMqCandleFinalizationHandoffService(bullQueue as never),
       );
 
+      return { bucket: bucket!, redis, bullQueue, product };
+    }
+
+    function buildRegistrySnapshot(): SignalRegistrySnapshot {
+      const rule = {
+        field: 'k.close',
+        operator: 'gt',
+        value: fixture.expectedPrices.last - 0.01,
+      };
+      const flow = {
+        id: 'guard_legacy_rule',
+        type: 'GUARD' as const,
+        name: '存量规则门禁',
+        pluginId: 'plugin.legacy.rule-dsl',
+        params: {
+          plan: compileStoredStrategyRule(rule, 'entry'),
+        },
+        requiredAction: 'BUY' as const,
+        onPass: {
+          id: 'term_pass',
+          type: 'TERMINAL' as const,
+          action: 'BUY' as const,
+          signalTag: 'LEGACY_DSL',
+          reason: 'matched',
+        },
+        onFail: {
+          id: 'term_fail',
+          type: 'TERMINAL' as const,
+          action: 'ABORT' as const,
+          reason: 'unmatched',
+        },
+      };
+      return Object.freeze({
+        generation: 1,
+        definitions: new Map([
+          [
+            101,
+            Object.freeze({
+              definitionId: 101,
+              versionId: 201,
+              signalKind: StrategySignalKind.ENTRY,
+              targetUniverse: Object.freeze([fixture.providerSymbol]),
+              securityIds: new Set([fixture.securityId]),
+              periods: Object.freeze([Period.ONE_MIN]),
+              sources: Object.freeze([
+                fixture.source === 'tdx' ? DataSource.TDX : DataSource.QMT,
+              ]),
+              executionPlan: Object.freeze({
+                kind: 'decision_flow' as const,
+                flow,
+                signalKind: StrategySignalKind.ENTRY,
+                requiredBarCount: 1,
+                contextRequirements: Object.freeze({}),
+                sourceKind: 'rule_dsl' as const,
+              }),
+              ruleSnapshot: Object.freeze(rule),
+            }),
+          ],
+        ]),
+      });
+    }
+
+    function makeSecurityRepo() {
+      const code = normalizeSecurityCode(fixture.providerSymbol);
+      return {
+        find: jest.fn().mockResolvedValue([
+          {
+            id: fixture.securityId,
+            code,
+            name: `Fixture-${fixture.source}`,
+          },
+        ]),
+      };
+    }
+
+    it('runs snapshot -> sealed 1m -> CandleFinalizedJobProcessor -> RealtimePortfolioHostService in shadow mode with audit log and 0 DB writes', async () => {
+      const { bucket, redis, bullQueue, product } = runMistSealedStage();
       await processDue(
         product,
         redis,
-        bucket!.tradingDay,
+        bucket.tradingDay,
         fixture.securityId,
         fixture.source,
-        bucket!.bucketStartMs,
-        bucket!.bucketEndMs,
+        bucket.bucketStartMs,
+        bucket.bucketEndMs,
       );
       await Promise.resolve();
 
@@ -69,66 +169,137 @@ describe.each(REALTIME_LIVE_SNAPSHOT_FIXTURES)(
         Record<string, unknown>,
       ];
       expect(jobName).toBe(CANDLE_FINALIZED_JOB_NAME);
+
       const bar = closedRecordToBar(
         redis.commands,
         fixture,
-        bucket!.bucketStartMs,
+        bucket.bucketStartMs,
       );
-      const marketData = {
-        loadRealtimeWindow: jest.fn().mockResolvedValue({ bars: [] }),
-        resolveRealtimeObservation: jest
-          .fn()
-          .mockResolvedValue({ outcome: 'sealed', bar }),
+      const clock: SignalClock = {
+        now: () => new Date(fixture.expectedEventTime),
+      };
+      const host = new RealtimePortfolioHostService(
+        new ConfigService({
+          REALTIME_STRATEGY_MODE: 'shadow',
+          REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 1_000_000,
+          REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+        }),
+        new SignalRuntimeMutex(),
+        new HealthStateService(),
+        makeSecurityRepo() as never,
+        undefined,
+        undefined,
+        clock,
+      );
+      const auditSpy = jest
+        .spyOn(
+          (host as unknown as { logger: { log: jest.Mock } }).logger,
+          'log',
+        )
+        .mockImplementation(() => undefined);
+      await host.assembleFromRegistry(buildRegistrySnapshot());
+
+      const persistence = {
+        persist: jest.fn(),
+        publishGroupedDeliveries: jest.fn(),
       };
       const processor = new CandleFinalizedJobProcessor(
-        marketData,
-        () => [
-          {
-            definitionId: 101,
-            versionId: 201,
-            source: fixture.source,
-            period: 1,
-            ruleSnapshot: {
-              field: 'k.close',
-              operator: 'gt',
-              value: fixture.expectedPrices.last - 0.01,
-            },
-            kind: 'decision_flow',
-            flow: {
-              id: 'guard_legacy_rule',
-              type: 'GUARD',
-              name: '存量规则门禁',
-              pluginId: 'plugin.legacy.rule-dsl',
-              params: {
-                plan: compileStoredStrategyRule(
-                  {
-                    field: 'k.close',
-                    operator: 'gt',
-                    value: fixture.expectedPrices.last - 0.01,
-                  },
-                  'entry',
-                ),
-              },
-              requiredAction: 'BUY',
-              onPass: {
-                id: 'term_pass',
-                type: 'TERMINAL',
-                action: 'BUY',
-                signalTag: 'LEGACY_DSL',
-                reason: 'matched',
-              },
-              onFail: {
-                id: 'term_fail',
-                type: 'TERMINAL',
-                action: 'ABORT',
-                reason: 'unmatched',
-              },
-            },
-            requiredBarCount: 1,
-            contextRequirements: {},
-          },
-        ],
-        () => new Date(fixture.expectedEventTime),
+        {
+          resolveRealtimeObservation: jest
+            .fn()
+            .mockResolvedValue({ outcome: 'sealed', bar }),
+        },
+        host,
+        () => clock.now(),
+        30_000,
+        'shadow',
+        persistence,
+      );
+
+      const result = await processor.process(jobName, payload);
+
+      expect(result.outcome).toBe('completed');
+      expect(result.candidates).toEqual([]);
+      expect(persistence.persist).not.toHaveBeenCalled();
+      expect(persistence.publishGroupedDeliveries).not.toHaveBeenCalled();
+      expect(host.getStats()?.stepCount).toBe(1);
+      expect(auditSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          code: 'portfolio_shadow_step',
+          mode: 'shadow',
+          stepCount: 1,
+        }),
+        expect.any(String),
+      );
+    });
+
+    it('runs snapshot -> sealed 1m -> CandleFinalizedJobProcessor -> RealtimePortfolioHostService in on mode and emits PortfolioAlertPayloadV1 candidate', async () => {
+      const { bucket, redis, bullQueue, product } = runMistSealedStage();
+      await processDue(
+        product,
+        redis,
+        bucket.tradingDay,
+        fixture.securityId,
+        fixture.source,
+        bucket.bucketStartMs,
+        bucket.bucketEndMs,
+      );
+      await Promise.resolve();
+
+      const [jobName, payload] = bullQueue.add.mock.calls[0] as [
+        string,
+        Record<string, unknown>,
+      ];
+      const bar = closedRecordToBar(
+        redis.commands,
+        fixture,
+        bucket.bucketStartMs,
+      );
+      const clock: SignalClock = {
+        now: () => new Date(fixture.expectedEventTime),
+      };
+      const persistence = {
+        persist: jest.fn(async (candidate) => ({
+          outcome: 'created' as const,
+          alertEventId: 901,
+          candidate,
+        })),
+        persistBatch: jest.fn(
+          async (candidates: readonly ShadowStrategyCandidate[]) =>
+            candidates.map((candidate, idx) => ({
+              outcome: 'created' as const,
+              alertEventId: 901 + idx,
+              candidate,
+            })),
+        ),
+        publishGroupedDeliveries: jest.fn(async () => undefined),
+      };
+      const host = new RealtimePortfolioHostService(
+        new ConfigService({
+          REALTIME_STRATEGY_MODE: 'on',
+          REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 1_000_000,
+          REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+        }),
+        new SignalRuntimeMutex(),
+        new HealthStateService(),
+        makeSecurityRepo() as never,
+        undefined,
+        persistence,
+        clock,
+      );
+      await host.assembleFromRegistry(buildRegistrySnapshot());
+
+      const processor = new CandleFinalizedJobProcessor(
+        {
+          resolveRealtimeObservation: jest
+            .fn()
+            .mockResolvedValue({ outcome: 'sealed', bar }),
+        },
+        host,
+        () => clock.now(),
+        30_000,
+        'on',
+        persistence,
       );
 
       const result = await processor.process(jobName, payload);
@@ -136,15 +307,23 @@ describe.each(REALTIME_LIVE_SNAPSHOT_FIXTURES)(
       expect(result.outcome).toBe('completed');
       expect(result.candidates).toHaveLength(1);
       expect(result.candidates[0]).toMatchObject({
+        definitionId: 101,
+        versionId: 201,
         securityId: fixture.securityId,
         source: fixture.source,
         period: 1,
         signalKind: 'entry',
-        signalTime: new Date(bucket!.bucketStartMs),
+        signalTime: new Date(bucket.bucketStartMs),
         triggerPrice: fixture.expectedPrices.last,
         barType: 'complete',
       });
-      expect(marketData.loadRealtimeWindow).toHaveBeenCalledTimes(1);
+      const decoded = decodePortfolioAlertPayloadV1(
+        result.candidates[0].contextSnapshot[PORTFOLIO_ALERT_CONTEXT_KEY],
+      );
+      expect(decoded).not.toBeNull();
+      expect(decoded!.eventCategory).toBe(PORTFOLIO_ALERT_CATEGORY_BUY_INTENT);
+      expect(persistence.persist).toHaveBeenCalledTimes(1);
+      expect(persistence.publishGroupedDeliveries).toHaveBeenCalledTimes(1);
     });
   },
 );
@@ -198,7 +377,7 @@ function closedRecordToBar(
   const record = JSON.parse(write.arguments[2]) as Record<string, unknown>;
   return {
     securityId: fixture.securityId,
-    securityCode: String(fixture.securityId),
+    securityCode: fixture.providerSymbol,
     source: fixture.source,
     period: 1,
     timestamp: new Date(bucketStartMs),

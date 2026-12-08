@@ -24,9 +24,7 @@ import {
   type PortfolioAlertSide,
 } from '@app/contracts';
 import {
-  resolveRealtimePortfolioMode,
   resolveRealtimeStrategyMode,
-  type RealtimePortfolioMode,
   type RealtimeStrategyMode,
 } from '@app/config';
 import {
@@ -96,7 +94,6 @@ import {
   ACTION_BUY,
   ACTION_SELL,
   CONFIG_KEY_FLUSH_GRACE_MS,
-  CONFIG_KEY_PORTFOLIO_MODE,
   CONFIG_KEY_SEED_CAPITAL_YUAN,
   CONFIG_KEY_STRATEGY_MODE,
   DAILY_PERIOD,
@@ -184,15 +181,14 @@ interface ExitPrewarmBinding {
  * - 严格在 `apps/signal` 边界持有 `SecurityIdentityMap`，执行 `securityId <-> securityCode` 翻译；
  * - 装配 `[0]..[7]` 全栈 `RealtimePortfolioRuntime`（锁定 `batchFastMode: false`、`enableSkipTickFastPath: true`）；
  * - 接收 `1m`（`sealed` / `discarded`）触发流，维护有界横截面超时 `flushUpTo` 守卫并在销毁时清理句柄；
- * - 按 `REALTIME_PORTFOLIO_MODE`（`off` / `shadow` / `on`）隔离审计日志、决策输出端口与健康观测。
+ * - 按 `REALTIME_STRATEGY_MODE`（`off` / `shadow` / `on`）隔离审计日志、决策输出端口与健康观测。
  */
 @Injectable()
 export class RealtimePortfolioHostService
   implements RealtimePortfolioTriggerPort, OnModuleDestroy
 {
   private readonly logger = new Logger(RealtimePortfolioHostService.name);
-  readonly mode: RealtimePortfolioMode;
-  private readonly strategyMode: RealtimeStrategyMode;
+  readonly mode: RealtimeStrategyMode;
   private readonly seedCapitalYuan: number;
   private readonly flushGraceMs: number;
   private readonly clock: SignalClock;
@@ -247,11 +243,7 @@ export class RealtimePortfolioHostService
     @Inject(SIGNAL_PORTFOLIO_DECISION_SINK)
     private readonly decisionSink?: RealtimePortfolioDecisionSink,
   ) {
-    this.mode = resolveRealtimePortfolioMode(
-      this.config.get<string>(CONFIG_KEY_PORTFOLIO_MODE) ??
-        process.env.REALTIME_PORTFOLIO_MODE,
-    );
-    this.strategyMode = resolveRealtimeStrategyMode(
+    this.mode = resolveRealtimeStrategyMode(
       this.config.get<string>(CONFIG_KEY_STRATEGY_MODE) ??
         process.env.REALTIME_STRATEGY_MODE,
     );
@@ -1046,7 +1038,7 @@ export class RealtimePortfolioHostService
     candidates: readonly ShadowStrategyCandidate[],
   ): Promise<void> {
     if (
-      this.strategyMode !== PORTFOLIO_MODE_ON ||
+      this.mode !== PORTFOLIO_MODE_ON ||
       candidates.length === 0 ||
       !this.persistence
     ) {

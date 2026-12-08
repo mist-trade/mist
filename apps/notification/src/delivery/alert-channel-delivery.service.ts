@@ -21,18 +21,6 @@ import {
   type AlertDeliveryChannelJobV2,
   type PortfolioAlertPayloadV1,
 } from '@app/contracts';
-import {
-  calculateExecutionFeesLi,
-  yuanToLi,
-  type AttributedSignal,
-  type KernelSignal,
-  type SignalContributor,
-  type SignalGroupInput,
-  type TradeInstruction,
-  type TradingDecision,
-} from '@app/strategy';
-import { formatShanghaiDateString } from '@app/timezone';
-import { foldVirtualFills } from '../trading/account-fold';
 import type { VirtualFillEvent } from '../trading/fill-log.port';
 
 import {
@@ -42,20 +30,11 @@ import {
   type ChannelSendResult,
 } from '../channels/channel-adapter.port';
 import {
+  formatPeriod,
   renderPortfolioBarkMessage,
   renderPortfolioFeishuMessage,
   type PortfolioAlertRenderItem,
 } from '../trading/portfolio-alert-renderer';
-import {
-  buildTradingManual,
-  formatPeriod,
-  renderTraceChain,
-} from '../trading/trading-manual';
-import {
-  NOTIFICATION_VIRTUAL_SEED_CAPITAL_LI,
-  NotificationTradingEngine,
-  TRADING_ENGINE,
-} from '../trading/trading-engine.provider';
 import { VirtualFillLogService } from '../trading/virtual-fill-log.service';
 import {
   buildPreSendDiagnostics,
@@ -72,15 +51,22 @@ import {
 import { NotificationDeliveryCounters } from './notification-delivery-counters';
 
 const MAX_LAST_ERROR = 1024;
-const RESONANCE_CONTRIBUTOR_SEPARATOR = ' + ';
 const PORTFOLIO_FILL_INSTRUCTION_PREFIX = 'portfolio-fill-';
-const PREPARED_KIND_PORTFOLIO = 'portfolio' as const;
-const PREPARED_KIND_LEGACY = 'legacy' as const;
 const SEND_STATUS_SENT = 'sent' as const;
 const SEND_STATUS_TRANSIENT_FAILURE = 'transient_failure' as const;
 const SEND_STATUS_PERMANENT_FAILURE = 'permanent_failure' as const;
 const FALLBACK_ERROR_UNKNOWN = 'unknown';
 const FALLBACK_ERROR_EXHAUSTED = 'exhausted retries';
+const CHANNEL_QQ = 'qq';
+const CHANNEL_WECHAT = 'wechat';
+const CHANNEL_FEISHU = 'feishu';
+const CHANNEL_BARK = 'bark';
+
+/**
+ * 组合告警载荷缺失或非法时的永久性契约错误码（fail-closed，严禁回退重算或伪造写成交）。
+ */
+export const INVALID_PORTFOLIO_ALERT_PAYLOAD =
+  'INVALID_PORTFOLIO_ALERT_PAYLOAD';
 
 interface AlertEvidenceItem {
   readonly alertEvent: StrategyAlertEvent;
@@ -89,31 +75,31 @@ interface AlertEvidenceItem {
   readonly strategyDefinition: StrategyDefinition | null;
 }
 
-type PreparedDelivery =
+interface PreparedPortfolioDelivery {
+  readonly channelMessage: ChannelMessage;
+  readonly virtualFills: readonly VirtualFillEvent[];
+  readonly diagnostics: Omit<DeliveryLatencyDiagnostics, 'httpMs'>;
+}
+
+type PrepareDeliveryOutcome =
   | {
-      readonly kind: typeof PREPARED_KIND_PORTFOLIO;
-      readonly channelMessage: ChannelMessage;
-      readonly virtualFills: readonly VirtualFillEvent[];
-      readonly diagnostics: Omit<DeliveryLatencyDiagnostics, 'httpMs'>;
+      readonly ok: true;
+      readonly delivery: PreparedPortfolioDelivery;
     }
   | {
-      readonly kind: typeof PREPARED_KIND_LEGACY;
-      readonly channelMessage: ChannelMessage;
-      readonly decision: TradingDecision;
-      readonly securityId: number;
-      readonly securityCode: string;
-      readonly tradingDay: string;
-      readonly diagnostics: Omit<DeliveryLatencyDiagnostics, 'httpMs'>;
+      readonly ok: false;
+      readonly status: typeof SEND_STATUS_PERMANENT_FAILURE;
+      readonly errorCode: typeof INVALID_PORTFOLIO_ALERT_PAYLOAD;
+      readonly error: string;
     };
 
 /**
  * Handles deliver.channel for one (group, channel) job (V2): loads the whole
- * group's evidence, builds ONE channel-neutral grouped message, calls the channel
- * adapter once, writes the per-channel delivery result for every delivered row
- * (same providerMessageId), records metrics, and reconciles each AlertEvent
- * aggregate status. Transient failures throw so BullMQ retries; permanent
- * failures and exhausted retries dead-letter without throwing (job completes;
- * the DB rows are the source of truth).
+ * group's evidence, strictly validates `PortfolioAlertPayloadV1` (fail-closed on
+ * missing/malformed payloads), builds ONE channel-specific grouped message, calls
+ * the channel adapter once, writes per-channel delivery status, records exact
+ * integer-li `virtual_fill_events` for `BUY_FILL`/`SELL_FILL` only, and reconciles
+ * each AlertEvent aggregate status.
  */
 @Injectable()
 export class AlertChannelDeliveryService {
@@ -134,10 +120,6 @@ export class AlertChannelDeliveryService {
     @Inject(CHANNEL_ADAPTERS)
     private readonly adapters: readonly ChannelAdapter[],
     private readonly counters: NotificationDeliveryCounters,
-    @Inject(TRADING_ENGINE)
-    private readonly engine: NotificationTradingEngine,
-    @Inject(NOTIFICATION_VIRTUAL_SEED_CAPITAL_LI)
-    private readonly seedCapitalLi: bigint,
     private readonly fillLog: VirtualFillLogService,
     @Optional()
     @Inject(NOTIFICATION_CLOCK)
@@ -150,8 +132,6 @@ export class AlertChannelDeliveryService {
     maxAttempts: number,
     timing?: DeliveryTimingContext,
   ): Promise<void> {
-    // Bridge the contract's pure literal union to the NotificationChannel enum
-    // (used by the entity column + adapters). Values are guaranteed equal by decode.
     const channel = toNotificationChannel(job.channel);
     const rows = await this.deliveries.find({
       where: {
@@ -174,7 +154,6 @@ export class AlertChannelDeliveryService {
 
     const adapter = this.adapters.find((a) => a.channel === channel);
     if (!adapter) {
-      // Short-circuit before loading evidence: no adapter for this channel.
       this.counters.recordDeadLetter(channel);
       for (const row of work) {
         await this.updateDeliveryStatus(
@@ -260,12 +239,34 @@ export class AlertChannelDeliveryService {
         });
       }
 
-      const prepared = await this.prepareDelivery(
+      const preparedOutcome = this.preparePortfolioDelivery(
         job.group,
         channel,
         items,
         timing,
       );
+      if (!preparedOutcome.ok) {
+        // Fail-closed：缺失或非法 PortfolioAlertPayloadV1 判为永久性契约错误，
+        // 严禁调用飞书/Bark HTTP、严禁写入 virtual_fill_events，直接落库 dead_lettered。
+        this.counters.recordAttempt(channel);
+        this.counters.recordFailure(channel);
+        this.counters.recordDeadLetter(channel);
+        for (const row of activeWork) {
+          await this.updateDeliveryStatus(
+            row.id,
+            StrategyAlertDeliveryStatus.DEAD_LETTERED,
+            row.attemptCount + 1,
+            preparedOutcome.error,
+          );
+          await this.reconcile(row.strategyAlertEventId);
+        }
+        this.logger.warn(
+          `delivery dead-lettered channel=${channel} status=${preparedOutcome.status} errorCode=${preparedOutcome.errorCode} events=[${alertEventIds.join(',')}]: ${preparedOutcome.error}`,
+        );
+        return;
+      }
+
+      const prepared = preparedOutcome.delivery;
       const sendStartedAtMs = this.clock.now().getTime();
       let result: ChannelSendResult;
       try {
@@ -297,20 +298,8 @@ export class AlertChannelDeliveryService {
         }
         this.counters.recordSent(channel);
 
-        if (prepared.kind === PREPARED_KIND_PORTFOLIO) {
-          for (const fill of prepared.virtualFills) {
-            await this.fillLog.append(fill);
-          }
-        } else {
-          // 兼容旧单标路径（REQ-LEDGER-04）：仅在渠道投递成功后写入虚拟成交回填
-          for (const instruction of prepared.decision.instructions) {
-            await this.appendAssumedFill(
-              instruction,
-              prepared.securityId,
-              prepared.securityCode,
-              prepared.tradingDay,
-            );
-          }
+        for (const fill of prepared.virtualFills) {
+          await this.fillLog.append(fill);
         }
 
         for (const row of activeWork) {
@@ -386,50 +375,10 @@ export class AlertChannelDeliveryService {
   }
 
   /**
-   * 投递内容与账本计划路由（S3-C）：
-   * - 优先经 `decodePortfolioAlertPayloadV1` 识别组合权威事件：严禁调用 `engine.decide()`，
-   *   直接渲染飞书/Bark 专属结构化消息，并仅对 `BUY_FILL`/`SELL_FILL` 生成精确整数厘成交写入计划；
-   * - 非组合事件回退旧单标路径（采用 `fillLog.loadAll()` 修复共享资金池现金失真）。
+   * 组合权威载荷唯一解码与渲染入口（fail-closed）：
+   * - 逐条经 `decodePortfolioAlertPayloadV1` 强校验；任一条缺失或非法即判永久契约错误；
+   * - 直接渲染飞书/Bark 专属结构化消息，并仅对 `BUY_FILL`/`SELL_FILL` 生成精确整数厘成交写入计划。
    */
-  private async prepareDelivery(
-    group: {
-      readonly securityId: number;
-      readonly effectiveTime: string;
-      readonly tradingDay?: string;
-    },
-    channel: NotificationChannel,
-    items: readonly AlertEvidenceItem[],
-    timing?: DeliveryTimingContext,
-  ): Promise<PreparedDelivery> {
-    const portfolioDecoded: Array<{
-      readonly item: AlertEvidenceItem;
-      readonly payload: PortfolioAlertPayloadV1;
-    }> = [];
-    for (const item of items) {
-      const snapshot = item.signal?.contextSnapshot;
-      const rawPortfolio =
-        snapshot && typeof snapshot === 'object'
-          ? (snapshot as Record<string, unknown>)[PORTFOLIO_ALERT_CONTEXT_KEY]
-          : undefined;
-      const payload = decodePortfolioAlertPayloadV1(rawPortfolio);
-      if (payload !== null) {
-        portfolioDecoded.push({ item, payload });
-      }
-    }
-
-    if (portfolioDecoded.length > 0) {
-      return this.preparePortfolioDelivery(
-        group,
-        channel,
-        items,
-        portfolioDecoded,
-        timing,
-      );
-    }
-
-    return this.decideAndRenderLegacy(group, items, timing);
-  }
-
   private preparePortfolioDelivery(
     group: {
       readonly securityId: number;
@@ -438,12 +387,37 @@ export class AlertChannelDeliveryService {
     },
     channel: NotificationChannel,
     items: readonly AlertEvidenceItem[],
-    portfolioDecoded: readonly {
+    timing?: DeliveryTimingContext,
+  ): PrepareDeliveryOutcome {
+    const portfolioDecoded: Array<{
       readonly item: AlertEvidenceItem;
       readonly payload: PortfolioAlertPayloadV1;
-    }[],
-    timing?: DeliveryTimingContext,
-  ): PreparedDelivery {
+    }> = [];
+    const invalidAlertEventIds: number[] = [];
+
+    for (const item of items) {
+      const snapshot = item.signal?.contextSnapshot;
+      const rawPortfolio =
+        snapshot && typeof snapshot === 'object'
+          ? (snapshot as Record<string, unknown>)[PORTFOLIO_ALERT_CONTEXT_KEY]
+          : undefined;
+      const payload = decodePortfolioAlertPayloadV1(rawPortfolio);
+      if (payload === null) {
+        invalidAlertEventIds.push(item.alertEvent.id);
+      } else {
+        portfolioDecoded.push({ item, payload });
+      }
+    }
+
+    if (invalidAlertEventIds.length > 0 || portfolioDecoded.length === 0) {
+      return {
+        ok: false,
+        status: SEND_STATUS_PERMANENT_FAILURE,
+        errorCode: INVALID_PORTFOLIO_ALERT_PAYLOAD,
+        error: `${INVALID_PORTFOLIO_ALERT_PAYLOAD}: missing or invalid portfolioAlert payload for alertEvents=[${invalidAlertEventIds.join(',')}]`,
+      };
+    }
+
     const effectiveTime = new Date(group.effectiveTime);
     const isDailyClose = portfolioDecoded.every(
       (entry) => entry.payload.period === PERIOD_MINUTES['1d'],
@@ -517,196 +491,13 @@ export class AlertChannelDeliveryService {
     }
 
     return {
-      kind: PREPARED_KIND_PORTFOLIO,
-      channelMessage,
-      virtualFills,
-      diagnostics,
-    };
-  }
-
-  /**
-   * 旧单标兼容路径（REQ-ADAPT-02）：证据 → 归因信号组 → 全账户共享资金池 fold 快照 →
-   * engine.decide → 交易手册渲染（只读无副作用；虚拟成交回填严格延后至 send 成功）。
-   */
-  private async decideAndRenderLegacy(
-    group: {
-      readonly securityId: number;
-      readonly effectiveTime: string;
-      readonly tradingDay?: string;
-    },
-    items: readonly AlertEvidenceItem[],
-    timing?: DeliveryTimingContext,
-  ): Promise<PreparedDelivery> {
-    const effectiveTime = new Date(group.effectiveTime);
-    const tradingDay =
-      group.tradingDay ?? formatShanghaiDateString(effectiveTime);
-    const securityId = group.securityId;
-    const first = items.find((item) => item.signal !== null) ?? items[0];
-    const securityCode = first?.security?.code ?? String(securityId);
-    const securityName = first?.security?.name ?? '';
-
-    const attributed: AttributedSignal[] = items.map((item) =>
-      this.toAttributed(item, effectiveTime),
-    );
-    const signalGroup: SignalGroupInput = {
-      securityId,
-      securityCode,
-      effectiveTime,
-      tradingDay,
-      signals: attributed,
-    };
-
-    const fillEvents =
-      typeof this.fillLog.loadAll === 'function'
-        ? await this.fillLog.loadAll()
-        : await this.fillLog.loadBySecurity(securityId);
-    // 排除属于当前批次自身的成交记录（应对多渠道扇出与重试）：
-    // 若兄弟渠道已抢先回填或此前 attempt 曾写入成交，fold 快照必须排除当前组，
-    // 确保 engine.decide 始终基于组前历史状态求值，杜绝 ALREADY_HOLDING 自拒绝（REQ-LEDGER-03）。
-    const currentAlertEventIds = new Set(
-      items.map((item) => String(item.alertEvent.id)),
-    );
-    const priorFills = fillEvents.filter(
-      (fill) => !currentAlertEventIds.has(fill.idempotencyKey),
-    );
-    const snapshot = foldVirtualFills(
-      priorFills,
-      this.seedCapitalLi,
-      tradingDay,
-    );
-    const decision = await this.engine.decide(signalGroup, snapshot);
-
-    const nonNullSignals = items.filter((i) => i.signal !== null);
-    const isDailyClose =
-      nonNullSignals.length > 0 &&
-      nonNullSignals.every((i) => i.signal!.period === PERIOD_MINUTES['1d']);
-    const signalAt = resolveLatestSignalAt(items, effectiveTime);
-    const diagnostics = buildPreSendDiagnostics({
-      effectiveTime,
-      isDailyClose,
-      signalAt,
-      timing,
-      nowMs: this.clock.now().getTime(),
-    });
-
-    const manualText = buildTradingManual({
-      securityId,
-      securityCode,
-      securityName,
-      effectiveTime,
-      isDailyClose,
-      decision,
-    });
-    const message = `${manualText}\n${formatDiagnosticsFooter(diagnostics)}`;
-    return {
-      kind: PREPARED_KIND_LEGACY,
-      channelMessage: { text: message },
-      decision,
-      securityId,
-      securityCode,
-      tradingDay,
-      diagnostics,
-    };
-  }
-
-  private toAttributed(
-    item: {
-      readonly alertEvent: StrategyAlertEvent;
-      readonly signal: StrategySignal | null;
-      readonly security: Security | null;
-      readonly strategyDefinition: StrategyDefinition | null;
-    },
-    effectiveTime: Date,
-  ): AttributedSignal {
-    const signal = item.signal;
-    const ctx = (signal?.contextSnapshot ?? {}) as Record<string, unknown>;
-    const ctxTriggerPrice = ctx.triggerPrice;
-    const triggerPrice =
-      typeof ctxTriggerPrice === 'number' && ctxTriggerPrice > 0
-        ? ctxTriggerPrice
-        : 0; // 缺失 → 引擎 priceGate 显式 INVALID_PRICE 拒绝（可审计）
-    const ctxPivotPrice = ctx.pivotPrice;
-    const pivotPrice =
-      typeof ctxPivotPrice === 'number' && Number.isFinite(ctxPivotPrice)
-        ? ctxPivotPrice
-        : null;
-    const pivotTime = signal?.pivotTime
-      ? signal.pivotTime instanceof Date
-        ? signal.pivotTime.toISOString()
-        : String(signal.pivotTime)
-      : null;
-    const kernelLike: KernelSignal = {
-      definitionId: signal?.strategyDefinitionId ?? 0,
-      versionId: signal?.strategyVersionId ?? 0,
-      signalKind: signal?.signalKind ?? 'entry',
-      signalTime: signal?.signalTime ?? effectiveTime,
-      triggerPrice,
-      pivotTime,
-      pivotPrice,
-      signalType: signal?.signalType ?? 'signal',
-      decisionTrace: (signal?.decisionTrace ?? {}) as Record<string, unknown>,
-      contextSnapshot: signal?.contextSnapshot ?? {},
-      ruleSnapshot: signal?.ruleSnapshot ?? {},
-    };
-    return {
-      idempotencyKey: String(item.alertEvent.id),
-      signal: kernelLike,
-      attribution: {
-        strategyName: item.strategyDefinition?.name ?? '',
-        periodLabel: formatPeriod(signal?.period),
-        traceChain: renderTraceChain(signal),
+      ok: true,
+      delivery: {
+        channelMessage,
+        virtualFills,
+        diagnostics,
       },
     };
-  }
-
-  /**
-   * 线上实时投递估算记账（assumed_close 口径）：按指令参考价 instruction.referencePrice
-   *（触发 Bar close）写入 virtual_fill_events；离线回测另由 SimulatedBroker 按 Next-Bar Open 撮合。
-   */
-  private async appendAssumedFill(
-    instruction: TradeInstruction,
-    securityId: number,
-    securityCode: string,
-    tradingDay: string,
-  ): Promise<void> {
-    const priceLi = yuanToLi(instruction.referencePrice);
-    const fees = calculateExecutionFeesLi(
-      instruction.action,
-      priceLi,
-      instruction.quantity,
-      securityCode,
-    );
-    const turnoverLi = priceLi * BigInt(instruction.quantity);
-    const netAmountLi =
-      instruction.action === 'BUY'
-        ? -(turnoverLi + fees.totalFeesLi)
-        : turnoverLi - fees.totalFeesLi;
-    const contributors = instruction.contributors;
-    const instructionSnapshot: NonNullable<VirtualFillEvent['instruction']> = {
-      instructionId: instruction.instructionId,
-      action: instruction.action,
-      reason: instruction.reason,
-      strategyName: instruction.attribution.strategyName,
-      periodLabel: instruction.attribution.periodLabel,
-      ...(contributors && contributors.length > 1
-        ? {
-            contributorKeys: contributors.map((c) => c.idempotencyKey),
-            contributorsSummary: formatContributorsSummary(contributors),
-          }
-        : {}),
-    };
-    await this.fillLog.append({
-      idempotencyKey: instruction.idempotencyKey,
-      securityId,
-      securityCode,
-      side: instruction.action,
-      quantity: instruction.quantity,
-      priceLi,
-      feesLi: fees.totalFeesLi,
-      netAmountLi,
-      tradingDay,
-      instruction: instructionSnapshot,
-    });
   }
 
   private async updateDeliveryStatus(
@@ -782,30 +573,13 @@ function toNotificationChannel(
   channel: AlertDeliveryChannel,
 ): NotificationChannel {
   switch (channel) {
-    case 'qq':
+    case CHANNEL_QQ:
       return NotificationChannel.QQ;
-    case 'wechat':
+    case CHANNEL_WECHAT:
       return NotificationChannel.WECHAT;
-    case 'feishu':
+    case CHANNEL_FEISHU:
       return NotificationChannel.FEISHU;
-    case 'bark':
+    case CHANNEL_BARK:
       return NotificationChannel.BARK;
   }
-}
-
-function formatContributorsSummary(
-  contributors: readonly SignalContributor[],
-): string {
-  const details = contributors
-    .map((contributor) =>
-      [
-        contributor.attribution.strategyName,
-        contributor.attribution.periodLabel,
-        contributor.signalType,
-      ]
-        .filter(Boolean)
-        .join(' '),
-    )
-    .join(RESONANCE_CONTRIBUTOR_SEPARATOR);
-  return `共振(${contributors.length}): ${details}`;
 }

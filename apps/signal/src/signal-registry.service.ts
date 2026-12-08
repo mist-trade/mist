@@ -11,13 +11,13 @@ import { normalizeSecurityCode } from '@app/utils';
 import {
   compileStoredDefinitionVersion,
   StoredDefinitionCompileError,
-  type RealtimeStrategyExecutionPlan,
 } from '@app/strategy';
 import type { StrategyRealtimeSource } from '@app/market-data';
 import { In, Repository } from 'typeorm';
 import type { SignalRegistryRefreshV1 } from '@app/contracts';
 import { HealthStateService } from './health/health-state.service';
 import type {
+  RealtimeStrategyExecutionPlan,
   SignalRegistryDefinition,
   SignalRegistryExecutionPlan,
   SignalRegistrySnapshot,

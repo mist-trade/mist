@@ -1,4 +1,4 @@
-import type { RealtimePortfolioMode } from '@app/config';
+import type { RealtimeStrategyMode } from '@app/config';
 import type {
   StrategyBar,
   StrategyMarketSource,
@@ -28,7 +28,7 @@ export interface RealtimePortfolioTriggerInput {
 }
 
 export interface RealtimePortfolioDecisionOutput {
-  readonly mode: RealtimePortfolioMode;
+  readonly mode: RealtimeStrategyMode;
   readonly trigger: {
     readonly securityId: number;
     readonly securityCode: SecurityCode;
@@ -47,7 +47,7 @@ export interface RealtimePortfolioDecisionOutput {
 }
 
 export interface RealtimePortfolioFlushOutput {
-  readonly mode: RealtimePortfolioMode;
+  readonly mode: RealtimeStrategyMode;
   readonly targetEffectiveMs: number;
   readonly flushedBucketCount: number;
   readonly steps: readonly PortfolioStepResult[];
@@ -71,7 +71,7 @@ export interface RealtimePortfolioDecisionSink {
  * 供 `CandleFinalizedJobProcessor` 消费的最小组合触发端口。
  */
 export interface RealtimePortfolioTriggerPort {
-  readonly mode: RealtimePortfolioMode;
+  readonly mode: RealtimeStrategyMode;
   onMinuteCandleTrigger(
     input: RealtimePortfolioTriggerInput,
   ): Promise<RealtimePortfolioDecisionOutput | null>;
@@ -137,7 +137,7 @@ export interface PortfolioHydrationResult {
 }
 
 export interface RealtimePortfolioHostRuntimeConfig {
-  readonly mode: RealtimePortfolioMode;
+  readonly mode: RealtimeStrategyMode;
   readonly seedCapitalYuan: number;
   readonly flushGraceMs: number;
   readonly contextEvaluatorsOverride?: readonly ContextBlackboardEvaluator[];

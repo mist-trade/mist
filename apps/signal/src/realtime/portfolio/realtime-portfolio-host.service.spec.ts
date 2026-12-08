@@ -1,6 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
-import { resolveRealtimePortfolioMode, signalEnvSchema } from '@app/config';
+import { resolveRealtimeStrategyMode, signalEnvSchema } from '@app/config';
 import {
   buildPortfolioAlertDedupeKeyV1,
   CANDLE_FINALIZED_JOB_NAME,
@@ -396,13 +396,11 @@ function discardedTriggerPayload(
 }
 
 describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService', () => {
-  const prevPortfolioMode = process.env.REALTIME_PORTFOLIO_MODE;
   const prevStrategyMode = process.env.REALTIME_STRATEGY_MODE;
 
   beforeEach(() => {
     ExternalFactorPluginLoader.setDisabled(true);
     CanonicalPolicyLoader.setCustomPaths(['/non/existent/canonical-policy']);
-    delete process.env.REALTIME_PORTFOLIO_MODE;
     delete process.env.REALTIME_STRATEGY_MODE;
   });
 
@@ -410,11 +408,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
     jest.useRealTimers();
     ExternalFactorPluginLoader.resetConfiguration();
     CanonicalPolicyLoader.resetConfiguration();
-    if (prevPortfolioMode === undefined) {
-      delete process.env.REALTIME_PORTFOLIO_MODE;
-    } else {
-      process.env.REALTIME_PORTFOLIO_MODE = prevPortfolioMode;
-    }
     if (prevStrategyMode === undefined) {
       delete process.env.REALTIME_STRATEGY_MODE;
     } else {
@@ -422,9 +415,9 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
     }
   });
 
-  /* ─── 0. 配置校验（signalEnvSchema + resolveRealtimePortfolioMode） ─── */
+  /* ─── 0. 配置校验（signalEnvSchema + resolveRealtimeStrategyMode） ─── */
   describe('Config schema & mode resolver', () => {
-    it('validates REALTIME_PORTFOLIO_* defaults and rejects invalid mode', () => {
+    it('validates REALTIME_STRATEGY_MODE & REALTIME_PORTFOLIO_* defaults and rejects invalid mode', () => {
       const { error, value } = signalEnvSchema.validate({
         mysql_server_host: 'localhost',
         mysql_server_username: 'root',
@@ -432,16 +425,16 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
         mysql_server_database: 'mist',
       });
       expect(error).toBeUndefined();
-      expect(value.REALTIME_PORTFOLIO_MODE).toBe('off');
+      expect(value.REALTIME_STRATEGY_MODE).toBe('off');
       expect(value.REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN).toBe(1_000_000);
       expect(value.REALTIME_PORTFOLIO_HYDRATION_LOOKBACK_DAYS).toBe(30);
       expect(value.REALTIME_PORTFOLIO_FLUSH_GRACE_MS).toBe(3_000);
 
-      expect(resolveRealtimePortfolioMode(undefined)).toBe('off');
-      expect(resolveRealtimePortfolioMode('SHADOW')).toBe('shadow');
-      expect(resolveRealtimePortfolioMode('on')).toBe('on');
-      expect(() => resolveRealtimePortfolioMode('invalid')).toThrow(
-        'Unsupported REALTIME_PORTFOLIO_MODE',
+      expect(resolveRealtimeStrategyMode(undefined)).toBe('off');
+      expect(resolveRealtimeStrategyMode('SHADOW')).toBe('shadow');
+      expect(resolveRealtimeStrategyMode('on')).toBe('on');
+      expect(() => resolveRealtimeStrategyMode('invalid')).toThrow(
+        'Unsupported REALTIME_STRATEGY_MODE',
       );
     });
   });
@@ -455,7 +448,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       const health = new HealthStateService();
       const mutex = new SignalRuntimeMutex();
       const config = new ConfigService({
-        REALTIME_PORTFOLIO_MODE: 'on',
         REALTIME_STRATEGY_MODE: 'shadow',
         REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 500_000,
         REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
@@ -546,15 +538,10 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
 
       const processor = new CandleFinalizedJobProcessor(
         marketData,
-        () => [],
+        host,
         () => clock.now(),
-        undefined,
-        undefined,
         30_000,
         'shadow',
-        undefined,
-        undefined,
-        host,
       );
 
       // Feed 5 sealed 1m bars for securityId=101 (600000.SH) -> closes 09:35 5m bar, buffered waiting for 102
@@ -632,7 +619,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       try {
         const host = new RealtimePortfolioHostService(
           new ConfigService({
-            REALTIME_PORTFOLIO_MODE: 'shadow',
             REALTIME_STRATEGY_MODE: 'shadow',
             REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
           }),
@@ -728,7 +714,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       const health = new HealthStateService();
       const mutex = new SignalRuntimeMutex();
       const config = new ConfigService({
-        REALTIME_PORTFOLIO_MODE: 'shadow',
         REALTIME_STRATEGY_MODE: 'shadow',
         REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 100_000,
         REALTIME_PORTFOLIO_HYDRATION_LOOKBACK_DAYS: 2,
@@ -1043,9 +1028,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
         }),
       };
       const processor = { reconcileRegistry: jest.fn() };
-      const warmup = {
-        handlePreMarketWarmup: jest.fn().mockResolvedValue(null),
-      };
       const health = { recordWorkerRunning: jest.fn() };
       const portfolioHydration = {
         hydrateOnStartup: jest.fn(async () => {
@@ -1061,7 +1043,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
         registry as never,
         registrar as never,
         processor as never,
-        warmup as never,
         health as never,
         mutex,
         portfolioHydration as never,
@@ -1077,8 +1058,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
         'mutex:exit',
         'bull:register',
       ]);
-      // Portfolio on mode skips legacy single-asset pre-market warmup
-      expect(warmup.handlePreMarketWarmup).not.toHaveBeenCalled();
     });
   });
 
@@ -1094,7 +1073,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       const mutexSpy = jest.spyOn(mutex, 'run');
       const health = new HealthStateService();
       const config = new ConfigService({
-        REALTIME_PORTFOLIO_MODE: 'shadow',
         REALTIME_STRATEGY_MODE: 'shadow',
         REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 200_000,
         REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 3_000,
@@ -1204,7 +1182,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
 
       const host = new RealtimePortfolioHostService(
         new ConfigService({
-          REALTIME_PORTFOLIO_MODE: 'shadow',
           REALTIME_STRATEGY_MODE: 'shadow',
           REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
         }),
@@ -1262,9 +1239,9 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
     });
   });
 
-  /* ─── 4. REALTIME_PORTFOLIO_MODE 三模式 (off / shadow / on) 隔离测试 ─── */
-  describe('4. REALTIME_PORTFOLIO_MODE (off / shadow / on) isolation', () => {
-    it('off mode omits portfolio providers, does not initialize runtime, and keeps legacy health snapshot unchanged', async () => {
+  /* ─── 4. REALTIME_STRATEGY_MODE 三模式 (off / shadow / on) 隔离测试 ─── */
+  describe('4. REALTIME_STRATEGY_MODE (off / shadow / on) isolation', () => {
+    it('off mode omits portfolio providers, does not initialize runtime, and keeps health.portfolio undefined', async () => {
       expect(signalPortfolioProvidersForMode('off')).toEqual([]);
       expect(signalPortfolioProvidersForMode('shadow')).toHaveLength(2);
       expect(signalPortfolioProvidersForMode('on')).toHaveLength(2);
@@ -1273,7 +1250,7 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       expect(health.snapshot().portfolio).toBeUndefined();
 
       const host = new RealtimePortfolioHostService(
-        new ConfigService({ REALTIME_PORTFOLIO_MODE: 'off' }),
+        new ConfigService({ REALTIME_STRATEGY_MODE: 'off' }),
         new SignalRuntimeMutex(),
         health,
       );
@@ -1293,15 +1270,16 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       expect(health.snapshot().portfolio).toBeUndefined();
     });
 
-    it('shadow mode runs legacy evaluation & persistence untouched while auditing portfolio runtime without extra writes', async () => {
+    it('shadow mode runs RealtimePortfolioRuntime with portfolio_shadow_step audit log and 0 DB writes / 0 alert dispatches', async () => {
+      process.env.REALTIME_STRATEGY_MODE = 'shadow';
       const clock: SignalClock = {
         now: () => new Date('2026-09-08T09:35:00.000+08:00'),
       };
       const health = new HealthStateService();
+      const decisionSink = { onDecision: jest.fn() };
       const host = new RealtimePortfolioHostService(
         new ConfigService({
-          REALTIME_PORTFOLIO_MODE: 'shadow',
-          REALTIME_STRATEGY_MODE: 'on',
+          REALTIME_STRATEGY_MODE: 'shadow',
           REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
         }),
         new SignalRuntimeMutex(),
@@ -1310,6 +1288,7 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
         undefined,
         undefined,
         clock,
+        decisionSink,
       );
 
       const auditLogSpy = jest
@@ -1336,44 +1315,22 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
         close: 10.5,
       });
       const marketData = {
-        loadRealtimeWindow: jest.fn().mockResolvedValue({ bars: [] }),
         resolveRealtimeObservation: jest
           .fn()
           .mockResolvedValue({ outcome: 'sealed', bar }),
       };
       const persistence = {
-        persist: jest.fn(async (candidate) => ({
-          outcome: 'created' as const,
-          alertEventId: 501,
-          candidate,
-        })),
-        publishGroupedDeliveries: jest.fn().mockResolvedValue(undefined),
+        persist: jest.fn(),
+        publishGroupedDeliveries: jest.fn(),
       };
 
       const processor = new CandleFinalizedJobProcessor(
         marketData,
-        () => [
-          {
-            definitionId: 41,
-            versionId: 1,
-            source: 'tdx',
-            period: 1,
-            kind: 'decision_flow',
-            flow: def.executionPlan.flow,
-            signalKind: StrategySignalKind.ENTRY,
-            requiredBarCount: 1,
-            contextRequirements: {},
-            ruleSnapshot: def.ruleSnapshot,
-          },
-        ],
-        () => clock.now(),
-        undefined,
-        undefined,
-        30_000,
-        'on',
-        persistence,
-        undefined,
         host,
+        () => clock.now(),
+        30_000,
+        'shadow',
+        persistence,
       );
 
       const result = await processor.process(
@@ -1382,12 +1339,17 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       );
 
       expect(result.outcome).toBe('completed');
-      // Legacy single-asset evaluation emitted 1 candidate and persisted exactly ONCE
-      expect(result.candidates).toHaveLength(1);
-      expect(persistence.persist).toHaveBeenCalledTimes(1);
-      expect(persistence.publishGroupedDeliveries).toHaveBeenCalledTimes(1);
-      // Portfolio shadow runtime ALSO stepped and logged structured audit without writing to persistence
+      // Shadow mode emits 0 DB writes, 0 alert deliveries, 0 decision sink calls
+      expect(result.candidates).toEqual([]);
+      expect(persistence.persist).not.toHaveBeenCalled();
+      expect(persistence.publishGroupedDeliveries).not.toHaveBeenCalled();
+      expect(decisionSink.onDecision).not.toHaveBeenCalled();
+      // Portfolio shadow runtime stepped, updated health.portfolio, and emitted structured audit log
       expect(host.getStats()!.stepCount).toBe(1);
+      expect(health.snapshot().portfolio).toMatchObject({
+        mode: 'shadow',
+        stepCount: 1,
+      });
       expect(auditLogSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           code: 'portfolio_shadow_step',
@@ -1399,7 +1361,8 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       );
     });
 
-    it('on mode bypasses legacy RealtimeKernelPool and routes portfolio-approved decisions cleanly to persistence and sink', async () => {
+    it('on mode drives RealtimePortfolioRuntime and routes portfolio-approved decisions cleanly to persistence and sink', async () => {
+      process.env.REALTIME_STRATEGY_MODE = 'on';
       const clock: SignalClock = {
         now: () => new Date('2026-09-08T09:35:00.000+08:00'),
       };
@@ -1412,14 +1375,14 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
         },
       };
 
+      const health = new HealthStateService();
       const host = new RealtimePortfolioHostService(
         new ConfigService({
-          REALTIME_PORTFOLIO_MODE: 'on',
           REALTIME_STRATEGY_MODE: 'on',
           REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
         }),
         new SignalRuntimeMutex(),
-        new HealthStateService(),
+        health,
         makeMockSecurityRepo([{ id: 101, code: '600000.SH' }]) as never,
         undefined,
         undefined,
@@ -1444,24 +1407,9 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
         close: 10.5,
       });
       const marketData = {
-        loadRealtimeWindow: jest.fn().mockResolvedValue({ bars: [] }),
         resolveRealtimeObservation: jest
           .fn()
           .mockResolvedValue({ outcome: 'sealed', bar }),
-      };
-      const legacyEvaluation = {
-        evaluate: jest.fn(),
-        hasGroupsWarmedFor: jest.fn(() => false),
-        reset: jest.fn(),
-        retainRegistryScopes: jest.fn(),
-        externalPeriodsFor: jest.fn(() => []),
-        warmup: jest.fn(),
-        diagnostics: jest.fn(() => ({
-          groupCount: 0,
-          rawBarCount: 0,
-          derivedBarCount: 0,
-          lastOutcome: null,
-        })),
       };
       const persistence = {
         persist: jest.fn(async (candidate) => ({
@@ -1474,28 +1422,11 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
 
       const processor = new CandleFinalizedJobProcessor(
         marketData,
-        () => [
-          {
-            definitionId: 42,
-            versionId: 2,
-            source: 'tdx',
-            period: 1,
-            kind: 'decision_flow',
-            flow: def.executionPlan.flow,
-            signalKind: StrategySignalKind.ENTRY,
-            requiredBarCount: 1,
-            contextRequirements: {},
-            ruleSnapshot: def.ruleSnapshot,
-          },
-        ],
+        host,
         () => clock.now(),
-        undefined,
-        legacyEvaluation as never,
         30_000,
         'on',
         persistence,
-        undefined,
-        host,
       );
 
       const result = await processor.process(
@@ -1504,8 +1435,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       );
 
       expect(result.outcome).toBe('completed');
-      // Legacy single-asset evaluation MUST NOT run in portfolio on mode (zero duplicate entries)
-      expect(legacyEvaluation.evaluate).not.toHaveBeenCalled();
       expect(result.candidates).toHaveLength(1);
       expect(result.candidates[0]).toMatchObject({
         definitionId: 42,
@@ -1517,6 +1446,10 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       expect(persistence.publishGroupedDeliveries).toHaveBeenCalledTimes(1);
       expect(sinkOutputs).toHaveLength(1);
       expect(sinkOutputs[0].mode).toBe('on');
+      expect(health.snapshot().portfolio).toMatchObject({
+        mode: 'on',
+        stepCount: 1,
+      });
       expect(processor.diagnostics().lastOutcome).toBe('evaluated_matched');
     });
   });
@@ -1536,7 +1469,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
           {
             provide: ConfigService,
             useValue: new ConfigService({
-              REALTIME_PORTFOLIO_MODE: 'shadow',
               REALTIME_STRATEGY_MODE: 'shadow',
               REALTIME_PORTFOLIO_HYDRATION_LOOKBACK_DAYS: 3,
               REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
@@ -1780,7 +1712,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       const clock: SignalClock = { now: () => new Date(now.getTime()) };
       const host = new RealtimePortfolioHostService(
         new ConfigService({
-          REALTIME_PORTFOLIO_MODE: 'on',
           REALTIME_STRATEGY_MODE: 'on',
           REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 200_000,
           REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
@@ -2016,7 +1947,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
         now: () => new Date('2026-09-08T09:37:00.000+08:00'),
       };
       const config = new ConfigService({
-        REALTIME_PORTFOLIO_MODE: 'on',
         REALTIME_STRATEGY_MODE: 'on',
         REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 100_000,
         REALTIME_PORTFOLIO_HYDRATION_LOOKBACK_DAYS: 2,

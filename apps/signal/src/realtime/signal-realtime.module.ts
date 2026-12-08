@@ -8,25 +8,20 @@ import {
   STRATEGY_TRIGGER_BULLMQ_PREFIX,
   STRATEGY_TRIGGER_QUEUE_NAME,
 } from '@app/contracts';
+import {
+  resolveRealtimeStrategyMode,
+  type RealtimeStrategyMode,
+} from '@app/config';
+import { TimezoneModule } from '@app/timezone';
 import { CandleFinalizedBullMqWorker } from './candle-finalized-bullmq.worker';
 import { CandleFinalizedJobProcessor } from './candle-finalized-job.processor';
 import { SignalRealtimeRedisService } from './signal-realtime-redis.service';
 import { SignalStrategyMarketDataAdapter } from './signal-strategy-market-data.adapter';
 import { SignalRegistryModule } from '../signal-registry.module';
-import { SignalRegistryService } from '../signal-registry.service';
 import { SignalRealtimeStartupService } from './signal-realtime-startup.service';
 import { LiveStrategyPersistenceService } from './live-strategy-persistence.service';
 import { StrategyAlertDeliveryHandoffModule } from './notification/strategy-alert-delivery-handoff.module';
-import {
-  resolveRealtimePortfolioMode,
-  resolveRealtimeStrategyMode,
-  type RealtimePortfolioMode,
-} from '@app/config';
-import { TimezoneModule } from '@app/timezone';
-import { SignalPreMarketWarmupService } from './signal-pre-market-warmup.service';
 import { RuntimeObservabilityService } from '../observability/runtime-observability.service';
-import { RealtimeKernelPool } from '@app/strategy';
-import { RealtimeStrategyEvaluationService } from '@app/signal';
 import {
   PORTFOLIO_MODE_OFF,
   PortfolioHydrationService,
@@ -41,9 +36,9 @@ const ENV_KEY_REDIS_URL = 'MIST_REALTIME_REDIS_URL';
 const ENV_KEY_JOB_TIMEOUT_MS = 'REALTIME_STRATEGY_JOB_TIMEOUT_MS';
 const ENV_KEY_STRATEGY_MODE = 'REALTIME_STRATEGY_MODE';
 
-/** 按 `REALTIME_PORTFOLIO_MODE` 条件注册组合运行时宿主与水合服务（`off` 模式零注册）。 */
+/** 按 `REALTIME_STRATEGY_MODE` 条件注册组合运行时宿主与水合服务（`off` 模式零注册）。 */
 export function signalPortfolioProvidersForMode(
-  mode: RealtimePortfolioMode,
+  mode: RealtimeStrategyMode,
 ): Provider[] {
   if (mode === PORTFOLIO_MODE_OFF) {
     return [];
@@ -80,49 +75,30 @@ export function signalPortfolioProvidersForMode(
     SignalStrategyMarketDataAdapter,
     LiveStrategyPersistenceService,
     ...signalPortfolioProvidersForMode(
-      resolveRealtimePortfolioMode(process.env.REALTIME_PORTFOLIO_MODE),
+      resolveRealtimeStrategyMode(process.env.REALTIME_STRATEGY_MODE),
     ),
-    {
-      provide: RealtimeKernelPool,
-      inject: [SignalStrategyMarketDataAdapter],
-      useFactory: (marketData: SignalStrategyMarketDataAdapter) =>
-        new RealtimeKernelPool(marketData),
-    },
-    {
-      provide: RealtimeStrategyEvaluationService,
-      inject: [RealtimeKernelPool],
-      useFactory: (kernelPool: RealtimeKernelPool) =>
-        new RealtimeStrategyEvaluationService(kernelPool),
-    },
     {
       provide: CandleFinalizedJobProcessor,
       inject: [
         SignalStrategyMarketDataAdapter,
-        SignalRegistryService,
+        RealtimePortfolioHostService,
         ConfigService,
         LiveStrategyPersistenceService,
         RuntimeObservabilityService,
-        RealtimeStrategyEvaluationService,
         SIGNAL_CLOCK,
-        { token: RealtimePortfolioHostService, optional: true },
       ],
       useFactory(
         marketData: SignalStrategyMarketDataAdapter,
-        registry: SignalRegistryService,
+        portfolioHost: RealtimePortfolioHostService,
         config: ConfigService,
         persistence: LiveStrategyPersistenceService,
         runtimeObservability: RuntimeObservabilityService,
-        evaluation: RealtimeStrategyEvaluationService,
         clock: SignalClock,
-        portfolioHost?: RealtimePortfolioHostService,
       ) {
         return new CandleFinalizedJobProcessor(
           marketData,
-          (securityId, source) =>
-            registry.executionPlansFor(securityId, source),
+          portfolioHost,
           () => clock.now(),
-          undefined,
-          evaluation,
           config.get<number>(ENV_KEY_JOB_TIMEOUT_MS) ??
             DEFAULT_STRATEGY_JOB_TIMEOUT_MS,
           resolveRealtimeStrategyMode(
@@ -130,13 +106,11 @@ export function signalPortfolioProvidersForMode(
           ) as 'shadow' | 'on',
           persistence,
           runtimeObservability,
-          portfolioHost,
         );
       },
     },
     CandleFinalizedBullMqWorker,
     SignalRealtimeStartupService,
-    SignalPreMarketWarmupService,
   ],
 })
 export class SignalRealtimeModule {}

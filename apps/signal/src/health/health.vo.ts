@@ -1,8 +1,8 @@
-import type { RealtimePortfolioMode, RealtimeStrategyMode } from '@app/config';
+import type { RealtimeStrategyMode } from '@app/config';
 import type { BaseHealthVo, HealthStatus } from '@app/transport';
 
 export interface SignalPortfolioHealthVo {
-  readonly mode: RealtimePortfolioMode;
+  readonly mode: RealtimeStrategyMode;
   readonly hydrated: boolean;
   readonly stepCount: number;
   readonly fillCount: number;
@@ -53,16 +53,6 @@ export interface SignalHealthVo extends BaseHealthVo {
       | 'expired_trading_day'
       | 'out_of_order_trigger_discarded'
       | null;
-    lastFailureCode: string | null;
-  };
-  preMarketWarmup: {
-    state: 'off' | 'ready' | 'partial' | 'error';
-    warmedAt: string | null;
-    anchorTradingDay: string | null;
-    total: number;
-    succeeded: number;
-    skipped: number;
-    failed: number;
     lastFailureCode: string | null;
   };
   evaluation: {
