@@ -24,6 +24,10 @@ export interface IsolatedCashLedgerOptions {
   readonly nettingMode?: NettingMode;
   readonly initialEffectiveTime?: Date;
   readonly feeConfig?: FeeConfigLi;
+  /** 可选 T+0 结算白名单（按标的粒度；默认空集，所有标的沿用全池 T+1）。 */
+  readonly t0SecurityCodes?:
+    | readonly SecurityCode[]
+    | ReadonlySet<SecurityCode>;
 }
 
 export interface SharedPoolCashLedgerOptions {
@@ -34,6 +38,10 @@ export interface SharedPoolCashLedgerOptions {
   readonly nettingMode?: NettingMode;
   readonly initialEffectiveTime?: Date;
   readonly feeConfig?: FeeConfigLi;
+  /** 可选 T+0 结算白名单（按标的粒度；默认空集，所有标的沿用全池 T+1）。 */
+  readonly t0SecurityCodes?:
+    | readonly SecurityCode[]
+    | ReadonlySet<SecurityCode>;
 }
 
 export type PortfolioLedgerOptions =

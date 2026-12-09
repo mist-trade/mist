@@ -676,6 +676,19 @@ export function computeMaxAffordableBuySharesLi(params: {
   return 0;
 }
 
+export function resolveEffectiveRebalanceToleranceWeight(params: {
+  readonly absTol: number;
+  readonly relativeRatio?: number;
+  readonly targetWeight: number;
+  readonly currentShares: number;
+}): number {
+  const { absTol, relativeRatio, targetWeight, currentShares } = params;
+  if (relativeRatio !== undefined && currentShares > 0 && targetWeight > 0) {
+    return Math.min(absTol, relativeRatio * targetWeight);
+  }
+  return absTol;
+}
+
 export function buildSellOrderFromDecision(params: {
   readonly decision: ConsolidatedIntentDecision;
   readonly slice: PanelSlice;
@@ -684,6 +697,7 @@ export function buildSellOrderFromDecision(params: {
   readonly allowFractionalShares: boolean;
   readonly weightBase: EquityWeightBase;
   readonly rebalanceToleranceWeight: number;
+  readonly rebalanceToleranceRelativeRatio?: number;
   readonly rebalanceToleranceLi: Li;
   readonly allowWeightTrim: boolean;
 }): OrderRequest | null {
@@ -695,6 +709,7 @@ export function buildSellOrderFromDecision(params: {
     allowFractionalShares,
     weightBase,
     rebalanceToleranceWeight,
+    rebalanceToleranceRelativeRatio,
     rebalanceToleranceLi,
     allowWeightTrim,
   } = params;
@@ -772,10 +787,16 @@ export function buildSellOrderFromDecision(params: {
     }
 
     const currentWeight = Number(currentValueLi) / Number(equityBaseLi);
+    const effectiveToleranceWeight = resolveEffectiveRebalanceToleranceWeight({
+      absTol: rebalanceToleranceWeight,
+      relativeRatio: rebalanceToleranceRelativeRatio,
+      targetWeight,
+      currentShares,
+    });
     if (
-      rebalanceToleranceWeight > 0 &&
+      effectiveToleranceWeight > 0 &&
       currentWeight - targetWeight <=
-        rebalanceToleranceWeight + REBALANCER_WEIGHT_EPSILON
+        effectiveToleranceWeight + REBALANCER_WEIGHT_EPSILON
     ) {
       return null;
     }

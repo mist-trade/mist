@@ -8,6 +8,7 @@ import {
 import {
   ORDER_SIDES,
   TRADING_LAYER_DEFAULTS,
+  applyRatioLi,
   applySlippageLi,
   calculateExecutionFeesLi,
   recomputeNextBarOpenBuyQuantity,
@@ -16,6 +17,7 @@ import {
   type FeeDetailsLi,
   type Li,
   type MacroRegimeSnapshot,
+  type OrderSide,
 } from '@app/strategy';
 import { MACRO_REGIME_CONTEXT_KEY } from '../blackboard/tick-blackboard';
 import {
@@ -41,6 +43,7 @@ import type {
   BrokerDeferReason,
   BrokerExecutionMode,
   BrokerFillRecord,
+  BrokerLimitCheckMode,
   BrokerRejectionReason,
   BrokerRejectionRecord,
   BrokerSecurityMetadata,
@@ -137,10 +140,12 @@ export class MultiAssetBroker {
   readonly executionMode: BrokerExecutionMode;
   readonly nettingMode: NettingMode;
   readonly slippageRatio: number;
+  readonly minSlippageLi: Li;
   readonly lotSize: number;
   readonly allowFractionalShares: boolean;
   readonly feeEnabled: boolean;
   readonly enforcePriceLimits: boolean;
+  readonly limitCheckMode: BrokerLimitCheckMode;
 
   private readonly feeConfig?: FeeConfigLi;
   private readonly macroRegime?: MacroRegimeSnapshot;
@@ -180,6 +185,14 @@ export class MultiAssetBroker {
     }
     this.slippageRatio = slippage;
 
+    const minSlippageLi = options.minSlippageLi ?? 0n;
+    if (typeof minSlippageLi !== 'bigint' || minSlippageLi < 0n) {
+      throw new InvalidBrokerOrderError(
+        `minSlippageLi must be a non-negative bigint, got ${String(minSlippageLi)}`,
+      );
+    }
+    this.minSlippageLi = minSlippageLi;
+
     const lotSize = options.lotSize ?? TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE;
     if (!Number.isSafeInteger(lotSize) || lotSize <= 0) {
       throw new InvalidBrokerOrderError(
@@ -190,6 +203,13 @@ export class MultiAssetBroker {
     this.allowFractionalShares = options.allowFractionalShares === true;
     this.feeEnabled = options.feeEnabled !== false;
     this.enforcePriceLimits = options.enforcePriceLimits !== false;
+    const limitCheckMode = options.limitCheckMode ?? 'ONE_WORD';
+    if (limitCheckMode !== 'ONE_WORD' && limitCheckMode !== 'TOUCH') {
+      throw new InvalidBrokerOrderError(
+        `Invalid limitCheckMode: ${String(limitCheckMode)}`,
+      );
+    }
+    this.limitCheckMode = limitCheckMode;
     this.feeConfig = options.feeConfig
       ? Object.freeze({ ...options.feeConfig })
       : undefined;
@@ -373,8 +393,9 @@ export class MultiAssetBroker {
         continue;
       }
       if (
-        this.isBarOneWordLimitDown(securityCode, bar) ||
-        this.isBarOneWordLimitUp(securityCode, bar)
+        this.limitCheckMode === 'ONE_WORD' &&
+        (this.isBarOneWordLimitDown(securityCode, bar) ||
+          this.isBarOneWordLimitUp(securityCode, bar))
       ) {
         continue;
       }
@@ -384,6 +405,13 @@ export class MultiAssetBroker {
       }
       const referencePriceLi = yuanToLi(refYuan);
       if (referencePriceLi <= 0n) {
+        continue;
+      }
+      if (
+        this.limitCheckMode === 'TOUCH' &&
+        (this.isTouchLimitDown(securityCode, bar, referencePriceLi) ||
+          this.isTouchLimitUp(securityCode, bar, referencePriceLi))
+      ) {
         continue;
       }
 
@@ -728,7 +756,11 @@ export class MultiAssetBroker {
         basePriceLi = yuanToLi(refYuan);
       }
 
-      if (this.isBarOneWordLimitDown(order.securityCode, bar)) {
+      const isLimitDownBlocked =
+        this.limitCheckMode === 'TOUCH'
+          ? this.isTouchLimitDown(order.securityCode, bar, basePriceLi)
+          : this.isBarOneWordLimitDown(order.securityCode, bar);
+      if (isLimitDownBlocked) {
         nextDeferred.set(
           encodedKey,
           this.createDeferredSell(
@@ -779,10 +811,9 @@ export class MultiAssetBroker {
         continue;
       }
 
-      const fillPriceLi = applySlippageLi(
+      const fillPriceLi = this.applyBrokerSlippageLi(
         basePriceLi,
         ORDER_SIDES.SELL,
-        this.slippageRatio,
       );
       if (fillPriceLi <= 0n) {
         rejections.push(
@@ -907,7 +938,10 @@ export class MultiAssetBroker {
         continue;
       }
 
-      if (this.isBarOneWordLimitUp(order.securityCode, bar)) {
+      if (
+        this.limitCheckMode === 'ONE_WORD' &&
+        this.isBarOneWordLimitUp(order.securityCode, bar)
+      ) {
         rejections.push(
           this.recordRejection(
             input.ledger,
@@ -935,6 +969,21 @@ export class MultiAssetBroker {
       }
 
       let basePriceLi = yuanToLi(refYuan);
+      if (
+        this.limitCheckMode === 'TOUCH' &&
+        this.isTouchLimitUp(order.securityCode, bar, basePriceLi)
+      ) {
+        rejections.push(
+          this.recordRejection(
+            input.ledger,
+            order,
+            'BUY_REJECTED_LIMIT_UP',
+            `Security ${order.securityCode} touched limit up`,
+            input.slice.effectiveTime,
+          ),
+        );
+        continue;
+      }
       if (order.orderType === 'LIMIT' && order.limitPriceLi !== undefined) {
         if (basePriceLi > order.limitPriceLi) {
           rejections.push(
@@ -952,10 +1001,9 @@ export class MultiAssetBroker {
           basePriceLi < order.limitPriceLi ? basePriceLi : order.limitPriceLi;
       }
 
-      const fillPriceLi = applySlippageLi(
+      const fillPriceLi = this.applyBrokerSlippageLi(
         basePriceLi,
         ORDER_SIDES.BUY,
-        this.slippageRatio,
       );
       if (fillPriceLi <= 0n) {
         rejections.push(
@@ -1146,6 +1194,58 @@ export class MultiAssetBroker {
       meta?.name,
       this.getLimitOptions(bar),
     );
+  }
+
+  private applyBrokerSlippageLi(basePriceLi: Li, side: OrderSide): Li {
+    if (this.minSlippageLi === 0n) {
+      return applySlippageLi(basePriceLi, side, this.slippageRatio);
+    }
+    const ratioSlipLi = applyRatioLi(basePriceLi, this.slippageRatio);
+    const effectiveSlipLi =
+      ratioSlipLi >= this.minSlippageLi ? ratioSlipLi : this.minSlippageLi;
+    if (side === ORDER_SIDES.BUY) {
+      return basePriceLi + effectiveSlipLi;
+    }
+    const rawSellLi = basePriceLi - effectiveSlipLi;
+    return rawSellLi >= 1n ? rawSellLi : 1n;
+  }
+
+  private getLimitPricesLi(
+    securityCode: SecurityCode,
+    bar: StrategyBar,
+  ): { readonly limitUpLi: Li; readonly limitDownLi: Li } | undefined {
+    if (!this.enforcePriceLimits) {
+      return undefined;
+    }
+    const limits = this.getSecurityPriceLimits(
+      securityCode,
+      bar.timestamp.getTime(),
+    );
+    if (limits === undefined) {
+      return undefined;
+    }
+    return {
+      limitUpLi: yuanToLi(limits.limitUp),
+      limitDownLi: yuanToLi(limits.limitDown),
+    };
+  }
+
+  private isTouchLimitUp(
+    securityCode: SecurityCode,
+    bar: StrategyBar,
+    basePriceLi: Li,
+  ): boolean {
+    const limitsLi = this.getLimitPricesLi(securityCode, bar);
+    return limitsLi !== undefined && basePriceLi >= limitsLi.limitUpLi;
+  }
+
+  private isTouchLimitDown(
+    securityCode: SecurityCode,
+    bar: StrategyBar,
+    basePriceLi: Li,
+  ): boolean {
+    const limitsLi = this.getLimitPricesLi(securityCode, bar);
+    return limitsLi !== undefined && basePriceLi <= limitsLi.limitDownLi;
   }
 
   private isBarOneWordLimitDown(

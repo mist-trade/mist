@@ -1111,4 +1111,164 @@ describe('PortfolioLedger (双层整数厘账本与内部净额轧差)', () => {
       expect(sharedLedger.getTotalPhysicalCashLi()).toBe(10_000_000n);
     });
   });
+
+  describe('按标的粒度的 T+0 结算白名单（t0SecurityCodes）', () => {
+    it('allows same-day sell for T+0 whitelisted securities while keeping T+1 lock for non-whitelisted ones, across netting, settleDayClose, and clone', () => {
+      const t0Code = '513100.SH';
+      const t1Code = '510300.SH';
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'ISOLATED',
+        initialCashByStrategyLi: {
+          a: 100_000_000n,
+          b: 100_000_000n,
+        },
+        nettingMode: 'INTERNAL_NETTING',
+        initialEffectiveTime: DAY1_OPEN,
+        t0SecurityCodes: new Set([t0Code]),
+      });
+
+      expect(ledger.isT0Security(t0Code)).toBe(true);
+      expect(ledger.isT0Security(t1Code)).toBe(false);
+
+      // Buy both T+0 and T+1 securities on Day 1
+      ledger.recordBuyFill({
+        strategyId: 'a',
+        securityCode: t0Code,
+        shares: 1000,
+        priceLi: 2000n,
+        feesLi: 0n,
+        effectiveTime: DAY1_OPEN,
+        entryAnchors: makeAnchor(2000n, 'plugin.a'),
+      });
+      ledger.recordBuyFill({
+        strategyId: 'a',
+        securityCode: t1Code,
+        shares: 1000,
+        priceLi: 4000n,
+        feesLi: 0n,
+        effectiveTime: DAY1_OPEN,
+        entryAnchors: makeAnchor(4000n, 'plugin.a'),
+      });
+
+      expect(
+        ledger.getLogicalSellableShares({
+          strategyId: 'a',
+          securityCode: t0Code,
+        }),
+      ).toBe(1000);
+      expect(ledger.getPhysicalPosition(t0Code)?.sellableShares).toBe(1000);
+      expect(
+        ledger.getLogicalPosition({ strategyId: 'a', securityCode: t0Code })
+          ?.virtualT1FrozenShares,
+      ).toBe(0);
+
+      expect(
+        ledger.getLogicalSellableShares({
+          strategyId: 'a',
+          securityCode: t1Code,
+        }),
+      ).toBe(0);
+      expect(ledger.getPhysicalPosition(t1Code)?.sellableShares).toBe(0);
+      expect(
+        ledger.getLogicalPosition({ strategyId: 'a', securityCode: t1Code })
+          ?.virtualT1FrozenShares,
+      ).toBe(1000);
+
+      // Same-day internal netting on T+0: buyer receives sellable shares (virtualT1FrozenShares = 0)
+      ledger.recordInternalNettingTransfer({
+        securityCode: t0Code,
+        sellerStrategyId: 'a',
+        buyerStrategyId: 'b',
+        shares: 400,
+        referencePriceLi: 2100n,
+        effectiveTime: DAY1_OPEN,
+        buyerEntryAnchors: makeAnchor(2100n, 'plugin.b'),
+      });
+      expect(
+        ledger.getLogicalSellableShares({
+          strategyId: 'b',
+          securityCode: t0Code,
+        }),
+      ).toBe(400);
+
+      // Same-day sell on T+0 succeeds for both strategy a and strategy b
+      ledger.recordSellFill({
+        strategyId: 'a',
+        securityCode: t0Code,
+        shares: 600,
+        priceLi: 2200n,
+        feesLi: 0n,
+        effectiveTime: DAY1_OPEN,
+      });
+      ledger.recordSellFill({
+        strategyId: 'b',
+        securityCode: t0Code,
+        shares: 400,
+        priceLi: 2200n,
+        feesLi: 0n,
+        effectiveTime: DAY1_OPEN,
+      });
+      expect(ledger.getPhysicalPosition(t0Code)).toBeUndefined();
+
+      // Same-day sell on T+1 fails closed
+      expect(() =>
+        ledger.recordSellFill({
+          strategyId: 'a',
+          securityCode: t1Code,
+          shares: 100,
+          priceLi: 4100n,
+          feesLi: 0n,
+          effectiveTime: DAY1_OPEN,
+        }),
+      ).toThrow(PortfolioLedgerError);
+
+      // clone() preserves t0SecurityCodes
+      const cloned = ledger.clone();
+      expect(cloned.isT0Security(t0Code)).toBe(true);
+      cloned.recordBuyFill({
+        strategyId: 'b',
+        securityCode: t0Code,
+        shares: 500,
+        priceLi: 2000n,
+        feesLi: 0n,
+        effectiveTime: DAY1_OPEN,
+        entryAnchors: makeAnchor(2000n, 'plugin.b'),
+      });
+      expect(
+        cloned.getLogicalSellableShares({
+          strategyId: 'b',
+          securityCode: t0Code,
+        }),
+      ).toBe(500);
+
+      // settleDayClose unlocks T+1 security
+      ledger.settleDayClose(DAY1_CLOSE);
+      expect(
+        ledger.getLogicalSellableShares({
+          strategyId: 'a',
+          securityCode: t1Code,
+        }),
+      ).toBe(1000);
+      ledger.assertInvariants();
+    });
+
+    it('rejects invalid t0SecurityCodes config fail-closed', () => {
+      expect(
+        () =>
+          new PortfolioLedger({
+            cashPoolMode: 'SHARED_POOL',
+            initialCashLi: 1_000_000n,
+            t0SecurityCodes: [''],
+          }),
+      ).toThrow();
+      expect(
+        () =>
+          new PortfolioLedger({
+            cashPoolMode: 'SHARED_POOL',
+            initialCashLi: 1_000_000n,
+            t0SecurityCodes: '513100.SH' as unknown as readonly string[],
+          }),
+      ).toThrow(PortfolioLedgerError);
+    });
+  });
 });

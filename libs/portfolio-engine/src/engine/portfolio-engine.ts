@@ -216,7 +216,12 @@ export class PortfolioEngine {
     if (options.ledger) {
       this.ledger = options.ledger;
     } else if (options.ledgerOptions) {
-      this.ledger = new PortfolioLedger(options.ledgerOptions);
+      this.ledger = new PortfolioLedger({
+        ...options.ledgerOptions,
+        ...(options.t0SecurityCodes !== undefined
+          ? { t0SecurityCodes: options.t0SecurityCodes }
+          : {}),
+      });
     } else {
       throw new InvalidPortfolioEngineConfigError(
         'PortfolioEngine requires either ledger or ledgerOptions',

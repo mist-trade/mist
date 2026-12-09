@@ -461,10 +461,144 @@ describe('Two-phase real-cash rebalancers ([5] & [7])', () => {
       ).toThrow(InvalidRebalancerConfigError);
       expect(
         () =>
+          new TargetWeightDiffRebalancer({
+            rebalanceToleranceRelativeRatio: 0,
+          }),
+      ).toThrow(InvalidRebalancerConfigError);
+      expect(
+        () =>
+          new TargetWeightDiffRebalancer({
+            rebalanceToleranceRelativeRatio: 1.01,
+          }),
+      ).toThrow(InvalidRebalancerConfigError);
+      expect(
+        () =>
           new PriorityCappedAllocator({
             maxNotionalPerOrderLi: 0n,
           }),
       ).toThrow(InvalidRebalancerConfigError);
+    });
+
+    it('applies hybrid relative tolerance min(absTol, relRatio * targetWeight) on existing positions and bypasses tolerance on entry when configured', () => {
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: 1_000_000_000n,
+      });
+      // Existing position: 5,000 shares @ 10.0 = 50,000 yuan = 5% of 1,000,000 equity
+      ledger.recordBuyFill({
+        strategyId: 'cs-rot',
+        securityCode: '510300.SH',
+        shares: 5_000,
+        priceLi: 10_000n,
+        effectiveTime: t1,
+        entryAnchors: anchor(10_000n),
+        feesLi: 0n,
+      });
+      ledger.settleDayClose(t1);
+
+      const slice = makeSlice(
+        [makeBar('510300.SH', 10.0, t1), makeBar('510500.SH', 10.0, t1)],
+        t1,
+      );
+
+      // absTol = 0.02, relativeRatio = 0.2 -> for targetWeight = 0.06, effectiveTol = min(0.02, 0.012) = 0.012
+      // Current weight = 0.05 -> diff = 0.01 <= 0.012 -> suppressed (still within effective tolerance)
+      // For targetWeight = 0.065 -> effectiveTol = min(0.02, 0.013) = 0.013 -> diff = 0.015 > 0.013 -> triggers buy!
+      // (Without relativeRatio, absTol = 0.02 would have swallowed the 0.015 diff.)
+      const hybridRebalancer = new TargetWeightDiffRebalancer({
+        rebalanceToleranceWeight: 0.02,
+        rebalanceToleranceRelativeRatio: 0.2,
+        rebalanceToleranceLi: 15_000_000n, // 15,000 yuan
+        bypassToleranceOnEntry: true,
+        feeEnabled: false,
+      });
+
+      const smallAddIntent: TargetIntent = {
+        strategyId: 'cs-rot',
+        securityCode: '510300.SH',
+        effectiveTime: t1,
+        source: 'ALPHA',
+        mode: 'WEIGHT',
+        targetWeight: 0.06,
+        entryAnchors: anchor(10_000n),
+      };
+      expect(
+        hybridRebalancer.planBuyOrders({
+          slice,
+          finalIntents: [smallAddIntent],
+          ledgerAfterSells: ledger.snapshot(t1),
+        }),
+      ).toEqual([]);
+
+      const mediumAddIntent: TargetIntent = {
+        ...smallAddIntent,
+        targetWeight: 0.066, // diff = 0.016 > effectiveTol (0.0132), diffValue = 16,000 > 15,000 Li
+      };
+      const addOrders = hybridRebalancer.planBuyOrders({
+        slice,
+        finalIntents: [mediumAddIntent],
+        ledgerAfterSells: ledger.snapshot(t1),
+      });
+      expect(addOrders).toHaveLength(1);
+      expect(addOrders[0].sizing).toEqual({
+        kind: 'EXACT_SHARES',
+        shares: 1600,
+      });
+
+      // Sell trim with hybrid relative tolerance:
+      // targetWeight = 0.03 -> effectiveTol = min(0.02, 0.006) = 0.006 -> diff = 0.02 > 0.006 -> triggers sell!
+      // (Without relativeRatio, absTol = 0.02 would have suppressed 0.05 -> 0.03.)
+      const trimIntent: TargetIntent = {
+        ...smallAddIntent,
+        targetWeight: 0.03,
+      };
+      const trimOrders = hybridRebalancer.planSellOrders({
+        slice,
+        finalIntents: [trimIntent],
+        ledger: ledger.snapshot(t1),
+      });
+      expect(trimOrders).toHaveLength(1);
+      expect(trimOrders[0].sizing).toEqual({
+        kind: 'EXACT_SHARES',
+        shares: 2000,
+      });
+
+      // Small fresh entry (510500.SH, currentShares = 0, targetWeight = 0.01 < absTol 0.02 and value 10k < 15k):
+      // With bypassToleranceOnEntry: false -> swallowed; with bypassToleranceOnEntry: true -> generates buy!
+      const freshSmallEntry: TargetIntent = {
+        strategyId: 'cs-rot',
+        securityCode: '510500.SH',
+        effectiveTime: t1,
+        source: 'ALPHA',
+        mode: 'WEIGHT',
+        targetWeight: 0.01,
+        entryAnchors: anchor(10_000n),
+      };
+      const defaultEntryRebalancer = new TargetWeightDiffRebalancer({
+        rebalanceToleranceWeight: 0.02,
+        rebalanceToleranceRelativeRatio: 0.2,
+        rebalanceToleranceLi: 15_000_000n,
+        feeEnabled: false,
+      });
+      expect(
+        defaultEntryRebalancer.planBuyOrders({
+          slice,
+          finalIntents: [freshSmallEntry],
+          ledgerAfterSells: ledger.snapshot(t1),
+        }),
+      ).toEqual([]);
+
+      const entryOrders = hybridRebalancer.planBuyOrders({
+        slice,
+        finalIntents: [freshSmallEntry],
+        ledgerAfterSells: ledger.snapshot(t1),
+      });
+      expect(entryOrders).toHaveLength(1);
+      expect(entryOrders[0].securityCode).toBe('510500.SH');
+      expect(entryOrders[0].sizing).toEqual({
+        kind: 'EXACT_SHARES',
+        shares: 1000,
+      });
     });
   });
 });

@@ -1357,5 +1357,130 @@ describe('PortfolioEngine [0] -> [7] end-to-end integration', () => {
           }),
       ).toThrow(InvalidPortfolioEngineConfigError);
     });
+
+    it('forwards t0SecurityCodes from PortfolioEngineOptions to PortfolioLedger for mixed T+0/T+1 intraday round-trips', async () => {
+      const t0Code = '513100.SH';
+      const t1Code = '510300.SH';
+      const bar1Time = new Date('2026-06-01T02:00:00.000Z');
+      const bar2Time = new Date('2026-06-01T06:30:00.000Z');
+
+      const engine = new PortfolioEngine({
+        ledgerOptions: {
+          cashPoolMode: 'SHARED_POOL',
+          initialCashLi: 1_000_000_000n,
+        },
+        t0SecurityCodes: [t0Code],
+        rebalancer: new TargetWeightDiffRebalancer({ feeEnabled: false }),
+        broker: new MultiAssetBroker({
+          feeEnabled: false,
+          enforcePriceLimits: false,
+        }),
+        strategies: [
+          {
+            strategyId: 's-t0',
+            schedule: {
+              strategyId: 's-t0',
+              decisionTicks: ['BAR_CLOSE_30M', 'EOD_SENTINEL_1430'],
+              exitTicks: [],
+            },
+            crossSectionalPlugin: {
+              id: 'plugin.test.t0-roundtrip',
+              evaluate({ strategyId, slice }) {
+                if (slice.tickKind === 'BAR_CLOSE_30M') {
+                  return [
+                    {
+                      strategyId,
+                      securityCode: t0Code,
+                      effectiveTime: slice.effectiveTime,
+                      source: 'ALPHA',
+                      mode: 'WEIGHT',
+                      targetWeight: 0.2,
+                      entryAnchors: anchor(2000n),
+                    },
+                    {
+                      strategyId,
+                      securityCode: t1Code,
+                      effectiveTime: slice.effectiveTime,
+                      source: 'ALPHA',
+                      mode: 'WEIGHT',
+                      targetWeight: 0.2,
+                      entryAnchors: anchor(4000n),
+                    },
+                  ];
+                }
+                return [
+                  {
+                    strategyId,
+                    securityCode: t0Code,
+                    effectiveTime: slice.effectiveTime,
+                    source: 'ALPHA',
+                    mode: 'WEIGHT',
+                    targetWeight: 0,
+                  },
+                  {
+                    strategyId,
+                    securityCode: t1Code,
+                    effectiveTime: slice.effectiveTime,
+                    source: 'ALPHA',
+                    mode: 'WEIGHT',
+                    targetWeight: 0,
+                  },
+                ];
+              },
+            },
+            optimizer: new PassThroughEventOptimizer(),
+          },
+        ],
+      });
+
+      const stepBuy = await engine.step(
+        makeSlice({
+          effectiveTime: bar1Time,
+          tickKind: 'BAR_CLOSE_30M',
+          bars: [
+            makeBar(
+              t0Code,
+              { open: 2.0, high: 2.0, low: 2.0, close: 2.0 },
+              bar1Time,
+              { period: 30 },
+            ),
+            makeBar(
+              t1Code,
+              { open: 4.0, high: 4.0, low: 4.0, close: 4.0 },
+              bar1Time,
+              { period: 30 },
+            ),
+          ],
+        }),
+      );
+      expect(stepBuy.buyFills).toHaveLength(2);
+
+      // Same-day exit: T+0 fills immediately, T+1 is rejected with T1_LOCKED_SHARES
+      const stepSell = await engine.step(
+        makeSlice({
+          effectiveTime: bar2Time,
+          tickKind: 'EOD_SENTINEL_1430',
+          bars: [
+            makeBar(
+              t0Code,
+              { open: 2.1, high: 2.1, low: 2.1, close: 2.1 },
+              bar2Time,
+              { period: 1440 },
+            ),
+            makeBar(
+              t1Code,
+              { open: 4.1, high: 4.1, low: 4.1, close: 4.1 },
+              bar2Time,
+              { period: 1440 },
+            ),
+          ],
+        }),
+      );
+      expect(stepSell.sellFills).toHaveLength(1);
+      expect(stepSell.sellFills[0].securityCode).toBe(t0Code);
+      expect(stepSell.rejections).toHaveLength(1);
+      expect(stepSell.rejections[0].securityCode).toBe(t1Code);
+      expect(stepSell.rejections[0].reason).toBe('T1_LOCKED_SHARES');
+    });
   });
 });

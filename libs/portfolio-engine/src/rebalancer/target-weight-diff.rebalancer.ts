@@ -22,6 +22,7 @@ import {
   estimateBuyFillPriceLi,
   floorSharesToLot,
   resolveCashBucketKeyForSnapshot,
+  resolveEffectiveRebalanceToleranceWeight,
   resolveEquityBaseLi,
   resolveMarkPriceLi,
   type BuySizingCandidate,
@@ -37,8 +38,12 @@ export interface TargetWeightDiffRebalancerOptions {
   readonly allowFractionalShares?: boolean;
   /** 再平衡权重缓冲容忍带 `[0, 1]`（例如 `0.02` 表示权重差 `<= 2%` 不调仓；清仓与 `RISK_EXIT` 始终绕过容忍带）。 */
   readonly rebalanceToleranceWeight?: number;
+  /** 可选相对容忍比例 `(0, 1]`；当同时存在持仓（`currentShares > 0`）与正目标权重（`targetWeight > 0`）时，有效容忍带取 `Math.min(rebalanceToleranceWeight, rebalanceToleranceRelativeRatio * targetWeight)`。 */
+  readonly rebalanceToleranceRelativeRatio?: number;
   /** 可选最小调仓金额阈值（整数厘）；清仓与 `RISK_EXIT` 始终绕过。 */
   readonly rebalanceToleranceLi?: Li;
+  /** 是否在空仓建仓（`currentShares === 0 && targetWeight > 0`）时绕过容忍带，默认 `false`。 */
+  readonly bypassToleranceOnEntry?: boolean;
   /** 可用现金预留比例 `(0, 1]`，默认 `1.0`。 */
   readonly cashBufferRatio?: number;
   /** 预估买入成本时计入的滑点比例，默认 `0`。 */
@@ -63,7 +68,9 @@ export class TargetWeightDiffRebalancer implements PortfolioRebalancer {
   private readonly lotSize: number;
   private readonly allowFractionalShares: boolean;
   private readonly rebalanceToleranceWeight: number;
+  private readonly rebalanceToleranceRelativeRatio?: number;
   private readonly rebalanceToleranceLi: Li;
+  private readonly bypassToleranceOnEntry: boolean;
   private readonly cashBufferRatio: number;
   private readonly slippageRatio: number;
   private readonly feeEnabled: boolean;
@@ -84,6 +91,20 @@ export class TargetWeightDiffRebalancer implements PortfolioRebalancer {
       0,
       1,
     );
+    if (options.rebalanceToleranceRelativeRatio !== undefined) {
+      const rel = options.rebalanceToleranceRelativeRatio;
+      if (
+        typeof rel !== 'number' ||
+        !Number.isFinite(rel) ||
+        rel <= 0 ||
+        rel > 1
+      ) {
+        throw new InvalidRebalancerConfigError(
+          `rebalanceToleranceRelativeRatio must be finite in (0, 1], got ${String(rel)}`,
+        );
+      }
+      this.rebalanceToleranceRelativeRatio = rel;
+    }
     const tolLi = options.rebalanceToleranceLi ?? 0n;
     if (typeof tolLi !== 'bigint' || tolLi < 0n) {
       throw new InvalidRebalancerConfigError(
@@ -91,6 +112,7 @@ export class TargetWeightDiffRebalancer implements PortfolioRebalancer {
       );
     }
     this.rebalanceToleranceLi = tolLi;
+    this.bypassToleranceOnEntry = options.bypassToleranceOnEntry === true;
     this.cashBufferRatio = assertValidRatioInRange(
       options.cashBufferRatio ?? 1.0,
       'cashBufferRatio',
@@ -125,6 +147,7 @@ export class TargetWeightDiffRebalancer implements PortfolioRebalancer {
         allowFractionalShares: this.allowFractionalShares,
         weightBase: this.weightBase,
         rebalanceToleranceWeight: this.rebalanceToleranceWeight,
+        rebalanceToleranceRelativeRatio: this.rebalanceToleranceRelativeRatio,
         rebalanceToleranceLi: this.rebalanceToleranceLi,
         allowWeightTrim: true,
       });
@@ -187,21 +210,33 @@ export class TargetWeightDiffRebalancer implements PortfolioRebalancer {
         continue;
       }
 
-      const currentWeight = Number(currentValueLi) / Number(equityBaseLi);
-      if (
-        this.rebalanceToleranceWeight > 0 &&
-        targetWeight - currentWeight <=
-          this.rebalanceToleranceWeight + REBALANCER_WEIGHT_EPSILON
-      ) {
-        continue;
-      }
-
       const diffValueLi = targetValueLi - currentValueLi;
-      if (
-        this.rebalanceToleranceLi > 0n &&
-        diffValueLi <= this.rebalanceToleranceLi
-      ) {
-        continue;
+      const bypassTolerance =
+        this.bypassToleranceOnEntry && currentShares === 0 && targetWeight > 0;
+
+      if (!bypassTolerance) {
+        const currentWeight = Number(currentValueLi) / Number(equityBaseLi);
+        const effectiveToleranceWeight =
+          resolveEffectiveRebalanceToleranceWeight({
+            absTol: this.rebalanceToleranceWeight,
+            relativeRatio: this.rebalanceToleranceRelativeRatio,
+            targetWeight,
+            currentShares,
+          });
+        if (
+          effectiveToleranceWeight > 0 &&
+          targetWeight - currentWeight <=
+            effectiveToleranceWeight + REBALANCER_WEIGHT_EPSILON
+        ) {
+          continue;
+        }
+
+        if (
+          this.rebalanceToleranceLi > 0n &&
+          diffValueLi <= this.rebalanceToleranceLi
+        ) {
+          continue;
+        }
       }
 
       const fillPriceLi = estimateBuyFillPriceLi(

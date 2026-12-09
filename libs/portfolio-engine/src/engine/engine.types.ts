@@ -88,6 +88,10 @@ export interface PortfolioEngineOptions {
   readonly strategies: readonly RegisteredStrategyConfig[];
   readonly ledger?: PortfolioLedger;
   readonly ledgerOptions?: PortfolioLedgerOptions;
+  /** 可选 T+0 结算白名单（若未显式传入 `ledger`，初始化 `PortfolioLedger` 时透传给 `ledgerOptions`）。 */
+  readonly t0SecurityCodes?:
+    | readonly SecurityCode[]
+    | ReadonlySet<SecurityCode>;
   readonly contextEvaluators?: readonly ContextBlackboardEvaluator[];
   readonly lockoutRegistry?: InMemoryRiskLockoutRegistry;
   readonly arbiter?: StrategyBudgetArbiter;

@@ -17,6 +17,8 @@ import type { PortfolioLedger } from '../ledger/portfolio-ledger';
 
 export type BrokerExecutionMode = 'same_bar_close' | 'next_bar_open';
 
+export type BrokerLimitCheckMode = 'ONE_WORD' | 'TOUCH';
+
 export type BrokerRejectionReason =
   | 'BUY_REJECTED_SUSPENDED'
   | 'BUY_REJECTED_LIMIT_UP'
@@ -48,6 +50,8 @@ export interface MultiAssetBrokerOptions {
   readonly nettingMode?: NettingMode;
   /** 冲击滑点比例，默认 `0`（显式配置，如 `0.001`）。 */
   readonly slippageRatio?: number;
+  /** 单边最小滑点额（整数厘），默认 `0n`；当按比例算得滑点小于该下限时取该下限，卖出成交价保底 1 厘。 */
+  readonly minSlippageLi?: Li;
   /** 最小整手股数，默认 `100`（ETF 与股票统一校验）。 */
   readonly lotSize?: number;
   /** 是否允许不足 100 股的单位份额（宽基指数回归对齐），默认 `false`。 */
@@ -59,8 +63,10 @@ export interface MultiAssetBrokerOptions {
   readonly macroRegime?: MacroRegimeSnapshot;
   /** 一字涨跌停判定容差（前复权长周期可选），默认 `0`。 */
   readonly priceLimitToleranceRatio?: number;
-  /** 是否启用一字涨跌停检查，默认 `true`；合成/假设收盘价单点回放可显式置 `false`。 */
+  /** 是否启用涨跌停检查，默认 `true`；合成/假设收盘价单点回放可显式置 `false`。 */
   readonly enforcePriceLimits?: boolean;
+  /** 涨跌停判定模式：`'ONE_WORD'`（默认，四价合一字板）或 `'TOUCH'`（拟成交基准价触及涨跌停价）。 */
+  readonly limitCheckMode?: BrokerLimitCheckMode;
   /** 初始标的元数据（名称用于 ST/双创 ETF 涨跌幅识别，preClose 用于首日涨跌停计算）。 */
   readonly securityMetadata?:
     | ReadonlyMap<SecurityCode, BrokerSecurityMetadata>

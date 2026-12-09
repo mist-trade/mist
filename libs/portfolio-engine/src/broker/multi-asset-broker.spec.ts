@@ -764,4 +764,311 @@ describe('MultiAssetBroker ([6] & [7])', () => {
       'INSUFFICIENT_CASH',
     ]);
   });
+
+  it('enforces minSlippageLi floor on low-price securities while keeping 0n identical to applySlippageLi', () => {
+    expect(() => new MultiAssetBroker({ minSlippageLi: -1n })).toThrow(
+      InvalidBrokerOrderError,
+    );
+
+    const ledgerFloor = new PortfolioLedger({
+      cashPoolMode: 'ISOLATED',
+      initialCashByStrategyLi: { 'strat-a': 10_000_000n },
+    });
+    const ledgerDefault = new PortfolioLedger({
+      cashPoolMode: 'ISOLATED',
+      initialCashByStrategyLi: { 'strat-a': 10_000_000n },
+    });
+
+    const brokerWithFloor = new MultiAssetBroker({
+      slippageRatio: 0.0005, // 5 bps: on 0.800 yuan (800n), ratioSlip = 0n; on 5.000 yuan (5000n), ratioSlip = 3n
+      minSlippageLi: 1n,
+      feeEnabled: false,
+      enforcePriceLimits: false,
+    });
+    const brokerDefault = new MultiAssetBroker({
+      slippageRatio: 0.0005,
+      feeEnabled: false,
+      enforcePriceLimits: false,
+    });
+
+    const sliceDay1 = makeSlice(
+      [
+        makeBar(
+          '510300.SH',
+          { open: 0.8, high: 0.82, low: 0.79, close: 0.8 },
+          day1,
+        ),
+        makeBar(
+          '510500.SH',
+          { open: 5.0, high: 5.1, low: 4.95, close: 5.0 },
+          day1,
+        ),
+      ],
+      day1,
+    );
+
+    const buyOrders: OrderRequest[] = [
+      {
+        strategyId: 'strat-a',
+        securityCode: '510300.SH',
+        side: 'BUY',
+        sizing: { kind: 'EXACT_SHARES', shares: 100 },
+        priorityScore: 20,
+        entryAnchors: anchor(800n),
+      },
+      {
+        strategyId: 'strat-a',
+        securityCode: '510500.SH',
+        side: 'BUY',
+        sizing: { kind: 'EXACT_SHARES', shares: 100 },
+        priorityScore: 10,
+        entryAnchors: anchor(5000n),
+      },
+    ];
+
+    const floorBuyRes = brokerWithFloor.executeBuys({
+      slice: sliceDay1,
+      orders: buyOrders,
+      ledger: ledgerFloor,
+    });
+    const defaultBuyRes = brokerDefault.executeBuys({
+      slice: sliceDay1,
+      orders: buyOrders,
+      ledger: ledgerDefault,
+    });
+
+    expect(floorBuyRes.fills[0].priceLi).toBe(801n); // max(0n, 1n) = 1n floor applied
+    expect(floorBuyRes.fills[1].priceLi).toBe(5003n); // ratioSlip 3n > 1n floor
+    expect(defaultBuyRes.fills[0].priceLi).toBe(
+      applySlippageLi(800n, ORDER_SIDES.BUY, 0.0005),
+    );
+    expect(defaultBuyRes.fills[1].priceLi).toBe(
+      applySlippageLi(5000n, ORDER_SIDES.BUY, 0.0005),
+    );
+
+    ledgerFloor.settleDayClose(day1);
+    ledgerDefault.settleDayClose(day1);
+
+    const sliceDay2 = makeSlice(
+      [
+        makeBar(
+          '510300.SH',
+          { open: 0.8, high: 0.82, low: 0.79, close: 0.8 },
+          day2,
+        ),
+      ],
+      day2,
+    );
+    const sellOrder: OrderRequest = {
+      strategyId: 'strat-a',
+      securityCode: '510300.SH',
+      side: 'SELL',
+      sizing: { kind: 'EXACT_SHARES', shares: 100 },
+      priorityScore: 10,
+    };
+
+    const floorSellRes = brokerWithFloor.executeSells({
+      slice: sliceDay2,
+      orders: [sellOrder],
+      ledger: ledgerFloor,
+    });
+    const defaultSellRes = brokerDefault.executeSells({
+      slice: sliceDay2,
+      orders: [sellOrder],
+      ledger: ledgerDefault,
+    });
+    expect(floorSellRes.fills[0].priceLi).toBe(799n);
+    expect(defaultSellRes.fills[0].priceLi).toBe(
+      applySlippageLi(800n, ORDER_SIDES.SELL, 0.0005),
+    );
+
+    // Sell price never drops below 1n even when minSlippageLi exceeds basePriceLi
+    const floorCapBroker = new MultiAssetBroker({
+      minSlippageLi: 5000n,
+      feeEnabled: false,
+      enforcePriceLimits: false,
+      allowFractionalShares: true,
+      lotSize: 1,
+    });
+    const tinyLedger = new PortfolioLedger({
+      cashPoolMode: 'ISOLATED',
+      initialCashByStrategyLi: { 'strat-a': 100_000n },
+    });
+    tinyLedger.recordBuyFill({
+      strategyId: 'strat-a',
+      securityCode: '510300.SH',
+      shares: 10,
+      priceLi: 1000n,
+      effectiveTime: day1,
+      entryAnchors: anchor(1000n),
+      feesLi: 0n,
+    });
+    tinyLedger.settleDayClose(day1);
+    const tinySell = floorCapBroker.executeSells({
+      slice: sliceDay2,
+      orders: [sellOrder],
+      ledger: tinyLedger,
+    });
+    expect(tinySell.fills[0].priceLi).toBe(1n);
+  });
+
+  it('supports limitCheckMode TOUCH vs ONE_WORD (rejects touch limit-up buy, defers touch limit-down sell to next day)', () => {
+    expect(
+      () =>
+        new MultiAssetBroker({
+          limitCheckMode: 'INVALID' as unknown as 'ONE_WORD',
+        }),
+    ).toThrow(InvalidBrokerOrderError);
+
+    const limits510 = calculatePriceLimits(1.005, '510300.SH'); // ETF 3-decimal: 1.106 / 0.905
+    const limits600 = calculatePriceLimits(10.0, '600519.SH'); // Stock 2-decimal: 11.00 / 9.00
+
+    // Day 1: non-one-word bars (open != close) touching limitUp for 510300.SH and limitDown for 600519.SH
+    const setupDay = makeSlice(
+      [
+        makeBar(
+          '600519.SH',
+          { open: 10.0, high: 10.2, low: 9.8, close: 10.0 },
+          day1,
+        ),
+        makeBar(
+          '510300.SH',
+          { open: 1.005, high: 1.01, low: 1.0, close: 1.005 },
+          day1,
+        ),
+      ],
+      day1,
+    );
+
+    const oneWordBroker = new MultiAssetBroker({ feeEnabled: false });
+    const touchBroker = new MultiAssetBroker({
+      feeEnabled: false,
+      limitCheckMode: 'TOUCH',
+    });
+
+    const ledgerOneWord = new PortfolioLedger({
+      cashPoolMode: 'ISOLATED',
+      initialCashByStrategyLi: { 'strat-a': 100_000_000n },
+    });
+    const ledgerTouch = new PortfolioLedger({
+      cashPoolMode: 'ISOLATED',
+      initialCashByStrategyLi: { 'strat-a': 100_000_000n },
+    });
+
+    // Seed 600519.SH on Day 1 for both ledgers so it can be sold on Day 2
+    for (const l of [ledgerOneWord, ledgerTouch]) {
+      l.recordBuyFill({
+        strategyId: 'strat-a',
+        securityCode: '600519.SH',
+        shares: 100,
+        priceLi: 10_000n,
+        effectiveTime: day1,
+        entryAnchors: anchor(10_000n),
+        feesLi: 0n,
+      });
+      l.settleDayClose(day1);
+    }
+
+    oneWordBroker.observeSliceBars(setupDay);
+    touchBroker.observeSliceBars(setupDay);
+    oneWordBroker.settleDayClose();
+    touchBroker.settleDayClose();
+
+    // Day 2: 510300.SH opens at 1.02 and closes at limitUp (1.106) -> NOT one-word, IS touch limit-up
+    // 600519.SH opens at 9.50 and closes at limitDown (9.00) -> NOT one-word, IS touch limit-down
+    const day2TouchSlice = makeSlice(
+      [
+        makeBar(
+          '510300.SH',
+          {
+            open: 1.02,
+            high: limits510.limitUp,
+            low: 1.02,
+            close: limits510.limitUp,
+          },
+          day2,
+        ),
+        makeBar(
+          '600519.SH',
+          {
+            open: 9.5,
+            high: 9.6,
+            low: limits600.limitDown,
+            close: limits600.limitDown,
+          },
+          day2,
+        ),
+      ],
+      day2,
+    );
+
+    const buy510: OrderRequest = {
+      strategyId: 'strat-a',
+      securityCode: '510300.SH',
+      side: 'BUY',
+      sizing: { kind: 'EXACT_SHARES', shares: 100 },
+      priorityScore: 10,
+      entryAnchors: anchor(yuanToLi(limits510.limitUp)),
+    };
+    const sell600: OrderRequest = {
+      strategyId: 'strat-a',
+      securityCode: '600519.SH',
+      side: 'SELL',
+      sizing: { kind: 'EXACT_SHARES', shares: 100 },
+      priorityScore: 10,
+    };
+
+    // ONE_WORD allows both because open !== close
+    const owSell = oneWordBroker.executeSells({
+      slice: day2TouchSlice,
+      orders: [sell600],
+      ledger: ledgerOneWord,
+    });
+    const owBuy = oneWordBroker.executeBuys({
+      slice: day2TouchSlice,
+      orders: [buy510],
+      ledger: ledgerOneWord,
+    });
+    expect(owSell.fills).toHaveLength(1);
+    expect(owBuy.fills).toHaveLength(1);
+
+    // TOUCH rejects buy on limit-up and defers sell on limit-down
+    const touchSell = touchBroker.executeSells({
+      slice: day2TouchSlice,
+      orders: [sell600],
+      ledger: ledgerTouch,
+    });
+    const touchBuy = touchBroker.executeBuys({
+      slice: day2TouchSlice,
+      orders: [buy510],
+      ledger: ledgerTouch,
+    });
+    expect(touchBuy.fills).toHaveLength(0);
+    expect(touchBuy.rejections[0].reason).toBe('BUY_REJECTED_LIMIT_UP');
+    expect(touchSell.fills).toHaveLength(0);
+    expect(touchSell.deferredSells).toHaveLength(1);
+    expect(touchSell.deferredSells[0].reason).toBe('SELL_BLOCKED_LIMIT_DOWN');
+
+    // Day 3: 600519.SH recovers above limitDown -> deferred sell fills automatically
+    touchBroker.settleDayClose();
+    ledgerTouch.settleDayClose(day2);
+    const day3Slice = makeSlice(
+      [
+        makeBar(
+          '600519.SH',
+          { open: 9.1, high: 9.2, low: 9.05, close: 9.15 },
+          day3,
+        ),
+      ],
+      day3,
+    );
+    const day3Sell = touchBroker.executeSells({
+      slice: day3Slice,
+      orders: [],
+      ledger: ledgerTouch,
+    });
+    expect(day3Sell.fills).toHaveLength(1);
+    expect(day3Sell.fills[0].priceLi).toBe(9150n);
+    expect(day3Sell.deferredSells).toHaveLength(0);
+  });
 });

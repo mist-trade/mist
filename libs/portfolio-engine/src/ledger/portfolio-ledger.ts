@@ -409,6 +409,7 @@ export class PortfolioLedger {
   readonly nettingMode: NettingMode;
 
   private readonly defaultFeeConfig?: FeeConfigLi;
+  private readonly t0SecurityCodes: ReadonlySet<SecurityCode>;
   private lastEffectiveTime: Date;
   private totalPhysicalCashLi: Li;
   private readonly availableCashByStrategyLi: Map<StrategyId, Li>;
@@ -446,6 +447,24 @@ export class PortfolioLedger {
     this.defaultFeeConfig = options.feeConfig
       ? Object.freeze({ ...options.feeConfig })
       : undefined;
+
+    const t0Set = new Set<SecurityCode>();
+    if (options.t0SecurityCodes !== undefined) {
+      if (
+        !Array.isArray(options.t0SecurityCodes) &&
+        !(options.t0SecurityCodes instanceof Set)
+      ) {
+        throw new PortfolioLedgerError(
+          'INVALID_LEDGER_CONFIG',
+          't0SecurityCodes must be an array or Set of securityCode strings',
+        );
+      }
+      for (const code of options.t0SecurityCodes) {
+        assertValidSecurityCode(code);
+        t0Set.add(code);
+      }
+    }
+    this.t0SecurityCodes = t0Set;
 
     this.availableCashByStrategyLi = new Map<StrategyId, Li>();
 
@@ -557,6 +576,13 @@ export class PortfolioLedger {
 
   getTotalPhysicalCashLi(): Li {
     return this.totalPhysicalCashLi;
+  }
+
+  isT0Security(securityCode: SecurityCode): boolean {
+    assertValidSecurityCode(securityCode);
+    return (
+      this.t0SecurityCodes.size > 0 && this.t0SecurityCodes.has(securityCode)
+    );
   }
 
   getAvailableCashLi(strategyId: StrategyId): Li {
@@ -771,8 +797,14 @@ export class PortfolioLedger {
         phys.sellableShares = 0;
       }
 
+      const isT0 =
+        this.t0SecurityCodes.size > 0 &&
+        this.t0SecurityCodes.has(input.securityCode);
       const prevCostTotalLi = BigInt(phys.totalShares) * phys.actualAvgCostLi;
       phys.totalShares += input.shares;
+      if (isT0) {
+        phys.sellableShares += input.shares;
+      }
       phys.actualAvgCostLi =
         (prevCostTotalLi + turnoverLi) / BigInt(phys.totalShares);
       phys.accumulatedBuyFeesLi += feesLi;
@@ -790,17 +822,18 @@ export class PortfolioLedger {
         this.logicalPositions.set(encodedKey, logical);
       }
 
+      const frozenDelta = isT0 ? 0 : input.shares;
       if (logical.shares === 0) {
         logical.lifecycleState = 'OPENED';
         logical.shares = input.shares;
-        logical.virtualT1FrozenShares = input.shares;
+        logical.virtualT1FrozenShares = frozenDelta;
         logical.openedAt = new Date(input.effectiveTime.getTime());
         logical.entryAnchors = validatedAnchors;
         logical.lastRejectionReason = undefined;
       } else {
         logical.lifecycleState = 'OPENED';
         logical.shares += input.shares;
-        logical.virtualT1FrozenShares += input.shares;
+        logical.virtualT1FrozenShares += frozenDelta;
         if (validatedAnchors !== undefined) {
           logical.entryAnchors = validatedAnchors;
         }
@@ -1176,17 +1209,21 @@ export class PortfolioLedger {
         this.logicalPositions.set(buyerKey, targetBuyer);
       }
 
+      const isT0 =
+        this.t0SecurityCodes.size > 0 &&
+        this.t0SecurityCodes.has(input.securityCode);
+      const buyerFrozenDelta = isT0 ? 0 : input.shares;
       if (targetBuyer.shares === 0) {
         targetBuyer.lifecycleState = 'OPENED';
         targetBuyer.shares = input.shares;
-        targetBuyer.virtualT1FrozenShares = input.shares;
+        targetBuyer.virtualT1FrozenShares = buyerFrozenDelta;
         targetBuyer.openedAt = new Date(input.effectiveTime.getTime());
         targetBuyer.entryAnchors = validatedBuyerAnchors;
         targetBuyer.lastRejectionReason = undefined;
       } else {
         targetBuyer.lifecycleState = 'OPENED';
         targetBuyer.shares += input.shares;
-        targetBuyer.virtualT1FrozenShares += input.shares;
+        targetBuyer.virtualT1FrozenShares += buyerFrozenDelta;
         if (validatedBuyerAnchors !== undefined) {
           targetBuyer.entryAnchors = validatedBuyerAnchors;
         }
@@ -1391,6 +1428,10 @@ export class PortfolioLedger {
    */
   clone(): PortfolioLedger {
     const checkpoint = this.createCheckpoint();
+    const t0CodesOpt =
+      this.t0SecurityCodes.size > 0
+        ? { t0SecurityCodes: this.t0SecurityCodes }
+        : {};
     const cloned =
       this.cashPoolMode === 'SHARED_POOL'
         ? new PortfolioLedger({
@@ -1403,6 +1444,7 @@ export class PortfolioLedger {
             nettingMode: checkpoint.nettingMode,
             initialEffectiveTime: checkpoint.effectiveTime,
             feeConfig: this.defaultFeeConfig,
+            ...t0CodesOpt,
           })
         : new PortfolioLedger({
             cashPoolMode: 'ISOLATED',
@@ -1410,6 +1452,7 @@ export class PortfolioLedger {
             nettingMode: checkpoint.nettingMode,
             initialEffectiveTime: checkpoint.effectiveTime,
             feeConfig: this.defaultFeeConfig,
+            ...t0CodesOpt,
           });
     cloned.restoreCheckpoint(checkpoint);
     return cloned;
