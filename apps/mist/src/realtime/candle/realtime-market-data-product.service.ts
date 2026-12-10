@@ -17,6 +17,7 @@ import {
 import { DataSource } from '@app/shared-data';
 import {
   formatTradingDayString,
+  isInTradingHours,
   ONE_MINUTE_MS,
   HOURS_PER_DAY,
   MINUTES_PER_HOUR,
@@ -65,6 +66,7 @@ import { RealtimeStrategyHandoffObservabilityService } from '../strategy-trigger
 /** Due scanner interval. Design: "每秒扫描". */
 const DUE_SCAN_INTERVAL_MS = 1_000;
 const FINALIZATION_HARD_HORIZON_MS = 60_000;
+const QUANTITY_MISSING_WARN_THROTTLE_MS = 60_000;
 
 interface ExpectedSeriesState {
   securityId: number;
@@ -107,6 +109,7 @@ export class RealtimeMarketDataProductService
   private dueAdmissionOverflowCount = 0;
   private readonly lateAfterGraceCounts = new Map<string, number>();
   private readonly candidateCapacityExceededCounts = new Map<string, number>();
+  private readonly quantityMissingWarnLastAtMs = new Map<string, number>();
 
   private recordCount(
     counts: Map<string, number>,
@@ -305,9 +308,26 @@ export class RealtimeMarketDataProductService
         securityId: snapshot.securityId,
         source: snapshot.source,
       });
-      this.logger.warn(
-        `candle quantity_missing_frame securityId=${snapshot.securityId} source=${snapshot.source}`,
-      );
+      const parsedEventTimeMs = snapshot.eventTime
+        ? Date.parse(snapshot.eventTime)
+        : Number.NaN;
+      const sessionRefMs = Number.isFinite(parsedEventTimeMs)
+        ? parsedEventTimeMs
+        : acceptedAt;
+      const logMessage = `candle quantity_missing_frame securityId=${snapshot.securityId} source=${snapshot.source}`;
+      if (isInTradingHours(new Date(sessionRefMs))) {
+        const throttleKey = `${snapshot.securityId}:${snapshot.source}`;
+        const lastWarnAtMs = this.quantityMissingWarnLastAtMs.get(throttleKey);
+        if (
+          lastWarnAtMs === undefined ||
+          acceptedAt - lastWarnAtMs >= QUANTITY_MISSING_WARN_THROTTLE_MS
+        ) {
+          this.quantityMissingWarnLastAtMs.set(throttleKey, acceptedAt);
+          this.logger.warn(logMessage);
+        }
+      } else {
+        this.logger.debug(logMessage);
+      }
     }
 
     // Session-terminal buckets (11:30 / 15:00) absorb post-close tail frames

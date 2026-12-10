@@ -52,6 +52,7 @@ export interface SignalHealthVo extends BaseHealthVo {
       | 'failed'
       | 'expired_trading_day'
       | 'out_of_order_trigger_discarded'
+      | 'skipped'
       | null;
     lastFailureCode: string | null;
   };

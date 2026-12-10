@@ -970,4 +970,98 @@ describe('RealtimeMarketDataProductService', () => {
       setIntervalSpy.mockRestore();
     }
   });
+
+  describe('quantity_missing_frame logging policy', () => {
+    function makeQuantityMissingSnapshot(
+      eventTime: string,
+      securityId = 1,
+      source: 'tdx' | 'qmt' = 'tdx',
+    ): CanonicalRealtimeSnapshot {
+      return {
+        ...makeSnapshot({ eventTime }),
+        securityId,
+        source,
+        cumulativeVolume: null,
+        cumulativeAmount: null,
+      };
+    }
+
+    it('logs DEBUG (not WARN) during pre-market non-continuous session (e.g. 08:43–09:29 BJT)', async () => {
+      const harness = makeRedisHarness();
+      let clockMs = Date.parse(sh(9, 18, 0));
+      const service = new RealtimeMarketDataProductService(
+        makeConfig('shadow'),
+        { now: () => clockMs } as any,
+        harness.redis,
+        new OpenCandleAggregator(),
+        { seal: jest.fn(), discardDue: jest.fn() } as any,
+        emptyAllowlist,
+      );
+      const logger = (service as unknown as { logger: any }).logger;
+      const warnSpy = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+      const debugSpy = jest.spyOn(logger, 'debug').mockImplementation(() => {});
+
+      service.handleSnapshot(makeQuantityMissingSnapshot(sh(8, 45, 0)));
+      clockMs = Date.parse(sh(9, 25, 0));
+      service.handleSnapshot(makeQuantityMissingSnapshot(sh(9, 25, 0)));
+      await (
+        service as unknown as { queue: { drain: () => Promise<void> } }
+      ).queue.drain();
+
+      expect(warnSpy).not.toHaveBeenCalledWith(
+        expect.stringContaining('quantity_missing_frame'),
+      );
+      const missingDebugs = debugSpy.mock.calls
+        .map((c) => String(c[0]))
+        .filter((msg) => msg.includes('quantity_missing_frame'));
+      expect(missingDebugs).toHaveLength(2);
+    });
+
+    it('logs WARN on first frame in continuous trading session and throttles duplicates per (securityId, source) within 60s', async () => {
+      const harness = makeRedisHarness();
+      let clockMs = Date.parse(sh(9, 31, 0));
+      const service = new RealtimeMarketDataProductService(
+        makeConfig('shadow'),
+        { now: () => clockMs } as any,
+        harness.redis,
+        new OpenCandleAggregator(),
+        { seal: jest.fn(), discardDue: jest.fn() } as any,
+        emptyAllowlist,
+      );
+      const logger = (service as unknown as { logger: any }).logger;
+      const warnSpy = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+
+      // t = 09:31:00 -> first WARN for (1, tdx)
+      service.handleSnapshot(
+        makeQuantityMissingSnapshot(sh(9, 31, 0), 1, 'tdx'),
+      );
+      // t = 09:31:10 -> within 60s, throttled for (1, tdx)
+      clockMs += 10_000;
+      service.handleSnapshot(
+        makeQuantityMissingSnapshot(sh(9, 31, 10), 1, 'tdx'),
+      );
+      // t = 09:31:10 -> different securityId (2, tdx) is NOT throttled
+      service.handleSnapshot(
+        makeQuantityMissingSnapshot(sh(9, 31, 10), 2, 'tdx'),
+      );
+      // t = 09:32:01 -> >= 60s later, emits WARN again for (1, tdx)
+      clockMs = Date.parse(sh(9, 32, 1));
+      service.handleSnapshot(
+        makeQuantityMissingSnapshot(sh(9, 32, 1), 1, 'tdx'),
+      );
+
+      await (
+        service as unknown as { queue: { drain: () => Promise<void> } }
+      ).queue.drain();
+
+      const missingWarns = warnSpy.mock.calls
+        .map((c) => String(c[0]))
+        .filter((msg) => msg.includes('quantity_missing_frame'));
+      expect(missingWarns).toEqual([
+        'candle quantity_missing_frame securityId=1 source=tdx',
+        'candle quantity_missing_frame securityId=2 source=tdx',
+        'candle quantity_missing_frame securityId=1 source=tdx',
+      ]);
+    });
+  });
 });

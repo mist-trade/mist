@@ -825,12 +825,25 @@ export class RealtimePortfolioHostService
       period: MINUTE_PERIOD,
       timestamp: input.trigger.timestamp,
     }).getTime();
-    const isSealed =
+    const hasValidSealedBar =
+      input.sealedBar != null &&
+      typeof input.sealedBar.open === 'number' &&
+      Number.isFinite(input.sealedBar.open);
+    if (
       input.trigger.outcome === TRIGGER_OUTCOME_SEALED &&
-      input.sealedBar !== null;
+      !hasValidSealedBar
+    ) {
+      this.logger.warn(
+        `skipping sealed minute trigger with missing/invalid bar securityId=${input.trigger.securityId} source=${input.trigger.source}`,
+      );
+      return null;
+    }
+
+    const isSealed =
+      input.trigger.outcome === TRIGGER_OUTCOME_SEALED && hasValidSealedBar;
 
     const cleanBar: StrategyBar = isSealed
-      ? stripSecurityIdFromBar(input.sealedBar, securityCode)
+      ? stripSecurityIdFromBar(input.sealedBar!, securityCode)
       : createDiscardedMinuteBar(
           securityCode,
           input.trigger.source,

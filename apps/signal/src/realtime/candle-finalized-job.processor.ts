@@ -47,6 +47,8 @@ const OUTCOME_COMPLETED = 'completed' as const;
 const OUTCOME_EXPIRED_TRADING_DAY = 'expired_trading_day' as const;
 const OUTCOME_OUT_OF_ORDER_DISCARDED =
   'out_of_order_trigger_discarded' as const;
+const OUTCOME_SKIPPED = 'skipped' as const;
+const REASON_MISSING_BAR_DATA = 'missing_bar_data' as const;
 const PERSISTENCE_OUTCOME_FAILED = 'failed' as const;
 const CURSOR_KEY_SEP = '\u0000';
 const CANDIDATE_KEY_PREFIX = '0:';
@@ -57,10 +59,12 @@ const SUPPORTED_REALTIME_PERIODS: ReadonlySet<number> = new Set<number>(
 export type CandleFinalizedJobOutcome =
   | typeof OUTCOME_COMPLETED
   | typeof OUTCOME_EXPIRED_TRADING_DAY
-  | typeof OUTCOME_OUT_OF_ORDER_DISCARDED;
+  | typeof OUTCOME_OUT_OF_ORDER_DISCARDED
+  | typeof OUTCOME_SKIPPED;
 
 export interface CandleFinalizedJobResult {
   readonly outcome: CandleFinalizedJobOutcome;
+  readonly reason?: string;
   readonly candidates: readonly ShadowStrategyCandidate[];
 }
 
@@ -183,12 +187,22 @@ export class CandleFinalizedJobProcessor {
       return completed(OUTCOME_OUT_OF_ORDER_DISCARDED);
     }
 
-    const sealedBar =
-      payload.outcome === TRIGGER_OUTCOME_SEALED
-        ? await this.runStage(deadlineAt, STAGE_REDIS_OBSERVATION, () =>
-            this.resolveSealed(trigger, payload.triggerPrice),
-          )
-        : null;
+    let sealedBar: StrategyBar | null = null;
+    if (payload.outcome === TRIGGER_OUTCOME_SEALED) {
+      if (payload.triggerPrice == null) {
+        this.logger?.warn?.(
+          `skipping sealed candle_finalized job with missing triggerPrice securityId=${trigger.securityId} source=${trigger.source} triggerTime=${trigger.timestamp.toISOString()}`,
+        );
+        return skipped(REASON_MISSING_BAR_DATA);
+      }
+      const triggerPrice = payload.triggerPrice;
+      sealedBar = await this.runStage(deadlineAt, STAGE_REDIS_OBSERVATION, () =>
+        this.resolveSealed(trigger, triggerPrice),
+      );
+      if (sealedBar === null) {
+        return skipped(REASON_MISSING_BAR_DATA);
+      }
+    }
     if (prior && triggerMs === prior.timestampMs) {
       if (sameFinalizationIdentity(prior, trigger.outcome, sealedBar)) {
         return Object.freeze({
@@ -394,16 +408,29 @@ export class CandleFinalizedJobProcessor {
   private async resolveSealed(
     trigger: ReturnType<typeof toStrategyTrigger>,
     triggerPrice: number,
-  ) {
+  ): Promise<StrategyBar | null> {
     const observation =
       await this.marketData.resolveRealtimeObservation(trigger);
     if (observation.outcome !== TRIGGER_OUTCOME_SEALED) {
       throw new TypeError('sealed trigger resolved to a discarded observation');
     }
-    if (observation.bar.close !== triggerPrice) {
+    const bar = observation.bar;
+    if (
+      !bar ||
+      typeof bar.open !== 'number' ||
+      !Number.isFinite(bar.open) ||
+      typeof bar.close !== 'number' ||
+      !Number.isFinite(bar.close)
+    ) {
+      this.logger?.warn?.(
+        `skipping candle_finalized job with missing bar OHLC securityId=${trigger.securityId} source=${trigger.source} triggerTime=${trigger.timestamp.toISOString()}`,
+      );
+      return null;
+    }
+    if (bar.close !== triggerPrice) {
       throw new Error('sealed trigger price conflicts with Redis candle close');
     }
-    return observation.bar;
+    return bar;
   }
 
   reconcileRegistry(snapshot: SignalRegistrySnapshot): void {
@@ -473,6 +500,9 @@ function sameFinalizationIdentity(
 }
 
 function sameBar(left: StrategyBar, right: StrategyBar): boolean {
+  if (!left || !right) {
+    return left === right;
+  }
   return (
     left.securityId === right.securityId &&
     left.source === right.source &&
@@ -489,9 +519,20 @@ function sameBar(left: StrategyBar, right: StrategyBar): boolean {
 }
 
 function completed(
-  outcome: Exclude<CandleFinalizedJobOutcome, typeof OUTCOME_COMPLETED>,
+  outcome: Exclude<
+    CandleFinalizedJobOutcome,
+    typeof OUTCOME_COMPLETED | typeof OUTCOME_SKIPPED
+  >,
 ) {
   return Object.freeze({ outcome, candidates: Object.freeze([]) });
+}
+
+function skipped(reason: string): CandleFinalizedJobResult {
+  return Object.freeze({
+    outcome: OUTCOME_SKIPPED,
+    reason,
+    candidates: Object.freeze([]),
+  });
 }
 
 function shanghaiDay(timestamp: Date): string {

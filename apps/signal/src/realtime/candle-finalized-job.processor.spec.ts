@@ -170,6 +170,38 @@ describe('CandleFinalizedJobProcessor (single portfolio path)', () => {
     });
   });
 
+  it('safely skips sealed triggers when resolved bar is missing or lacks finite open without throwing TypeError', async () => {
+    const marketData = {
+      resolveRealtimeObservation: jest.fn().mockResolvedValue({
+        outcome: 'sealed',
+        bar: undefined,
+      }),
+    };
+    const portfolioHost = makePortfolioHost('shadow');
+    const processor = new CandleFinalizedJobProcessor(
+      marketData,
+      portfolioHost,
+      () => new Date('2026-08-04T07:00:00.000Z'),
+    );
+
+    const result = await processor.process(CANDLE_FINALIZED_JOB_NAME, {
+      contractVersion: 1,
+      securityId: 9,
+      source: 'tdx',
+      period: '1m',
+      triggerTime: '2026-08-04T06:44:00.000Z',
+      outcome: 'sealed',
+      triggerPrice: 28,
+    });
+
+    expect(result).toEqual({
+      outcome: 'skipped',
+      reason: 'missing_bar_data',
+      candidates: [],
+    });
+    expect(portfolioHost.onMinuteCandleTrigger).not.toHaveBeenCalled();
+  });
+
   it('rejects unsupported jobs before market resolution', async () => {
     const marketData = { resolveRealtimeObservation: jest.fn() };
     const portfolioHost = makePortfolioHost('shadow');
