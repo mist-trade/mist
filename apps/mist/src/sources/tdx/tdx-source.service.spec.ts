@@ -841,7 +841,7 @@ describe('TdxSource', () => {
             'ForwardFactor',
             'VolInStock',
           ],
-          dividendType: 'front',
+          dividendType: 'none',
           fillData: false,
         }),
       );

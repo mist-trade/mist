@@ -41,6 +41,7 @@ const TDX_BAR_FIELDS = [
 ];
 
 const MARKET_TIME_ZONE = ASIA_SHANGHAI_TIMEZONE;
+export const TDX_CANONICAL_DIVIDEND_TYPE = 'none' as const;
 
 // TypeORM .orUpdate() expects DATABASE column names, not entity property names.
 // These match the @Column name: values in KExtensionTdx.
@@ -108,7 +109,7 @@ export class TdxSource implements ITdxSourceFetcher {
           startTime: startDate.toISOString(),
           endTime: endDate.toISOString(),
           fields: TDX_BAR_FIELDS,
-          dividendType: 'front',
+          dividendType: TDX_CANONICAL_DIVIDEND_TYPE,
           fillData: false,
         },
       );
