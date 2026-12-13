@@ -18,13 +18,14 @@ describe('AlertDeliveryQueueService', () => {
     tradingDay: '2026-11-24',
   };
 
-  let mockQueue: { add: jest.Mock; close: jest.Mock };
+  let mockQueue: { add: jest.Mock; close: jest.Mock; getJob: jest.Mock };
   let service: AlertDeliveryQueueService;
 
   beforeEach(() => {
     mockQueue = {
       add: jest.fn().mockResolvedValue(undefined),
       close: jest.fn().mockResolvedValue(undefined),
+      getJob: jest.fn().mockResolvedValue(undefined),
     };
     (Queue as unknown as jest.Mock).mockImplementation(() => mockQueue);
     service = new AlertDeliveryQueueService(
@@ -86,5 +87,37 @@ describe('AlertDeliveryQueueService', () => {
         jobId: alertDeliveryChannelRetryJobId(expectedPayload, 1),
       }),
     );
+  });
+
+  it('P0-8: removes terminal (completed/failed) jobs before re-enqueuing sweep/retry, while leaving active jobs intact', async () => {
+    const completedJob = {
+      isCompleted: jest.fn().mockResolvedValue(true),
+      isFailed: jest.fn().mockResolvedValue(false),
+      remove: jest.fn().mockResolvedValue(undefined),
+    };
+    mockQueue.getJob.mockResolvedValueOnce(completedJob);
+
+    await service.enqueueSweepFanout(group, [102], 7);
+    expect(completedJob.remove).toHaveBeenCalledTimes(1);
+    expect(mockQueue.add).toHaveBeenCalledWith(
+      STRATEGY_ALERT_DELIVERY_FANOUT_JOB,
+      expect.objectContaining({ alertEventIds: [102] }),
+      expect.objectContaining({
+        jobId: alertDeliverySweepFanoutJobId(
+          { contractVersion: 2, group, alertEventIds: [102] },
+          7,
+        ),
+      }),
+    );
+
+    const activeJob = {
+      isCompleted: jest.fn().mockResolvedValue(false),
+      isFailed: jest.fn().mockResolvedValue(false),
+      remove: jest.fn().mockResolvedValue(undefined),
+    };
+    mockQueue.getJob.mockResolvedValueOnce(activeJob);
+
+    await service.enqueueChannelRetry(group, [102], 'feishu', 1);
+    expect(activeJob.remove).not.toHaveBeenCalled();
   });
 });

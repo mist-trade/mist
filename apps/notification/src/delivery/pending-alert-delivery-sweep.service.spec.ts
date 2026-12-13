@@ -91,6 +91,7 @@ describe('PendingAlertDeliverySweepService', () => {
         tradingDay: '2026-08-12',
       },
       [1, 2],
+      expect.any(Number),
     );
     expect(queue.enqueueFanout).not.toHaveBeenCalled();
     expect(service.getRecoveredTotal()).toBe(2);
@@ -122,6 +123,7 @@ describe('PendingAlertDeliverySweepService', () => {
         tradingDay: '2026-08-12',
       },
       [strandedId],
+      expect.any(Number),
     );
   });
 
@@ -211,5 +213,35 @@ describe('PendingAlertDeliverySweepService', () => {
     expect(qb.andWhere).toHaveBeenCalledWith('e.createdAt <= :cutoff', {
       cutoff: new Date(fixedNow.getTime() - PENDING_SWEEP_STALENESS_MS),
     });
+  });
+
+  it('P0-8: increments sweepSlot across consecutive sweep intervals so Pass 2 never deadlocks on Pass 1 jobId', async () => {
+    let nowMs = Date.parse('2026-10-15T02:10:00.000Z');
+    const stale = new Date(nowMs - PENDING_SWEEP_STALENESS_MS - 1_000);
+    const qb = createQueryBuilder([pendingEvent(102, stale, 5)]);
+    const alertEvents = {
+      createQueryBuilder: jest.fn().mockReturnValue(qb),
+    };
+    const signals = {
+      find: jest.fn().mockResolvedValue([signal(5)]),
+    };
+    const queue = {
+      enqueueSweepFanout: jest.fn().mockResolvedValue(undefined),
+    };
+    const service = new PendingAlertDeliverySweepService(
+      alertEvents as never,
+      signals as never,
+      queue as never,
+      { now: () => new Date(nowMs) },
+    );
+
+    await service.sweep();
+    nowMs += PENDING_SWEEP_INTERVAL_MS;
+    await service.sweep();
+
+    expect(queue.enqueueSweepFanout).toHaveBeenCalledTimes(2);
+    const slot1 = queue.enqueueSweepFanout.mock.calls[0][2] as number;
+    const slot2 = queue.enqueueSweepFanout.mock.calls[1][2] as number;
+    expect(slot2).toBe(slot1 + 1);
   });
 });

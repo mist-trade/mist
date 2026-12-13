@@ -71,15 +71,18 @@ export class AlertDeliveryQueueService implements OnModuleDestroy {
   async enqueueSweepFanout(
     group: AlertDeliveryGroupDescriptor,
     alertEventIds: readonly number[],
+    sweepSlot?: number,
   ): Promise<void> {
     const accepted = decodeAlertDeliveryFanoutJobV2({
       contractVersion: 2,
       group,
       alertEventIds,
     });
+    const jobId = alertDeliverySweepFanoutJobId(accepted, sweepSlot);
+    await this.removeTerminalJobIfPresent(jobId);
     await this.queue.add(STRATEGY_ALERT_DELIVERY_FANOUT_JOB, accepted, {
       ...STRATEGY_ALERT_DELIVERY_FANOUT_JOB_OPTIONS,
-      jobId: alertDeliverySweepFanoutJobId(accepted),
+      jobId,
     });
   }
 
@@ -112,6 +115,7 @@ export class AlertDeliveryQueueService implements OnModuleDestroy {
     alertEventIds: readonly number[],
     channel: AlertDeliveryChannel,
     retryGeneration: number,
+    sweepSlot?: number,
   ): Promise<void> {
     const accepted = decodeAlertDeliveryChannelJobV2({
       contractVersion: 2,
@@ -119,10 +123,37 @@ export class AlertDeliveryQueueService implements OnModuleDestroy {
       channel,
       alertEventIds,
     });
+    const jobId = alertDeliveryChannelRetryJobId(
+      accepted,
+      retryGeneration,
+      sweepSlot,
+    );
+    await this.removeTerminalJobIfPresent(jobId);
     await this.queue.add(STRATEGY_ALERT_DELIVERY_CHANNEL_JOB, accepted, {
       ...STRATEGY_ALERT_DELIVERY_CHANNEL_JOB_OPTIONS,
-      jobId: alertDeliveryChannelRetryJobId(accepted, retryGeneration),
+      jobId,
     });
+  }
+
+  private async removeTerminalJobIfPresent(jobId: string): Promise<void> {
+    if (typeof this.queue.getJob !== 'function') {
+      return;
+    }
+    const existing = await this.queue.getJob(jobId);
+    if (!existing) {
+      return;
+    }
+    const [completed, failed] = await Promise.all([
+      typeof existing.isCompleted === 'function'
+        ? existing.isCompleted()
+        : Promise.resolve(false),
+      typeof existing.isFailed === 'function'
+        ? existing.isFailed()
+        : Promise.resolve(false),
+    ]);
+    if (completed || failed) {
+      await existing.remove?.();
+    }
   }
 
   /**

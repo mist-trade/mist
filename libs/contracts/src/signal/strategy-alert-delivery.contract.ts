@@ -220,35 +220,46 @@ export function decodeAlertDeliveryChannelJobV2(
   });
 }
 
+function alertEventIdsFingerprint(alertEventIds: readonly number[]): string {
+  const sortedIds = [...alertEventIds].sort((left, right) => left - right);
+  return createHash(SWEEP_FANOUT_DIGEST_ALGORITHM)
+    .update(sortedIds.join(','))
+    .digest('hex')
+    .slice(0, SWEEP_FANOUT_DIGEST_HEX_LENGTH);
+}
+
 export function alertDeliveryFanoutJobId(
   job: AlertDeliveryFanoutJobV2,
 ): string {
   const accepted = decodeAlertDeliveryFanoutJobV2(job);
   return `deliver-fanout-v2-${accepted.group.securityId}-${Date.parse(
     accepted.group.effectiveTime,
-  )}`;
+  )}-${alertEventIdsFingerprint(accepted.alertEventIds)}`;
 }
 
 /**
- * Sweep recovery fanout jobId: scoped by (securityId, effectiveTime) AND a
- * deterministic digest of sorted alertEventIds so it never collides with
- * completed primary fanout jobs while still collapsing identical unrecovered
- * batches across consecutive sweep intervals.
+ * Sweep recovery fanout jobId: scoped by (securityId, effectiveTime), optional
+ * sweepSlot (so consecutive sweep passes never deadlock against a 24h completed
+ * or 7d failed job while same-pass duplicates still collapse), and a
+ * deterministic digest of sorted alertEventIds.
  */
 export function alertDeliverySweepFanoutJobId(
   job: AlertDeliveryFanoutJobV2,
+  sweepSlot?: number,
 ): string {
   const accepted = decodeAlertDeliveryFanoutJobV2(job);
-  const sortedIds = [...accepted.alertEventIds].sort(
-    (left, right) => left - right,
-  );
-  const fingerprint = createHash(SWEEP_FANOUT_DIGEST_ALGORITHM)
-    .update(sortedIds.join(','))
-    .digest('hex')
-    .slice(0, SWEEP_FANOUT_DIGEST_HEX_LENGTH);
+  if (
+    sweepSlot !== undefined &&
+    (!Number.isSafeInteger(sweepSlot) || sweepSlot < 0)
+  ) {
+    throw new TypeError(
+      'deliver.fanout sweepSlot must be a non-negative safe integer',
+    );
+  }
+  const slotSegment = sweepSlot !== undefined ? `-s${sweepSlot}` : '';
   return `deliver-fanout-sweep-v2-${accepted.group.securityId}-${Date.parse(
     accepted.group.effectiveTime,
-  )}-${fingerprint}`;
+  )}${slotSegment}-${alertEventIdsFingerprint(accepted.alertEventIds)}`;
 }
 
 export function alertDeliveryChannelJobId(
@@ -257,19 +268,21 @@ export function alertDeliveryChannelJobId(
   const accepted = decodeAlertDeliveryChannelJobV2(job);
   return `deliver-channel-v2-${accepted.group.securityId}-${Date.parse(
     accepted.group.effectiveTime,
-  )}-${accepted.channel}`;
+  )}-${accepted.channel}-${alertEventIdsFingerprint(accepted.alertEventIds)}`;
 }
 
 /**
  * Deterministic compensation/retry deliver.channel jobId: scoped by
- * (securityId, effectiveTime, channel, retryGeneration, sorted alertEventIds digest)
- * so concurrent duplicate fanouts at the same attempt generation collapse into one
- * in-flight job while sweep compensation after a failed or crashed attempt can
- * re-enqueue without colliding with the failed primary jobId.
+ * (securityId, effectiveTime, channel, retryGeneration, optional sweepSlot,
+ * sorted alertEventIds digest) so concurrent duplicate fanouts at the same
+ * attempt generation collapse into one in-flight job while sweep compensation
+ * after a failed or crashed attempt can re-enqueue without colliding with a
+ * prior primary or earlier-slot jobId.
  */
 export function alertDeliveryChannelRetryJobId(
   job: AlertDeliveryChannelJobV2,
   retryGeneration: number,
+  sweepSlot?: number,
 ): string {
   const accepted = decodeAlertDeliveryChannelJobV2(job);
   if (!Number.isSafeInteger(retryGeneration) || retryGeneration < 0) {
@@ -277,14 +290,18 @@ export function alertDeliveryChannelRetryJobId(
       'deliver.channel retryGeneration must be a non-negative safe integer',
     );
   }
-  const sortedIds = [...accepted.alertEventIds].sort(
-    (left, right) => left - right,
-  );
-  const fingerprint = createHash(SWEEP_FANOUT_DIGEST_ALGORITHM)
-    .update(sortedIds.join(','))
-    .digest('hex')
-    .slice(0, SWEEP_FANOUT_DIGEST_HEX_LENGTH);
+  if (
+    sweepSlot !== undefined &&
+    (!Number.isSafeInteger(sweepSlot) || sweepSlot < 0)
+  ) {
+    throw new TypeError(
+      'deliver.channel sweepSlot must be a non-negative safe integer',
+    );
+  }
+  const slotSegment = sweepSlot !== undefined ? `-s${sweepSlot}` : '';
   return `${CHANNEL_RETRY_JOB_ID_PREFIX}-${accepted.group.securityId}-${Date.parse(
     accepted.group.effectiveTime,
-  )}-${accepted.channel}-r${retryGeneration}-${fingerprint}`;
+  )}-${accepted.channel}-r${retryGeneration}${slotSegment}-${alertEventIdsFingerprint(
+    accepted.alertEventIds,
+  )}`;
 }

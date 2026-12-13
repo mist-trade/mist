@@ -36,6 +36,7 @@ import { AlertFanoutService } from './alert-fanout.service';
 import type { NotificationClock } from './notification-clock';
 import { NotificationDeliveryCounters } from './notification-delivery-counters';
 import {
+  PENDING_SWEEP_INTERVAL_MS,
   PENDING_SWEEP_STALENESS_MS,
   PendingAlertDeliverySweepService,
 } from './pending-alert-delivery-sweep.service';
@@ -339,13 +340,14 @@ function createNotificationBench(initialNowIso: string) {
     enqueueSweepFanout: async (
       group: AlertDeliveryGroupDescriptor,
       alertEventIds: readonly number[],
+      sweepSlot?: number,
     ) => {
       const job: AlertDeliveryFanoutJobV2 = {
         contractVersion: 2,
         group,
         alertEventIds: [...alertEventIds],
       };
-      const jobId = alertDeliverySweepFanoutJobId(job);
+      const jobId = alertDeliverySweepFanoutJobId(job, sweepSlot);
       if (seenJobIds.has(jobId)) return;
       seenJobIds.add(jobId);
       pendingFanoutJobs.push(job);
@@ -752,5 +754,79 @@ describe('Restart & PendingAlertDeliverySweepService Zero-Duplicate Delivery Str
     expect(bench.httpCalls.filter((c) => c.channel === 'bark')).toHaveLength(2);
     // Still strictly 1 virtual fill (RISK_EXIT wrote 0)
     expect(bench.virtualFills).toHaveLength(1);
+  });
+
+  it('P0-8: delivers same-day 15:00 signal after 09:30 fill sharing identical (securityId, effectiveTime) and recovers stranded batch via Sweep Pass 1 & 2 without jobId deadlock', async () => {
+    const bench = createNotificationBench('2026-08-04T07:00:01.000Z');
+    const sharedEffectiveTime = '2026-08-04T07:00:00.000Z'; // 15:00:00+08:00
+    const group: AlertDeliveryGroupDescriptor = {
+      securityId: 101,
+      effectiveTime: sharedEffectiveTime,
+      tradingDay: '2026-08-04',
+    };
+
+    // 1. 09:30 next_bar_open fill (event 101) completes primary delivery -> primary jobIds remain in BullMQ completed set
+    const fillPayload = {
+      ...makeBuyFillPayload(),
+      effectiveTime: sharedEffectiveTime,
+    };
+    bench.seedPortfolioEvent({
+      eventId: 101,
+      signalId: 101,
+      payload: fillPayload,
+    });
+    bench.setFeishuHttpStatus(200);
+    bench.setBarkHttpStatus(200);
+    await bench.queue.enqueueFanout(group, [101]);
+    await bench.drainQueuedJobs(false);
+
+    expect(bench.alertEvents[0].status).toBe(StrategyAlertStatus.DELIVERED);
+    expect(bench.httpCalls).toHaveLength(2);
+
+    // 2. Same-day 15:00 new signal (event 102) shares same (securityId, effectiveTime) -> MUST NOT collide with 101
+    const exitPayload = {
+      ...makeRiskExitPayload(),
+      effectiveTime: sharedEffectiveTime,
+      tradingDay: '2026-08-04',
+    };
+    bench.seedPortfolioEvent({
+      eventId: 102,
+      signalId: 102,
+      payload: exitPayload,
+    });
+    await bench.queue.enqueueFanout(group, [102]);
+    await bench.drainQueuedJobs(false);
+
+    expect(bench.alertEvents[1].status).toBe(StrategyAlertStatus.DELIVERED);
+    expect(bench.httpCalls).toHaveLength(4);
+
+    // 3. Stranded event 103 (same securityId + effectiveTime) recovers in Sweep Pass 1 -> creates PENDING rows & dispatches channel without colliding with 101/102
+    bench.seedPortfolioEvent({
+      eventId: 103,
+      signalId: 103,
+      payload: exitPayload,
+    });
+    // Simulate Bark returning 503 during Sweep Pass 1 so event 103 remains PENDING for Pass 2
+    bench.setBarkHttpStatus(503);
+    bench.advanceClockMs(PENDING_SWEEP_STALENESS_MS + 10_000);
+    await bench.sweepService.sweep();
+    await bench.drainQueuedJobs(true);
+
+    expect(bench.alertEvents[2].status).toBe(StrategyAlertStatus.PENDING);
+    expect(
+      bench.deliveries.find(
+        (d) =>
+          d.strategyAlertEventId === 103 &&
+          d.channel === NotificationChannel.FEISHU,
+      )?.status,
+    ).toBe(StrategyAlertDeliveryStatus.SENT);
+
+    // 4. Sweep Pass 2 (1 minute later) uses a new sweepSlot and recovers Bark without colliding with Pass 1
+    bench.setBarkHttpStatus(200);
+    bench.advanceClockMs(PENDING_SWEEP_INTERVAL_MS);
+    await bench.sweepService.sweep();
+    await bench.drainQueuedJobs(false);
+
+    expect(bench.alertEvents[2].status).toBe(StrategyAlertStatus.DELIVERED);
   });
 });

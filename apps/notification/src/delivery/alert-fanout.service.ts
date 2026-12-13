@@ -229,7 +229,7 @@ export class AlertFanoutService {
         ? job.alertEventIds
         : nonTerminalEvents.map((event) => event.id);
 
-    const isCompensationOrRetry = missingPayloads.length === 0;
+    const isCompensationOrRetry = missingPayloads.length === 0 || hadUniqueRace;
     if (
       isCompensationOrRetry &&
       typeof this.queue.enqueueChannelRetry === 'function'

@@ -241,8 +241,11 @@ export class PendingAlertDeliverySweepService {
       recovered += 1;
     }
 
+    const sweepSlot = Math.floor(
+      this.clock.now().getTime() / PENDING_SWEEP_INTERVAL_MS,
+    );
     for (const { descriptor, ids } of groups.values()) {
-      await this.queue.enqueueSweepFanout(descriptor, ids);
+      await this.queue.enqueueSweepFanout(descriptor, ids, sweepSlot);
       this.logger.log(
         `sweep re-enqueued group fanout securityId=${descriptor.securityId} ` +
           `effectiveTime=${descriptor.effectiveTime} events=[${ids.join(',')}]`,
