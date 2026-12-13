@@ -243,4 +243,45 @@ describe('TimezoneService', () => {
       expect(mockAxios.get).toHaveBeenCalledTimes(2);
     });
   });
+
+  describe('P0-1: UTC epoch Date & Asia/Shanghai boundary consistency', () => {
+    it('getCurrentBeijingTime returns canonical UTC epoch Date without +8h shift', () => {
+      const before = Date.now();
+      const now = service.getCurrentBeijingTime();
+      const after = Date.now();
+      expect(now.getTime()).toBeGreaterThanOrEqual(before);
+      expect(now.getTime()).toBeLessThanOrEqual(after);
+    });
+
+    it('formatDate, formatTradingDay, and isTradingDay resolve Beijing 16:30 and 23:30 accurately under TZ=UTC', async () => {
+      mockAxios.get.mockResolvedValue(mockAxiosResponse);
+      // 2024-01-08 16:30:00 +08:00 === 2024-01-08T08:30:00.000Z
+      const bj1630 = new Date('2024-01-08T08:30:00.000Z');
+      // 2024-01-08 23:30:00 +08:00 === 2024-01-08T15:30:00.000Z
+      const bj2330 = new Date('2024-01-08T15:30:00.000Z');
+
+      expect(service.formatDate(bj1630)).toBe('2024-01-08');
+      expect(service.formatTradingDay(bj1630)).toBe('20240108');
+      expect(await service.isTradingDay(bj1630)).toBe(true);
+
+      expect(service.formatDate(bj2330)).toBe('2024-01-08');
+      expect(service.formatTradingDay(bj2330)).toBe('20240108');
+      expect(await service.isTradingDay(bj2330)).toBe(true);
+    });
+
+    it('isTradingDay weekend fallback uses Asia/Shanghai day for Beijing Saturday 23:30 (15:30Z)', async () => {
+      mockAxios.get.mockRejectedValue(new AxiosError('network error'));
+      // 2024-01-13 (Saturday) 23:30:00 +08:00 === 2024-01-13T15:30:00.000Z
+      const bjSat2330 = new Date('2024-01-13T15:30:00.000Z');
+      expect(await service.isTradingDay(bjSat2330)).toBe(false);
+
+      // 2024-01-14 (Sunday) 23:30:00 +08:00 === 2024-01-14T15:30:00.000Z
+      const bjSun2330 = new Date('2024-01-14T15:30:00.000Z');
+      expect(await service.isTradingDay(bjSun2330)).toBe(false);
+
+      // 2024-01-12 (Friday) 16:30:00 +08:00 === 2024-01-12T08:30:00.000Z
+      const bjFri1630 = new Date('2024-01-12T08:30:00.000Z');
+      expect(await service.isTradingDay(bjFri1630)).toBe(true);
+    });
+  });
 });

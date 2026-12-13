@@ -1064,4 +1064,145 @@ describe('RealtimeMarketDataProductService', () => {
       ]);
     });
   });
+
+  describe('P0-2, P0-3, P0-5: MULTI/EXEC guard, trading-day scan guard, and exact isAlreadySealed', () => {
+    it('P0-2: registerDueIfFirst rejects when MULTI/EXEC returns per-command Error and seal failure does not publish sealed trigger', async () => {
+      const harness = makeRedisHarness();
+      harness.chain.exec.mockResolvedValue([
+        [null, 1],
+        [new Error('OOM command not allowed'), null],
+      ]);
+      const aggregator = new OpenCandleAggregator();
+      const finalizer = {
+        seal: jest.fn().mockResolvedValue(false),
+        discardDue: jest.fn().mockResolvedValue(false),
+      } as any;
+      const handoff = {
+        publish: jest.fn().mockResolvedValue(undefined),
+      } as any;
+      const t0 = Date.parse('2026-07-28T01:30:00.000Z');
+      let clockMs = t0 + 10_000;
+      const service = new RealtimeMarketDataProductService(
+        makeConfig('shadow'),
+        { now: () => clockMs } as any,
+        harness.redis,
+        aggregator,
+        finalizer,
+        emptyAllowlist,
+        handoff,
+      );
+
+      service.handleSnapshot(makeSnapshot({ eventTime: sh(9, 30, 5) }));
+      await (
+        service as unknown as { queue: { drain: () => Promise<void> } }
+      ).queue.drain();
+
+      expect(
+        (service as unknown as { dueRegistrationFailureCount: number })
+          .dueRegistrationFailureCount,
+      ).toBe(1);
+
+      // Simulate due scan with candidate in memory and seal returning false (OOM)
+      harness.client.zrangebyscore.mockResolvedValue([`1:tdx:${t0}`]);
+      clockMs = t0 + 70_000;
+      await scanAndDrain(service);
+
+      expect(finalizer.seal).toHaveBeenCalledTimes(1);
+      expect(handoff.publish).not.toHaveBeenCalled();
+    });
+
+    it('P0-3: scanDue is silent on weekends and statutory holidays without Redis writes or BullMQ dispatches', async () => {
+      const harness = makeRedisHarness();
+      const allowlist = {
+        list: jest.fn((source: DataSource) =>
+          source === DataSource.TDX
+            ? [{ securityId: 1, formatCode: '600030.SH' }]
+            : [],
+        ),
+      } as any;
+      const handoff = {
+        publish: jest.fn().mockResolvedValue(undefined),
+      } as any;
+      const timezoneService = {
+        isTradingDay: jest.fn().mockResolvedValue(false),
+      } as any;
+
+      // Saturday 10:00 Asia/Shanghai (2026-08-01 02:00Z)
+      let clockMs = Date.parse('2026-08-01T02:00:00.000Z');
+      const service = new RealtimeMarketDataProductService(
+        makeConfig('on'),
+        { now: () => clockMs } as any,
+        harness.redis,
+        new OpenCandleAggregator(),
+        { seal: jest.fn(), discardDue: jest.fn() } as any,
+        allowlist,
+        handoff,
+        undefined,
+        timezoneService,
+      );
+
+      await scanAndDrain(service);
+      expect(timezoneService.isTradingDay).not.toHaveBeenCalled();
+      expect(harness.client.multi).not.toHaveBeenCalled();
+      expect(harness.client.zrangebyscore).not.toHaveBeenCalled();
+      expect(handoff.publish).not.toHaveBeenCalled();
+
+      // Sunday 10:00 Asia/Shanghai (2026-08-02 02:00Z)
+      clockMs = Date.parse('2026-08-02T02:00:00.000Z');
+      await scanAndDrain(service);
+      expect(timezoneService.isTradingDay).not.toHaveBeenCalled();
+      expect(harness.client.multi).not.toHaveBeenCalled();
+      expect(harness.client.zrangebyscore).not.toHaveBeenCalled();
+
+      // Statutory holiday weekday 10:00 Asia/Shanghai (2026-10-01 Thursday)
+      clockMs = Date.parse('2026-10-01T02:00:00.000Z');
+      await scanAndDrain(service);
+      clockMs += 1_000;
+      await scanAndDrain(service);
+      expect(timezoneService.isTradingDay).toHaveBeenCalledTimes(1);
+      expect(harness.client.multi).not.toHaveBeenCalled();
+      expect(harness.client.zrangebyscore).not.toHaveBeenCalled();
+      expect(handoff.publish).not.toHaveBeenCalled();
+    });
+
+    it('P0-5: does not swallow due bucket T when T+1 already updated sealedThroughBucket if T is not in closedK', async () => {
+      const harness = makeRedisHarness();
+      const t0 = Date.parse('2026-07-28T01:30:00.000Z');
+      const t1 = t0 + 60_000;
+      const memberT0 = `1:tdx:${t0}`;
+      harness.client.zrangebyscore.mockResolvedValue([memberT0]);
+      (harness.client as any).hexists = jest.fn().mockResolvedValue(0);
+      harness.client.hgetall.mockImplementation((key: string) =>
+        key.includes(':manifest')
+          ? Promise.resolve({})
+          : Promise.resolve({ sealedThroughBucket: String(t1) }),
+      );
+      const finalizer = {
+        seal: jest.fn(),
+        discardDue: jest.fn().mockResolvedValue(true),
+      } as any;
+      const service = new RealtimeMarketDataProductService(
+        makeConfig('shadow'),
+        { now: () => t0 + 70_000 } as any,
+        harness.redis,
+        new OpenCandleAggregator(),
+        finalizer,
+        emptyAllowlist,
+      );
+
+      await scanAndDrain(service);
+
+      expect((harness.client as any).hexists).toHaveBeenCalledWith(
+        expect.stringContaining(':candle:1m:closed'),
+        String(t0),
+      );
+      expect(harness.client.zrem).not.toHaveBeenCalled();
+      expect(finalizer.discardDue).toHaveBeenCalledWith(
+        harness.client,
+        expect.objectContaining({ bucketStartMs: t0 }),
+        'backend_restart_open_state_lost',
+        t0 + 70_000,
+      );
+    });
+  });
 });

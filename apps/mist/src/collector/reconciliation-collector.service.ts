@@ -15,7 +15,11 @@ import {
   RealtimeSubscriptionAssignment,
   Security,
 } from '@app/shared-data';
-import { TimezoneService } from '@app/timezone';
+import {
+  ASIA_SHANGHAI_TIMEZONE,
+  getShanghaiHourAndMinute,
+  TimezoneService,
+} from '@app/timezone';
 import { BaseKInput, saveBaseK } from '../sources/k-save.helper';
 import { normalizePushBarQuantities } from '../sources/k-quantity-normalization';
 import { PushBarsDto } from './dto/reconciliation.dto';
@@ -25,6 +29,7 @@ import {
 } from './helpers/kline-verification.validator';
 import { SyncCheckpointManager } from './helpers/sync-checkpoint.manager';
 import { addDays, subDays } from 'date-fns';
+import { toZonedTime } from 'date-fns-tz';
 
 export interface SyncManifestItem {
   securityId: number;
@@ -90,10 +95,8 @@ export class ReconciliationCollectorService {
 
     let targetDate: Date;
     // 当日收盘后（>= 15:00）且为交易日，以当日为最新闭合日；否则取前一交易日
-    if (
-      isTradingDay &&
-      (now.getHours() > 15 || (now.getHours() === 15 && now.getMinutes() >= 0))
-    ) {
+    const { hour } = getShanghaiHourAndMinute(now);
+    if (isTradingDay && hour >= 15) {
       targetDate = now;
     } else {
       const prevTradingDay =
@@ -153,11 +156,12 @@ export class ReconciliationCollectorService {
 
     // 3. 周期定义（方案 A：收敛为 DAY, 5m, 30m，排除 1m）
     const periods = ['1d', '5m', '30m'];
-    if (targetDate.getDay() === 5) {
+    const zonedTarget = toZonedTime(targetDate, ASIA_SHANGHAI_TIMEZONE);
+    if (zonedTarget.getDay() === 5) {
       periods.push('1w');
     }
-    const tomorrow = addDays(targetDate, 1);
-    if (tomorrow.getMonth() !== targetDate.getMonth()) {
+    const tomorrow = addDays(zonedTarget, 1);
+    if (tomorrow.getMonth() !== zonedTarget.getMonth()) {
       periods.push('1M');
     }
 
@@ -368,7 +372,16 @@ export class ReconciliationCollectorService {
   }
 
   private resolvePeriod(p: string): Period {
-    const normalized = p.toLowerCase().trim();
+    const trimmed = p.trim();
+    if (trimmed === '1M') {
+      return Period.MONTH;
+    }
+    if (trimmed === '1m' || trimmed.toLowerCase() === '1min') {
+      throw new BadRequestException(
+        `Unsupported period '${p}': 1m historical collection is prohibited under Plan A`,
+      );
+    }
+    const normalized = trimmed.toLowerCase();
     if (normalized === '1d' || normalized === 'day' || normalized === 'd') {
       return Period.DAY;
     }
@@ -381,7 +394,7 @@ export class ReconciliationCollectorService {
     if (normalized === '1w' || normalized === 'week' || normalized === 'w') {
       return Period.WEEK;
     }
-    if (normalized === '1m' || normalized === 'month' || normalized === 'm') {
+    if (normalized === 'month' || normalized === 'm') {
       return Period.MONTH;
     }
     throw new BadRequestException(`Unsupported period: '${p}'`);

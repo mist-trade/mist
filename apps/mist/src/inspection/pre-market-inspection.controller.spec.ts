@@ -109,4 +109,20 @@ describe('PreMarketInspectionController scheduling', () => {
     expect(report.status).toBe('PASSED');
     expect(preMarketInspectionService.runDividendCheck).toHaveBeenCalled();
   });
+
+  it('P0-1: triggerDividendCheck passes real UTC epoch Date and resolves Beijing date at 23:30 under TZ=UTC', async () => {
+    const { TimezoneService } = await import('@app/timezone');
+    const realTz = new TimezoneService();
+    const bj2330 = new Date('2026-08-25T15:30:00.000Z'); // 23:30:00+08:00
+    jest.spyOn(realTz, 'getCurrentBeijingTime').mockReturnValue(bj2330);
+    const { controller, preMarketInspectionService } = createHarness(bj2330);
+    (controller as any).timezoneService = realTz;
+
+    await controller.triggerDividendCheck();
+
+    expect(preMarketInspectionService.runDividendCheck).toHaveBeenCalledWith(
+      bj2330,
+    );
+    expect(realTz.formatDate(bj2330)).toBe('2026-08-25');
+  });
 });

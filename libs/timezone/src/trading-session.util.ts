@@ -49,19 +49,23 @@ export function isIntradayAddWindow(now: Date): boolean {
 }
 
 /**
- * Format a Date or timestamp into Beijing trading day string (YYYYMMDD).
+ * True when `dateOrTimestamp` falls on Saturday or Sunday in Asia/Shanghai.
  */
-export function formatTradingDayString(dateOrTimestamp: Date | number): string {
+export function isShanghaiWeekend(dateOrTimestamp: Date | number): boolean {
   const date =
     typeof dateOrTimestamp === 'number'
       ? new Date(dateOrTimestamp)
       : dateOrTimestamp;
-  const zoned = toZonedTime(date, TIME_ZONE);
-  return [
-    zoned.getFullYear().toString().padStart(4, '0'),
-    (zoned.getMonth() + 1).toString().padStart(2, '0'),
-    zoned.getDate().toString().padStart(2, '0'),
-  ].join('');
+  const day = toZonedTime(date, TIME_ZONE).getDay();
+  return day === 0 || day === 6;
+}
+
+/**
+ * Format a Date or timestamp into Beijing trading day string (YYYYMMDD).
+ */
+export function formatTradingDayString(dateOrTimestamp: Date | number): string {
+  const { year, month, day } = formatShanghaiDateTimeParts(dateOrTimestamp);
+  return `${year}${month}${day}`;
 }
 
 /**

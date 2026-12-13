@@ -58,6 +58,31 @@ export interface CandleFinalizerDiagnostics {
  * (future due-scanner / product service) supplies the Redis client and the
  * current time; this class is pure I/O orchestration with no own state.
  */
+/**
+ * Inspect ioredis `multi.exec()` results for any per-command error.
+ *
+ * ioredis resolves (does not reject) when individual commands inside a
+ * MULTI/EXEC block fail (e.g. Redis OOM, MISCONF, READONLY). Returns the
+ * first `[index, Error]` failure, or `null` if all commands succeeded or
+ * `results` itself is `null`.
+ */
+export function findMultiExecError(
+  results: Array<[Error | null, unknown]> | null,
+): { index: number; error: Error } | null {
+  if (results === null) {
+    return null;
+  }
+  for (let i = 0; i < results.length; i++) {
+    const entry = results[i];
+    if (Array.isArray(entry) && entry[0] != null) {
+      const err =
+        entry[0] instanceof Error ? entry[0] : new Error(String(entry[0]));
+      return { index: i, error: err };
+    }
+  }
+  return null;
+}
+
 @Injectable()
 export class CandleFinalizer {
   private readonly logger = new Logger(CandleFinalizer.name);
@@ -197,6 +222,14 @@ export class CandleFinalizer {
         );
         return false;
       }
+      const cmdError = findMultiExecError(results);
+      if (cmdError) {
+        this.recordFinalizationFailure(false);
+        this.logger.error(
+          `Candle seal command[${cmdError.index}] failed for ${candle.providerSymbol} bucket ${candle.bucketStartMs}: ${toErrorMessage(cmdError.error)}`,
+        );
+        return false;
+      }
       if (candle.validity === 'valid') {
         this.sealedTotal++;
       } else if (candle.invalidReason) {
@@ -276,6 +309,8 @@ export class CandleFinalizer {
       outcome: 'discarded',
       invalidReason: reason,
     });
+    multi.hdel(wmK, 'closingCumulativeVolume');
+    multi.hdel(wmK, 'closingCumulativeAmount');
     multi.zrem(dueK_, member);
     multi.hset(manifestK, manifest);
     multi.expire(wmK, ttlSeconds);
@@ -283,13 +318,24 @@ export class CandleFinalizer {
     multi.expire(dueK_, ttlSeconds);
 
     try {
-      const committed = (await multi.exec()) !== null;
-      if (committed) {
-        this.recordDiscard(decoded.source, decoded.securityId, reason);
-      } else {
+      const results = await multi.exec();
+      if (results === null) {
         this.recordFinalizationFailure(false);
+        this.logger.error(
+          `discardDue transaction discarded for securityId=${decoded.securityId} source=${decoded.source} bucket ${decoded.bucketStartMs}`,
+        );
+        return false;
       }
-      return committed;
+      const cmdError = findMultiExecError(results);
+      if (cmdError) {
+        this.recordFinalizationFailure(false);
+        this.logger.error(
+          `discardDue command[${cmdError.index}] failed for securityId=${decoded.securityId} source=${decoded.source} bucket ${decoded.bucketStartMs}: ${toErrorMessage(cmdError.error)}`,
+        );
+        return false;
+      }
+      this.recordDiscard(decoded.source, decoded.securityId, reason);
+      return true;
     } catch (error) {
       this.recordFinalizationFailure(false);
       this.logger.error(

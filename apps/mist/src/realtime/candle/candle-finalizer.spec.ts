@@ -409,4 +409,73 @@ describe('CandleFinalizer', () => {
     );
     expect(hdelInvalidReason).toBeDefined();
   });
+
+  it('P0-2: seal() returns false and increments failure total when MULTI/EXEC returns per-command Error (e.g. Redis OOM)', async () => {
+    const fake = makeFakeRedis();
+    fake.chain.exec.mockResolvedValue([
+      [null, 1],
+      [new Error('OOM command not allowed when used memory > maxmemory'), null],
+    ]);
+    fake.multi.mockReturnValue(fake.chain);
+
+    const finalizer = new CandleFinalizer();
+    const candle = makeSealed();
+    const ok = await finalizer.seal(fake as any, candle, candle.bucketEndMs);
+
+    expect(ok).toBe(false);
+    expect(finalizer.diagnostics()).toMatchObject({
+      sealedTotal: 0,
+      finalizationFailureTotal: 1,
+    });
+  });
+
+  it('P0-2: discardDue() returns false and increments failure total when MULTI/EXEC returns per-command Error', async () => {
+    const fake = makeFakeRedis();
+    fake.chain.exec.mockResolvedValue([
+      [null, 1],
+      [new Error('MISCONF Redis is configured to save RDB snapshots'), null],
+    ]);
+    fake.multi.mockReturnValue(fake.chain);
+
+    const finalizer = new CandleFinalizer();
+    const bucketStartMs = Date.parse('2026-07-28T01:30:00.000Z');
+    const ok = await finalizer.discardDue(
+      fake as any,
+      { securityId: 1, source: 'tdx', bucketStartMs },
+      'no_snapshot',
+      bucketStartMs + 65_000,
+    );
+
+    expect(ok).toBe(false);
+    expect(finalizer.diagnostics()).toMatchObject({
+      discardTotals: [],
+      finalizationFailureTotal: 1,
+    });
+  });
+
+  it('P0-5: discardDue() HDELs stale closingCumulativeVolume and closingCumulativeAmount from watermark', async () => {
+    const fake = makeFakeRedis();
+    fake.chain.exec.mockResolvedValue([]);
+    fake.multi.mockReturnValue(fake.chain);
+
+    const finalizer = new CandleFinalizer();
+    const bucketStartMs = Date.parse('2026-07-28T01:30:00.000Z');
+    const ok = await finalizer.discardDue(
+      fake as any,
+      { securityId: 1, source: 'tdx', bucketStartMs },
+      'no_snapshot',
+      bucketStartMs + 65_000,
+    );
+
+    expect(ok).toBe(true);
+    const hdelFields = fake.commands
+      .filter(
+        (c) => c.cmd === 'hdel' && String(c.args[0]).includes(':watermark'),
+      )
+      .map((c) => c.args[1]);
+    expect(hdelFields).toEqual([
+      'closingCumulativeVolume',
+      'closingCumulativeAmount',
+    ]);
+  });
 });

@@ -46,7 +46,7 @@ export function resolveCandleBucket(eventTimeIso: string): CandleBucket | null {
 
   const zoned = toZonedTime(new Date(epochMs), TIME_ZONE);
 
-  const tradingDay = formatTradingDayString(zoned);
+  const tradingDay = formatTradingDayString(epochMs);
   const session = resolveSession(zoned);
   if (session === null) {
     return null;

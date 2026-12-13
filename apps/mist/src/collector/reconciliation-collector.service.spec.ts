@@ -1,6 +1,5 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { DataSource, Security, SecurityStatus } from '@app/shared-data';
-import { toZonedTime } from 'date-fns-tz';
 import { ReconciliationCollectorService } from './reconciliation-collector.service';
 import { KlineVerificationValidator } from './helpers/kline-verification.validator';
 
@@ -53,9 +52,7 @@ describe('ReconciliationCollectorService', () => {
     };
 
     mockTimezoneService = {
-      getCurrentBeijingTime: jest.fn(() =>
-        toZonedTime(new Date('2026-11-12T08:00:00Z'), 'Asia/Shanghai'),
-      ),
+      getCurrentBeijingTime: jest.fn(() => new Date('2026-11-12T08:00:00Z')),
       isTradingDay: jest.fn(async () => true),
       resolvePreviousTradingDay: jest.fn(
         async () => new Date('2026-11-11T15:00:00+08:00'),
@@ -332,6 +329,103 @@ describe('ReconciliationCollectorService', () => {
           ],
         }),
       ).rejects.toThrow('QMT_INVALID_FRACTIONAL_VOLUME');
+    });
+
+    it('P0-4: resolves 1M to Period.MONTH and strictly rejects 1m / 1min', async () => {
+      const { Period } = await import('@app/shared-data');
+      const kSave = await import('../sources/k-save.helper');
+      const saveBaseKSpy = jest.spyOn(kSave, 'saveBaseK');
+      const sec = { id: 6, code: '000001', status: 1 } as Security;
+      mockSecurityRepo.findOne.mockResolvedValue(sec);
+
+      const monthResult = await service.pushBars({
+        source: 'qmt',
+        symbol: '000001',
+        period: '1M',
+        bars: [
+          {
+            timestamp: 1700000000,
+            open: 3600,
+            high: 3620,
+            low: 3580,
+            close: 3606.49,
+            volume: 100,
+            amount: 1000,
+          },
+        ],
+      });
+      expect(monthResult.success).toBe(true);
+      expect(saveBaseKSpy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        sec,
+        DataSource.QMT,
+        Period.MONTH,
+      );
+      saveBaseKSpy.mockRestore();
+
+      await expect(
+        service.pushBars({
+          source: 'qmt',
+          symbol: '000001',
+          period: '1m',
+          bars: [
+            {
+              timestamp: 1700000000,
+              open: 3600,
+              high: 3620,
+              low: 3580,
+              close: 3606.49,
+              volume: 100,
+            },
+          ],
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.pushBars({
+          source: 'tdx',
+          symbol: '000001',
+          period: '1min',
+          bars: [
+            {
+              timestamp: 1700000000,
+              open: 3600,
+              high: 3620,
+              low: 3580,
+              close: 3606.49,
+              volume: 100,
+            },
+          ],
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
+  });
+
+  describe('P0-1: generateManifest under TZ=UTC at Beijing 16:30 / 23:30', () => {
+    it('outputs real UTC generatedAt and exact Shanghai targetTradingDay without +16h drift', async () => {
+      const { TimezoneService } = await import('@app/timezone');
+      const realTimezone = new TimezoneService();
+      const bj2330 = new Date('2026-11-12T15:30:00.000Z'); // Beijing 2026-11-12 23:30:00 (Thursday)
+      jest.spyOn(realTimezone, 'getCurrentBeijingTime').mockReturnValue(bj2330);
+      jest.spyOn(realTimezone, 'isTradingDay').mockResolvedValue(true);
+
+      const svc = new ReconciliationCollectorService(
+        mockEntityManager,
+        mockAssignmentRepo,
+        mockSecurityRepo,
+        mockSyncEventRepo,
+        realTimezone,
+        mockCheckpointManager,
+        validator,
+      );
+
+      mockAssignmentRepo.find.mockResolvedValue([]);
+      mockSecurityRepo.findOne.mockResolvedValue(null);
+
+      const manifest = await svc.generateManifest('tdx');
+      expect(manifest.generatedAt).toBe('2026-11-12T15:30:00.000Z');
+      expect(manifest.targetTradingDay).toBe('20261112');
     });
   });
 });

@@ -7,26 +7,22 @@ import {
 } from '@nestjs/common';
 import axios, { type AxiosInstance } from 'axios';
 import {
-  format,
   fromUnixTime,
   millisecondsToSeconds,
   parseISO,
   subDays,
 } from 'date-fns';
-import { toZonedTime } from 'date-fns-tz';
 import { ERROR_MESSAGES } from '@app/constants';
+import { BEIJING_DATE_REGEX } from './date-format.constants';
 import {
-  ASIA_SHANGHAI_TIMEZONE,
-  BEIJING_DATE_REGEX,
-} from './date-format.constants';
-import { formatTradingDayString } from './trading-session.util';
+  formatShanghaiDateString,
+  formatTradingDayString,
+  isShanghaiWeekend,
+} from './trading-session.util';
 
 const TRADING_DAY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_SZSE_TIMEOUT_MS = 10_000;
 const DEFAULT_LOOKBACK_DAYS = 10;
-const SATURDAY_DAY_INDEX = 6;
-const DATE_KEY_PATTERN = 'yyyy-MM-dd';
-const YEAR_MONTH_PATTERN = 'yyyy-MM';
 const SZSE_TRADING_FLAG = '1';
 const SZSE_MONTH_LIST_URL =
   'http://www.szse.cn/api/report/exchange/onepersistenthour/monthList';
@@ -126,22 +122,21 @@ export class TimezoneService {
   }
 
   /**
-   * Get current Beijing time.
+   * Get current canonical UTC epoch Date.
    *
-   * Converts the current system time (UTC) to Beijing timezone (Asia/Shanghai).
-   * Use this method instead of `new Date()` when you need the current time in Beijing timezone.
-   *
-   * @returns Current date/time in Beijing timezone
+   * All internal timestamps are passed as real UTC epoch `Date` instances;
+   * formatting and trading-day boundary methods explicitly interpret them
+   * in `Asia/Shanghai`.
    */
   getCurrentBeijingTime(): Date {
-    return toZonedTime(new Date(), ASIA_SHANGHAI_TIMEZONE);
+    return new Date();
   }
 
   /**
    * Format Date object to Beijing date string (YYYY-MM-DD).
    */
   formatDate(date: Date): string {
-    return format(date, DATE_KEY_PATTERN);
+    return formatShanghaiDateString(date);
   }
 
   /**
@@ -182,7 +177,7 @@ export class TimezoneService {
    * @returns Promise<boolean> - true if trading day, false otherwise
    */
   async isTradingDay(date: Date): Promise<boolean> {
-    const dateKey = format(date, DATE_KEY_PATTERN);
+    const dateKey = formatShanghaiDateString(date);
 
     // Check cache first
     const cached = this.getCachedTradingDay(dateKey);
@@ -190,7 +185,7 @@ export class TimezoneService {
       return cached;
     }
 
-    const yearMonth = format(date, YEAR_MONTH_PATTERN);
+    const yearMonth = dateKey.slice(0, 7);
 
     try {
       let monthPromise = this.inFlightMonthQueries.get(yearMonth);
@@ -274,11 +269,10 @@ export class TimezoneService {
   }
 
   /**
-   * Check if a date is on weekend (Saturday or Sunday).
+   * Check if a date is on weekend (Saturday or Sunday) in Asia/Shanghai.
    */
   private isWeekend(date: Date): boolean {
-    const day = date.getDay();
-    return day === 0 || day === SATURDAY_DAY_INDEX;
+    return isShanghaiWeekend(date);
   }
 
   /**

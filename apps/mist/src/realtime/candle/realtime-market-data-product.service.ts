@@ -18,6 +18,8 @@ import { DataSource } from '@app/shared-data';
 import {
   formatTradingDayString,
   isInTradingHours,
+  isShanghaiWeekend,
+  TimezoneService,
   ONE_MINUTE_MS,
   HOURS_PER_DAY,
   MINUTES_PER_HOUR,
@@ -32,7 +34,7 @@ import type { RealtimeSource } from '../realtime.types';
 import { OpenCandleAggregator } from './open-candle-aggregator';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { withCandleSpan } from '../observability/tracer';
-import { CandleFinalizer } from './candle-finalizer';
+import { CandleFinalizer, findMultiExecError } from './candle-finalizer';
 import { KeyedQueue } from './keyed-queue';
 import {
   resolveCandleBucket,
@@ -67,6 +69,7 @@ import { RealtimeStrategyHandoffObservabilityService } from '../strategy-trigger
 const DUE_SCAN_INTERVAL_MS = 1_000;
 const FINALIZATION_HARD_HORIZON_MS = 60_000;
 const QUANTITY_MISSING_WARN_THROTTLE_MS = 60_000;
+const TRADING_DAY_GUARD_TTL_MS = 60 * 60 * 1_000;
 
 interface ExpectedSeriesState {
   securityId: number;
@@ -123,6 +126,11 @@ export class RealtimeMarketDataProductService
   private dueScanFailureCount = 0;
   private dueRegistrationFailureCount = 0;
   private finalizationHorizonExceededCount = 0;
+  private tradingDayGuardCache: {
+    tradingDay: string;
+    isTrading: boolean;
+    checkedAtMs: number;
+  } | null = null;
 
   constructor(
     private readonly config: ConfigService,
@@ -136,6 +144,8 @@ export class RealtimeMarketDataProductService
     private readonly finalizationHandoff?: CandleFinalizationHandoffPort,
     @Optional()
     private readonly handoffObservability?: RealtimeStrategyHandoffObservabilityService,
+    @Optional()
+    private readonly timezoneService?: TimezoneService,
   ) {
     const rawMode =
       this.config.get<string>(REALTIME_CONFIG_KEYS.PRODUCTIZATION_MODE) ??
@@ -562,8 +572,15 @@ export class RealtimeMarketDataProductService
       );
       multi.expire(manifestK, ttlSeconds);
       multi.expire(dueKey(bucket.tradingDay), ttlSeconds);
-      if ((await multi.exec()) === null) {
+      const execResults = await multi.exec();
+      if (execResults === null) {
         throw new Error('due registration transaction returned null');
+      }
+      const cmdError = findMultiExecError(execResults);
+      if (cmdError) {
+        throw new Error(
+          `due registration command[${cmdError.index}] failed: ${toErrorMessage(cmdError.error)}`,
+        );
       }
       this.registeredDueMembers.add(member);
       if (expected) this.expectedDueMembers.add(member);
@@ -605,6 +622,9 @@ export class RealtimeMarketDataProductService
     if (client.status && client.status !== 'ready') return;
 
     const now = this.clock.now();
+    if (!(await this.isTradingDayForScan(now))) {
+      return;
+    }
     await this.syncExpectedBuckets(client, now);
     const tradingDay = this.currentTradingDay(now);
     if (!tradingDay) return;
@@ -668,6 +688,9 @@ export class RealtimeMarketDataProductService
   }
 
   private async syncExpectedBuckets(client: Redis, now: number): Promise<void> {
+    if (!(await this.isTradingDayForScan(now))) {
+      return;
+    }
     const observed = new Map<
       string,
       { securityId: number; source: RealtimeSource; providerSymbol: string }
@@ -1066,17 +1089,68 @@ export class RealtimeMarketDataProductService
     this.expectedDueMembers.delete(member);
   }
 
+  private async isTradingDayForScan(nowMs: number): Promise<boolean> {
+    if (isShanghaiWeekend(nowMs)) {
+      return false;
+    }
+    if (!this.timezoneService) {
+      return true;
+    }
+    const tradingDay = formatTradingDayString(nowMs);
+    if (
+      this.tradingDayGuardCache &&
+      this.tradingDayGuardCache.tradingDay === tradingDay &&
+      nowMs - this.tradingDayGuardCache.checkedAtMs < TRADING_DAY_GUARD_TTL_MS
+    ) {
+      return this.tradingDayGuardCache.isTrading;
+    }
+    try {
+      const isTrading = await this.timezoneService.isTradingDay(
+        new Date(nowMs),
+      );
+      this.tradingDayGuardCache = {
+        tradingDay,
+        isTrading,
+        checkedAtMs: nowMs,
+      };
+      return isTrading;
+    } catch (error) {
+      this.logger.warn(
+        `Trading day guard check failed for ${tradingDay}, keeping scanner active with cooldown: ${toErrorMessage(error)}`,
+      );
+      this.tradingDayGuardCache = {
+        tradingDay,
+        isTrading: true,
+        checkedAtMs: nowMs,
+      };
+      return true;
+    }
+  }
+
   private async isAlreadySealed(
     client: Redis,
     tradingDay: string,
     decoded: ReturnType<typeof decodeDueMember>,
   ): Promise<boolean> {
     try {
+      const closedK = closedCandleKey(
+        tradingDay,
+        decoded.source,
+        decoded.securityId,
+      );
+      if (typeof client.hexists === 'function') {
+        const exists = await client.hexists(
+          closedK,
+          String(decoded.bucketStartMs),
+        );
+        if (exists === 1) {
+          return true;
+        }
+      }
       const wm = await client.hgetall(
         watermarkKey(tradingDay, decoded.source, decoded.securityId),
       );
-      const sealedThrough = Number(wm.sealedThroughBucket ?? 0);
-      return sealedThrough >= decoded.bucketStartMs;
+      return Number(wm.sealedThroughBucket ?? 0) === decoded.bucketStartMs;
     } catch {
       return false;
     }

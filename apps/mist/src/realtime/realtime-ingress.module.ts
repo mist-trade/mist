@@ -1,5 +1,6 @@
 import { Global, Module, OnModuleInit } from '@nestjs/common';
 import { getRepositoryToken, TypeOrmModule } from '@nestjs/typeorm';
+import { TimezoneModule } from '@app/timezone';
 import {
   RealtimeSubscriptionAssignment,
   SecuritySourceConfig,
@@ -50,6 +51,7 @@ const mockAssignmentRepository = {
 @Global()
 @Module({
   imports: [
+    TimezoneModule,
     ...realtimePersistenceModulesForMode(isMockMode()),
     ...realtimeStrategyHandoffModulesForMode(
       resolveRealtimeStrategyMode(process.env.REALTIME_STRATEGY_MODE),
