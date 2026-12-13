@@ -100,6 +100,7 @@ export class AllInSingleAssetSizer implements PortfolioRebalancer {
         rebalanceToleranceWeight: 0,
         rebalanceToleranceLi: 0n,
         allowWeightTrim: false,
+        assumePostDayCloseUnlocked: input.assumePostDayCloseUnlocked,
       });
       if (order !== null) {
         sellOrders.push(order);

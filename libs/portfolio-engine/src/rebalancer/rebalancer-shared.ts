@@ -37,8 +37,18 @@ export const DEFAULT_REBALANCER_LOT_SIZE =
 
 const SHANGHAI_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
 const MS_PER_DAY = 86_400_000;
+const SHANGHAI_1500_OFFSET_MS = 15 * 60 * 60 * 1000;
 const SHANGHAI_DAY_CACHE_LIMIT = 4096;
 const SHANGHAI_DAY_BY_INDEX = new Map<number, string>();
+
+/**
+ * 判断时间戳在上海时区（UTC+8）是否已到达或超过 15:00 收盘时刻。
+ */
+export function isAtOrAfterShanghai1500(date: Date): boolean {
+  const shiftedMs = date.getTime() + SHANGHAI_UTC_OFFSET_MS;
+  const msOfDay = ((shiftedMs % MS_PER_DAY) + MS_PER_DAY) % MS_PER_DAY;
+  return msOfDay >= SHANGHAI_1500_OFFSET_MS;
+}
 
 /**
  * 将时间戳格式化为上海交易日 `YYYY-MM-DD`（UTC+8 固定偏移，零外部时区依赖，按日序号 O(1) 复用）。
@@ -700,6 +710,7 @@ export function buildSellOrderFromDecision(params: {
   readonly rebalanceToleranceRelativeRatio?: number;
   readonly rebalanceToleranceLi: Li;
   readonly allowWeightTrim: boolean;
+  readonly assumePostDayCloseUnlocked?: boolean;
 }): OrderRequest | null {
   const {
     decision,
@@ -712,6 +723,7 @@ export function buildSellOrderFromDecision(params: {
     rebalanceToleranceRelativeRatio,
     rebalanceToleranceLi,
     allowWeightTrim,
+    assumePostDayCloseUnlocked = false,
   } = params;
 
   const logical = ledger.logicalPositions.get(decision.encodedKey);
@@ -726,7 +738,9 @@ export function buildSellOrderFromDecision(params: {
   );
   const physicalSellable =
     ledger.physicalPositions.get(decision.securityCode)?.sellableShares ?? 0;
-  const effectiveSellable = Math.min(logicalSellable, physicalSellable);
+  const effectiveSellable = assumePostDayCloseUnlocked
+    ? currentShares
+    : Math.min(logicalSellable, physicalSellable);
 
   let sellShares = 0;
 

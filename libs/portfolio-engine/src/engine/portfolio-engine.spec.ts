@@ -1482,5 +1482,534 @@ describe('PortfolioEngine [0] -> [7] end-to-end integration', () => {
       expect(stepSell.rejections[0].securityCode).toBe(t1Code);
       expect(stepSell.rejections[0].reason).toBe('T1_LOCKED_SHARES');
     });
+
+    it('P0-11: executes mixed-period next_bar_open per slice availability without MISSING_BAR or sawIntradayTickOnCurrentDay deadlock', async () => {
+      const day1Close1d = new Date('2026-06-01T07:00:00.000Z'); // 15:00+08
+      const day2Open5m = new Date('2026-06-02T01:35:00.000Z'); // 09:35+08
+      const day2Close1d = new Date('2026-06-02T07:00:00.000Z'); // 15:00+08
+      const day3Open5m = new Date('2026-06-03T01:35:00.000Z'); // 09:35+08
+      const day3Close1d = new Date('2026-06-03T07:00:00.000Z'); // 15:00+08
+
+      const dailyCode = '600000.SH';
+      const intradayCode = '000001.SZ';
+
+      const dailyPlugin: FactorPlugin = {
+        id: 'plugin.daily.mixed',
+        name: 'Daily Mixed',
+        category: 'TACTICAL',
+        description: 'Day1 buy, Day2 sell',
+        version: '1.0.0',
+        evaluate: async (ctx) => {
+          if (ctx.timestamp.getTime() === day1Close1d.getTime()) {
+            return {
+              action: 'BUY',
+              reason: 'day1_buy',
+              evidence: { entryAnchors: anchor(10_000n, 'plugin.daily.mixed') },
+            };
+          }
+          if (ctx.timestamp.getTime() === day2Close1d.getTime()) {
+            return { action: 'SELL', reason: 'day2_sell' };
+          }
+          return { action: 'NEUTRAL', reason: 'idle' };
+        },
+      };
+
+      const noop5mPlugin: FactorPlugin = {
+        id: 'plugin.5m.noop',
+        name: '5m Noop',
+        category: 'TACTICAL',
+        description: '5m noop',
+        version: '1.0.0',
+        evaluate: async () => ({ action: 'NEUTRAL', reason: 'idle' }),
+      };
+
+      const engine = new PortfolioEngine({
+        ledgerOptions: {
+          cashPoolMode: 'ISOLATED',
+          initialCashByStrategyLi: {
+            'strat-1d': 1_000_000_000n,
+            'strat-5m': 1_000_000_000n,
+          },
+        },
+        executionMode: 'next_bar_open',
+        rebalancer: new AllInSingleAssetSizer({
+          bufferRatio: 0.95,
+          lotSize: 100,
+        }),
+        broker: new MultiAssetBroker({
+          executionMode: 'next_bar_open',
+          feeEnabled: false,
+          lotSize: 100,
+        }),
+        strategies: [
+          {
+            strategyId: 'strat-1d',
+            schedule: {
+              strategyId: 'strat-1d',
+              decisionTicks: ['MARKET_CLOSE_1500'],
+              exitTicks: ['MARKET_CLOSE_1500'],
+            },
+            universeCodes: [dailyCode],
+            timeSeriesPlugins: [{ plugin: dailyPlugin }],
+            optimizer: new PassThroughEventOptimizer({
+              pluginPriority: ['plugin.daily.mixed'],
+            }),
+          },
+          {
+            strategyId: 'strat-5m',
+            schedule: {
+              strategyId: 'strat-5m',
+              decisionTicks: ['BAR_CLOSE_5M'],
+              exitTicks: ['BAR_CLOSE_5M'],
+            },
+            universeCodes: [intradayCode],
+            timeSeriesPlugins: [{ plugin: noop5mPlugin }],
+            optimizer: new PassThroughEventOptimizer({
+              pluginPriority: ['plugin.5m.noop'],
+            }),
+          },
+        ],
+      });
+
+      const res = await engine.run([
+        makeSlice({
+          effectiveTime: day1Close1d,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              dailyCode,
+              { open: 10, high: 10, low: 10, close: 10 },
+              day1Close1d,
+            ),
+          ],
+        }),
+        // Day 2 09:35 5m: ONLY intradayCode has a bar -> MUST NOT reject dailyCode buy with MISSING_BAR
+        makeSlice({
+          effectiveTime: day2Open5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              intradayCode,
+              { open: 20, high: 20, low: 20, close: 20 },
+              day2Open5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+        // Day 2 15:00 1440: dailyCode BUY executes AND dailyCode SELL queues for Day 3
+        makeSlice({
+          effectiveTime: day2Close1d,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              dailyCode,
+              { open: 10.2, high: 10.4, low: 10.1, close: 10.3 },
+              day2Close1d,
+            ),
+          ],
+        }),
+        // Day 3 09:35 5m: ONLY intradayCode has a bar -> dailyCode SELL waits without deadlock
+        makeSlice({
+          effectiveTime: day3Open5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              intradayCode,
+              { open: 20.1, high: 20.2, low: 20.0, close: 20.1 },
+              day3Open5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+        // Day 3 15:00 1440: dailyCode SELL MUST fill at Day 3 open (not deadlocked by intradayCode)
+        makeSlice({
+          effectiveTime: day3Close1d,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              dailyCode,
+              { open: 10.6, high: 10.7, low: 10.5, close: 10.6 },
+              day3Close1d,
+            ),
+          ],
+        }),
+      ]);
+
+      expect(res.rejections).toHaveLength(0);
+      expect(res.fills).toHaveLength(2);
+      expect(res.fills[0].side).toBe('BUY');
+      expect(res.fills[0].securityCode).toBe(dailyCode);
+      expect(res.fills[1].side).toBe('SELL');
+      expect(res.fills[1].securityCode).toBe(dailyCode);
+      expect(res.fills[1].shares).toBe(res.fills[0].shares);
+    });
+
+    it('P0-12: supersedes pending presized BUY on SELL override (no ghost buy) and deduplicates repeated BUY intents', async () => {
+      const day1Close5m = new Date('2026-06-01T07:00:00.000Z'); // 15:00+08
+      const day1Close1d = new Date('2026-06-01T07:00:00.000Z'); // same-day 15:00
+      const day2Open5m = new Date('2026-06-02T01:35:00.000Z'); // 09:35+08
+      const code = '600000.SH';
+
+      // Case A: 5m queues AllInSingleAssetSizer BUY, then same-day MARKET_CLOSE_1500 overrides with SELL -> zero ghost buy
+      const buy5mSell1d = new PortfolioEngine({
+        ledger: (() => {
+          const l = new PortfolioLedger({
+            cashPoolMode: 'ISOLATED',
+            initialCashByStrategyLi: { s1: 1_000_000_000n },
+          });
+          l.recordBuyFill({
+            strategyId: 's1',
+            securityCode: code,
+            shares: 1000,
+            priceLi: 10_000n,
+            effectiveTime: new Date('2026-05-29T01:35:00.000Z'),
+            entryAnchors: anchor(10_000n),
+            feesLi: 0n,
+          });
+          l.settleDayClose(new Date('2026-05-29T07:00:00.000Z'));
+          return l;
+        })(),
+        executionMode: 'next_bar_open',
+        rebalancer: new AllInSingleAssetSizer({
+          bufferRatio: 0.95,
+          lotSize: 100,
+          allowPyramiding: true,
+        }),
+        broker: new MultiAssetBroker({
+          executionMode: 'next_bar_open',
+          feeEnabled: false,
+          lotSize: 100,
+        }),
+        strategies: [
+          {
+            strategyId: 's1',
+            schedule: {
+              strategyId: 's1',
+              decisionTicks: ['BAR_CLOSE_5M', 'MARKET_CLOSE_1500'],
+              exitTicks: [],
+            },
+            timeSeriesPlugins: [
+              {
+                plugin: {
+                  id: 'plugin.override',
+                  name: 'Override',
+                  category: 'TACTICAL',
+                  description: '5m buy then 1d sell',
+                  version: '1.0.0',
+                  evaluate: async (ctx) => {
+                    if (
+                      ctx.period === 5 &&
+                      ctx.timestamp.getTime() === day1Close5m.getTime()
+                    ) {
+                      return {
+                        action: 'BUY',
+                        reason: 'intraday_buy',
+                        evidence: {
+                          entryAnchors: anchor(10_000n, 'plugin.override'),
+                        },
+                      };
+                    }
+                    if (ctx.period === 1440) {
+                      return { action: 'SELL', reason: 'eod_sell_override' };
+                    }
+                    return { action: 'NEUTRAL', reason: 'idle' };
+                  },
+                },
+              },
+            ],
+            optimizer: new PassThroughEventOptimizer({
+              pluginPriority: ['plugin.override'],
+            }),
+          },
+        ],
+      });
+
+      const resA = await buy5mSell1d.run([
+        makeSlice({
+          effectiveTime: day1Close5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              code,
+              { open: 10, high: 10, low: 10, close: 10 },
+              day1Close5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+        makeSlice({
+          effectiveTime: day1Close1d,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              code,
+              { open: 10, high: 10, low: 10, close: 10 },
+              day1Close1d,
+              { period: 1440 },
+            ),
+          ],
+        }),
+        makeSlice({
+          effectiveTime: day2Open5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              code,
+              { open: 10, high: 10, low: 10, close: 10 },
+              day2Open5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+      ]);
+
+      expect(resA.fills).toHaveLength(1);
+      expect(resA.fills[0].side).toBe('SELL');
+      expect(resA.fills[0].shares).toBe(1000);
+
+      // Case B: consecutive BUY intents in same pending batch -> only 1 BUY executes
+      const doubleBuyEngine = new PortfolioEngine({
+        ledgerOptions: {
+          cashPoolMode: 'ISOLATED',
+          initialCashByStrategyLi: { s1: 1_000_000_000n },
+        },
+        executionMode: 'next_bar_open',
+        rebalancer: new AllInSingleAssetSizer({
+          bufferRatio: 0.95,
+          lotSize: 100,
+        }),
+        broker: new MultiAssetBroker({
+          executionMode: 'next_bar_open',
+          feeEnabled: false,
+          lotSize: 100,
+        }),
+        strategies: [
+          {
+            strategyId: 's1',
+            schedule: {
+              strategyId: 's1',
+              decisionTicks: ['BAR_CLOSE_5M', 'MARKET_CLOSE_1500'],
+              exitTicks: [],
+            },
+            timeSeriesPlugins: [
+              {
+                plugin: {
+                  id: 'plugin.double-buy',
+                  name: 'DoubleBuy',
+                  category: 'TACTICAL',
+                  description: '5m buy then 1d buy',
+                  version: '1.0.0',
+                  evaluate: async (ctx) => {
+                    if (ctx.timestamp.getTime() === day1Close5m.getTime()) {
+                      return {
+                        action: 'BUY',
+                        reason: 'buy_signal',
+                        evidence: {
+                          entryAnchors: anchor(10_000n, 'plugin.double-buy'),
+                        },
+                      };
+                    }
+                    return { action: 'NEUTRAL', reason: 'idle' };
+                  },
+                },
+              },
+            ],
+            optimizer: new PassThroughEventOptimizer({
+              pluginPriority: ['plugin.double-buy'],
+            }),
+          },
+        ],
+      });
+
+      const resB = await doubleBuyEngine.run([
+        makeSlice({
+          effectiveTime: day1Close5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              code,
+              { open: 10, high: 10, low: 10, close: 10 },
+              day1Close5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+        makeSlice({
+          effectiveTime: day1Close1d,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              code,
+              { open: 10, high: 10, low: 10, close: 10 },
+              day1Close1d,
+              { period: 1440 },
+            ),
+          ],
+        }),
+        makeSlice({
+          effectiveTime: day2Open5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              code,
+              { open: 10, high: 10, low: 10, close: 10 },
+              day2Open5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+      ]);
+
+      expect(resB.fills).toHaveLength(1);
+      expect(resB.fills[0].side).toBe('BUY');
+    });
+
+    it('P0-14: next_bar_open EOD liquidation sells full old+new shares (1500) on next open without T+1 zombie shares, while same_bar_close preserves T+1', async () => {
+      const day1Close = new Date('2026-06-01T07:00:00.000Z');
+      const day2Open = new Date('2026-06-02T01:35:00.000Z');
+      const day2Close = new Date('2026-06-02T07:00:00.000Z');
+      const day3Open = new Date('2026-06-03T01:35:00.000Z');
+      const code = '600000.SH';
+
+      const buildLedgerWith500OldPlus1000Today = () => {
+        const l = new PortfolioLedger({
+          cashPoolMode: 'ISOLATED',
+          initialCashByStrategyLi: { s1: 1_000_000_000n },
+        });
+        l.recordBuyFill({
+          strategyId: 's1',
+          securityCode: code,
+          shares: 500,
+          priceLi: 10_000n,
+          effectiveTime: day1Close,
+          entryAnchors: anchor(10_000n),
+          feesLi: 0n,
+        });
+        l.settleDayClose(day1Close);
+        // Day 2 morning add-on 1000 shares (T+1 frozen during Day 2)
+        l.recordBuyFill({
+          strategyId: 's1',
+          securityCode: code,
+          shares: 1000,
+          priceLi: 10_000n,
+          effectiveTime: day2Open,
+          entryAnchors: anchor(10_000n),
+          feesLi: 0n,
+        });
+        return l;
+      };
+
+      const makeEodExitPlugin = (): FactorPlugin => ({
+        id: 'plugin.eod-exit',
+        name: 'EOD Exit',
+        category: 'TACTICAL',
+        description: 'Exit at day2 close',
+        version: '1.0.0',
+        evaluate: async (ctx) => {
+          if (ctx.timestamp.getTime() === day2Close.getTime()) {
+            return { action: 'SELL', reason: 'eod_exit' };
+          }
+          return { action: 'NEUTRAL', reason: 'idle' };
+        },
+      });
+
+      const nextBarEngine = new PortfolioEngine({
+        ledger: buildLedgerWith500OldPlus1000Today(),
+        executionMode: 'next_bar_open',
+        rebalancer: new TargetWeightDiffRebalancer({ feeEnabled: false }),
+        broker: new MultiAssetBroker({
+          executionMode: 'next_bar_open',
+          feeEnabled: false,
+          lotSize: 100,
+        }),
+        strategies: [
+          {
+            strategyId: 's1',
+            schedule: {
+              strategyId: 's1',
+              decisionTicks: ['MARKET_CLOSE_1500'],
+              exitTicks: [],
+            },
+            timeSeriesPlugins: [{ plugin: makeEodExitPlugin() }],
+            optimizer: new PassThroughEventOptimizer({
+              pluginPriority: ['plugin.eod-exit'],
+            }),
+          },
+        ],
+      });
+
+      const nextBarRes = await nextBarEngine.run([
+        makeSlice({
+          effectiveTime: day2Close,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              code,
+              { open: 10, high: 10, low: 10, close: 10 },
+              day2Close,
+            ),
+          ],
+        }),
+        makeSlice({
+          effectiveTime: day3Open,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              code,
+              { open: 10, high: 10, low: 10, close: 10 },
+              day3Open,
+              { period: 5 },
+            ),
+          ],
+        }),
+      ]);
+
+      expect(nextBarRes.fills).toHaveLength(1);
+      expect(nextBarRes.fills[0].side).toBe('SELL');
+      expect(nextBarRes.fills[0].shares).toBe(1500);
+      expect(nextBarEngine.ledger.hasOpenPositions()).toBe(false);
+
+      // same_bar_close MUST still strictly enforce T+1 on Day 2 15:00 (only 500 old shares sellable!)
+      const sameBarEngine = new PortfolioEngine({
+        ledger: buildLedgerWith500OldPlus1000Today(),
+        executionMode: 'same_bar_close',
+        rebalancer: new TargetWeightDiffRebalancer({ feeEnabled: false }),
+        broker: new MultiAssetBroker({
+          executionMode: 'same_bar_close',
+          feeEnabled: false,
+          lotSize: 100,
+        }),
+        strategies: [
+          {
+            strategyId: 's1',
+            schedule: {
+              strategyId: 's1',
+              decisionTicks: ['MARKET_CLOSE_1500'],
+              exitTicks: [],
+            },
+            timeSeriesPlugins: [{ plugin: makeEodExitPlugin() }],
+            optimizer: new PassThroughEventOptimizer({
+              pluginPriority: ['plugin.eod-exit'],
+            }),
+          },
+        ],
+      });
+
+      const sameBarStep = await sameBarEngine.step(
+        makeSlice({
+          effectiveTime: day2Close,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              code,
+              { open: 10, high: 10, low: 10, close: 10 },
+              day2Close,
+            ),
+          ],
+        }),
+      );
+      expect(sameBarStep.sellFills).toHaveLength(1);
+      expect(sameBarStep.sellFills[0].shares).toBe(500);
+    });
   });
 });

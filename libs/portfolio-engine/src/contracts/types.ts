@@ -453,6 +453,8 @@ export interface PlanSellOrdersInput {
   readonly slice: PanelSlice;
   readonly finalIntents: readonly TargetIntent[];
   readonly ledger: PortfolioLedgerSnapshot;
+  /** next_bar_open 日终结转次日开盘执行时设为 true，按次日 T+1 解冻后全量可卖份额核算卖单 */
+  readonly assumePostDayCloseUnlocked?: boolean;
 }
 
 export interface PlanBuyOrdersInput {

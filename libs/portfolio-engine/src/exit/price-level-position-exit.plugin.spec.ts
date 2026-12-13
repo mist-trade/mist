@@ -123,4 +123,81 @@ describe('PriceLevelPositionExitPlugin & MacroRegimeRiskExitPlugin', () => {
     expect(res.overrideIntent?.urgentRiskCut).toBe(true);
     expect(events).toHaveLength(1);
   });
+
+  it('P0-17: evaluates price defenses on 5m surveillance bars for 1440m strategy without incrementing barsHeld or firing TIME_EXPIRED', () => {
+    const strategyId = 'def_1440_v1';
+    const code = '600000';
+    const events: PortfolioExitSignalEvent[] = [];
+
+    const plugin = new PriceLevelPositionExitPlugin({
+      evaluationPeriod: 1440,
+      rules: [
+        { kind: PRICE_LEVEL_RULE_KINDS.STOP, lossRatio: -0.05 },
+        { kind: PRICE_LEVEL_RULE_KINDS.TIME_EXPIRED, maxBars: 2 },
+      ],
+      executionMode: 'next_bar_open',
+      onExitSignal: (ev) => events.push(ev),
+    });
+
+    const position: StrategyPositionView = {
+      strategyId,
+      securityCode: code,
+      lifecycleState: 'OPENED',
+      logicalShares: 1000,
+      openedAt: new Date('2026-01-06T01:30:00.000Z'), // Day 1 09:30+08
+      entryAnchors: createEntryAnchorEnvelope({
+        signalAnchorPriceLi: yuanToLi(10.0),
+        originPluginId: 'test',
+      }),
+    };
+
+    const bar5m1: StrategyBar = {
+      ...makeBar(code, '2026-01-07T09:35:00.000+08:00', 9.8),
+      period: 5,
+    };
+    const res1 = plugin.evaluateExit({
+      slice: {
+        effectiveTime: new Date('2026-01-07T01:35:00.000Z'),
+        tickKind: 'BAR_CLOSE_5M',
+        barsBySecurity: new Map([[code, bar5m1]]),
+        tradableMask: new Map([[code, true]]),
+        blackboard: new TickBlackboard().freeze(),
+      },
+      position,
+    });
+    expect(res1.overrideIntent).toBeUndefined();
+    expect(res1.nextState?.mode).toBe('MERGED');
+    expect((res1.nextState as any).meta?.barsHeld).toBe(0);
+
+    // Second 5m surveillance bar breaches -5% stop -> MUST fire immediately, still keeping barsHeld=0
+    const bar5m2: StrategyBar = {
+      ...makeBar(code, '2026-01-07T09:40:00.000+08:00', 9.4),
+      period: 5,
+    };
+    const res2 = plugin.evaluateExit({
+      slice: {
+        effectiveTime: new Date('2026-01-07T01:40:00.000Z'),
+        tickKind: 'BAR_CLOSE_5M',
+        barsBySecurity: new Map([[code, bar5m2]]),
+        tradableMask: new Map([[code, true]]),
+        blackboard: new TickBlackboard().freeze(),
+      },
+      position,
+      prevState: res1.nextState,
+    });
+    expect(res2.overrideIntent?.source).toBe('RISK_EXIT');
+    expect(res2.overrideIntent?.targetWeight).toBe(0);
+    expect(events).toHaveLength(1);
+    expect(events[0].exitKind).toBe('stop');
+    expect((res2.nextState as any).meta?.barsHeld).toBe(0);
+
+    // Primary 1440m bar DOES advance barsHeld
+    const bar1d = makeBar(code, '2026-01-07T00:00:00.000+08:00', 9.9);
+    const res1d = plugin.evaluateExit({
+      slice: makeSlice(code, bar1d, '2026-01-07T07:00:00.000Z'),
+      position,
+      prevState: res1.nextState,
+    });
+    expect((res1d.nextState as any).meta?.barsHeld).toBe(1);
+  });
 });

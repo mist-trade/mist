@@ -682,14 +682,14 @@ export async function runDecisionFlowPortfolioBacktest(
     for (const bar of rawBars) {
       const barTimeMs = bar.timestamp.getTime();
       if (!Number.isFinite(barTimeMs)) continue;
-      if (endAtMs !== undefined && barTimeMs > endAtMs) continue;
-      const dedupeId = `${winSpec.lookupKey}${SERIES_LOOKUP_SEPARATOR}${barTimeMs}`;
-      if (emittedEventKeys.has(dedupeId)) continue;
-      emittedEventKeys.add(dedupeId);
       const effectiveMs = availabilityKey({
         period: winSpec.period,
         timestamp: bar.timestamp,
       }).getTime();
+      if (endAtMs !== undefined && effectiveMs > endAtMs) continue;
+      const dedupeId = `${winSpec.lookupKey}${SERIES_LOOKUP_SEPARATOR}${barTimeMs}`;
+      if (emittedEventKeys.has(dedupeId)) continue;
+      emittedEventKeys.add(dedupeId);
       allEvents.push({
         bar,
         lookupKey: winSpec.lookupKey,
@@ -707,11 +707,11 @@ export async function runDecisionFlowPortfolioBacktest(
 
   allEvents.sort(comparePanelBarEvents);
 
-  // 4. 分离预热相 (barTimeMs < publicFromMs) 与公开相 (barTimeMs >= publicFromMs)
+  // 4. 分离预热相 (effectiveMs < publicFromMs) 与公开相 (effectiveMs >= publicFromMs)
   const prewarmEvents: TimelineBarEvent[] = [];
   const publicEvents: TimelineBarEvent[] = [];
   for (const ev of allEvents) {
-    if (ev.barTimeMs < publicFromMs) {
+    if (ev.effectiveMs < publicFromMs) {
       prewarmEvents.push(ev);
     } else {
       publicEvents.push(ev);

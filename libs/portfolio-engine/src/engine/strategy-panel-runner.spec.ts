@@ -304,4 +304,73 @@ describe('runDecisionFlowPortfolioBacktest', () => {
       { period: 1440, status: 'full', actual: 2, expected: 2 },
     ]);
   });
+
+  it('P0-13: splits prewarm/public and enforces endAt by causal effectiveMs without leaking same-day 1440m bar into 09:30 intraday window', async () => {
+    const registry = makeRegistryWithThresholdPlugin();
+    const make30mBar = (
+      day: string,
+      slot: string,
+      close: number,
+    ): StrategyBar => ({
+      securityId: 1,
+      securityCode: '600000.SH',
+      source: 'tdx',
+      period: 30,
+      timestamp: new Date(`${day}T${slot}:00.000+08:00`),
+      type: 'complete',
+      open: close,
+      high: close * 1.01,
+      low: close * 0.99,
+      close,
+      volume: '100000',
+      amount: String(Math.round(close * 100000)),
+    });
+
+    const bars1d = [
+      makeDailyBar('600000.SH', '2026-01-06', 9.5, 9.5), // effectiveMs = 01-06 15:00 < 01-07 09:30 -> prewarm
+      makeDailyBar('600000.SH', '2026-01-07', 10.5, 10.5), // effectiveMs = 01-07 15:00 > endAt(14:00) -> excluded!
+    ];
+    const bars30m = [
+      make30mBar('2026-01-07', '10:00', 10.2),
+      make30mBar('2026-01-07', '13:30', 10.3),
+    ];
+
+    const result = await runDecisionFlowPortfolioBacktest({
+      plans: [
+        {
+          strategyId: 'intraday_causal',
+          securityCode: '600000.SH',
+          flow: SIMPLE_FLOW,
+          registry,
+          evaluationPeriod: 30,
+          requiredBarCount: 2,
+          contextRequirements: { 1440: 1 },
+          enableExternalExit: false,
+        },
+      ],
+      barsBySecurityAndPeriod: new Map([
+        [seriesLookupKey('600000.SH', 30), bars30m],
+        [seriesLookupKey('600000.SH', 1440), bars1d],
+      ]),
+      publicFrom: new Date('2026-01-07T09:30:00.000+08:00'),
+      endAt: new Date('2026-01-07T14:00:00.000+08:00'),
+      executionMode: 'next_bar_open',
+      enableExternalContext: false,
+    });
+
+    const summary = result.prewarmByStrategy.get('intraday_causal');
+    expect(summary?.perPeriodPrewarm).toEqual([
+      { period: 30, status: 'empty', actual: 0, expected: 2 },
+      { period: 1440, status: 'full', actual: 1, expected: 1 },
+    ]);
+    // 2026-01-07 15:00 daily bar must NOT leak into prewarm or execute after endAt=14:00
+    expect(result.fills).toHaveLength(0);
+    expect(
+      result.steps.every(
+        (s) =>
+          s.effectiveTime.getTime() <=
+          Date.parse('2026-01-07T14:00:00.000+08:00'),
+      ),
+    ).toBe(true);
+  });
 });

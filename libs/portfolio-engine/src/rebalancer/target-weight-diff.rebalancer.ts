@@ -150,6 +150,7 @@ export class TargetWeightDiffRebalancer implements PortfolioRebalancer {
         rebalanceToleranceRelativeRatio: this.rebalanceToleranceRelativeRatio,
         rebalanceToleranceLi: this.rebalanceToleranceLi,
         allowWeightTrim: true,
+        assumePostDayCloseUnlocked: input.assumePostDayCloseUnlocked,
       });
       if (order !== null) {
         sellOrders.push(order);

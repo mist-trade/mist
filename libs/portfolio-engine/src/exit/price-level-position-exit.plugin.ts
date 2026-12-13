@@ -101,12 +101,9 @@ export class PriceLevelPositionExitPlugin implements PositionExitPlugin {
     if (!bar || !Number.isFinite(bar.close) || bar.close <= 0) {
       return {};
     }
-    if (
-      this.evaluationPeriod !== undefined &&
-      bar.period !== this.evaluationPeriod
-    ) {
-      return prevState !== undefined ? { nextState: prevState } : {};
-    }
+    const isPrimaryPeriod =
+      this.evaluationPeriod === undefined ||
+      bar.period === this.evaluationPeriod;
 
     const entryPriceLi = position.entryAnchors?.signalAnchorPriceLi;
     if (entryPriceLi === undefined || entryPriceLi <= 0n) {
@@ -139,8 +136,9 @@ export class PriceLevelPositionExitPlugin implements PositionExitPlugin {
     const anchorMs = Number.isFinite(signalTimeMs) ? signalTimeMs : openedAtMs;
     const barMs = slice.effectiveTime.getTime();
 
-    const shouldAdvanceCounter = !Number.isFinite(anchorMs) || barMs > anchorMs;
-    const barsHeld = shouldAdvanceCounter ? prevBarsHeld + 1 : prevBarsHeld;
+    const isAfterEntry = !Number.isFinite(anchorMs) || barMs > anchorMs;
+    const barsHeld =
+      isPrimaryPeriod && isAfterEntry ? prevBarsHeld + 1 : prevBarsHeld;
 
     const alreadyEmitted = prevMerged?.meta?.exitEmitted === true;
     const nextBaseState: MergedPositionExitState = {
@@ -161,7 +159,7 @@ export class PriceLevelPositionExitPlugin implements PositionExitPlugin {
       },
     };
 
-    if (!shouldAdvanceCounter) {
+    if (!isAfterEntry) {
       return { nextState: nextBaseState };
     }
 
@@ -174,6 +172,12 @@ export class PriceLevelPositionExitPlugin implements PositionExitPlugin {
     }
 
     for (const rule of this.rules) {
+      if (
+        !isPrimaryPeriod &&
+        rule.kind === PRICE_LEVEL_RULE_KINDS.TIME_EXPIRED
+      ) {
+        continue;
+      }
       const hit = evaluatePriceLevelRuleSnapshot(
         rule,
         {

@@ -24,8 +24,10 @@ import {
   encodeStrategySecurityKey,
   type EngineTickKind,
   type EntryAnchorEnvelope,
+  type LogicalPositionState,
   type OrderRequest,
   type PanelSlice,
+  type PhysicalPositionState,
   type PortfolioLedgerSnapshot,
   type PortfolioRebalancer,
   type SecurityCode,
@@ -51,6 +53,7 @@ import {
   compareOrderRequestsDeterministic,
   computeTotalPortfolioEquityLi,
   formatShanghaiTradingDay,
+  isAtOrAfterShanghai1500,
 } from '../rebalancer/rebalancer-shared';
 import { TargetWeightDiffRebalancer } from '../rebalancer/target-weight-diff.rebalancer';
 import type {
@@ -68,6 +71,7 @@ interface PendingNextBarBatch {
   readonly sellOrders: readonly OrderRequest[];
   readonly presizedCashBufferBuys: readonly OrderRequest[];
   readonly presizedBuyKeys: ReadonlySet<string>;
+  readonly signalTimeByKey: ReadonlyMap<string, Date>;
 }
 
 interface ExecutionRoundOutput {
@@ -163,7 +167,7 @@ export class PortfolioEngine {
 
   private currentTradingDay: string | null = null;
   private lastSettledTradingDay: string | null = null;
-  private sawIntradayTickOnCurrentDay = false;
+  private readonly intradayTickCodesOnCurrentDay = new Set<SecurityCode>();
   private pendingNextBarBatch: PendingNextBarBatch | null = null;
   private skippedTickCount = 0;
 
@@ -387,12 +391,7 @@ export class PortfolioEngine {
     ) {
       this.skippedTickCount += 1;
       this.broker.observeSliceBars(slice, tradingDay);
-      if (
-        slice.tickKind === 'BAR_CLOSE_5M' ||
-        slice.tickKind === 'BAR_CLOSE_30M'
-      ) {
-        this.sawIntradayTickOnCurrentDay = true;
-      }
+      this.recordIntradayTickCodes(slice);
       if (
         !this.batchFastMode &&
         slice.blackboard instanceof TickBlackboard &&
@@ -453,7 +452,7 @@ export class PortfolioEngine {
       this.lastSettledTradingDay = this.currentTradingDay;
     }
     if (isNewTradingDay) {
-      this.sawIntradayTickOnCurrentDay = false;
+      this.intradayTickCodesOnCurrentDay.clear();
     }
     this.currentTradingDay = tradingDay;
 
@@ -468,29 +467,46 @@ export class PortfolioEngine {
     const stepBuyFills: BrokerFillRecord[] = [];
     const stepRejections: BrokerRejectionRecord[] = [];
 
-    // next_bar_open 模式：本 Bar 开盘先行结算上一切片挂起的委托及历史顺延卖单；
-    // 若当日已存在分时切片（或同日刚挂起委托），日终 1440 汇总切片不得回溯至当日 09:30 开盘撮合，须顺延至次一交易日开盘
-    const isSameDayDailyCloseAfterIntraday =
-      frozenSlice.tickKind === 'MARKET_CLOSE_1500' &&
-      (this.sawIntradayTickOnCurrentDay ||
-        (this.pendingNextBarBatch !== null &&
-          formatShanghaiTradingDay(this.pendingNextBarBatch.signalTime) ===
-            tradingDay));
-
+    // next_bar_open 模式：按当前切片实际携带行情 Bar 的标的分区结算待执行委托；
+    // 未携带 Bar 的纯日线标的（如 09:35 5m 切片中的日线买单）保留在 pendingNextBarBatch 中，
+    // 同日已在日内切片出现过的标的（或同日刚挂起委托）不在当日 MARKET_CLOSE_1500 回溯成交。
     if (
       this.executionMode === 'next_bar_open' &&
-      !isSameDayDailyCloseAfterIntraday &&
       (this.pendingNextBarBatch !== null || this.broker.hasDeferredSellOrders())
     ) {
-      const pending = this.pendingNextBarBatch;
-      this.pendingNextBarBatch = null;
-      const openExec = this.executePendingNextBarBatch(frozenSlice, pending);
-      stepSellOrders.push(...openExec.sellOrders);
-      stepBuyOrders.push(...openExec.buyOrders);
-      stepNettingFills.push(...openExec.nettingFills);
-      stepSellFills.push(...openExec.sellFills);
-      stepBuyFills.push(...openExec.buyFills);
-      stepRejections.push(...openExec.rejections);
+      const { executable, remaining } =
+        this.pendingNextBarBatch !== null
+          ? this.splitExecutablePendingBatch(
+              this.pendingNextBarBatch,
+              frozenSlice,
+              tradingDay,
+            )
+          : { executable: null, remaining: null };
+      const hasExecutableDeferred =
+        this.broker.hasDeferredSellOrders() &&
+        this.broker
+          .getDeferredSellOrders()
+          .some((deferred) =>
+            frozenSlice.tickKind === 'MARKET_CLOSE_1500'
+              ? !this.intradayTickCodesOnCurrentDay.has(
+                  deferred.order.securityCode,
+                )
+              : frozenSlice.barsBySecurity.has(deferred.order.securityCode),
+          );
+
+      if (executable !== null || hasExecutableDeferred) {
+        this.pendingNextBarBatch = remaining;
+        const openExec = this.executePendingNextBarBatch(
+          frozenSlice,
+          executable,
+        );
+        stepSellOrders.push(...openExec.sellOrders);
+        stepBuyOrders.push(...openExec.buyOrders);
+        stepNettingFills.push(...openExec.nettingFills);
+        stepSellFills.push(...openExec.sellFills);
+        stepBuyFills.push(...openExec.buyFills);
+        stepRejections.push(...openExec.rejections);
+      }
     }
 
     // [1] 仅按各策略 decisionTicks 唤醒 Alpha 插件；未订阅策略完全休眠不误清仓
@@ -538,6 +554,12 @@ export class PortfolioEngine {
 
     // [3A] 跨策略资金仲裁
     const ledgerBeforeSells = this.ledger.snapshot(frozenSlice.effectiveTime);
+    const assumePostDayCloseUnlocked =
+      this.executionMode === 'next_bar_open' &&
+      isEndOfDayNextBarTick(frozenSlice);
+    const planningLedger = assumePostDayCloseUnlocked
+      ? createPostDayCloseUnlockedSnapshot(ledgerBeforeSells)
+      : ledgerBeforeSells;
     const directives = this.arbiter.arbitrate({
       slice: frozenSlice,
       tickKind: frozenSlice.tickKind,
@@ -545,22 +567,22 @@ export class PortfolioEngine {
       ledger: ledgerBeforeSells,
     });
 
-    // [3B] 策略内组合优化（注入 T+1/停牌不可卖底仓下界 lockedMinWeights）
+    // [3B] 策略内组合优化（注入 T+1/停牌不可卖底仓下界 lockedMinWeights；next_bar_open 日终结转次日开盘时按解冻后口径）
     const finalIntentsByKey = new Map<string, TargetIntent>();
-    const ledgerHasOpen = ledgerBeforeSells.physicalPositions.size > 0;
+    const ledgerHasOpen = planningLedger.physicalPositions.size > 0;
 
     for (const cfg of this.strategies) {
       const directive = directives.get(cfg.strategyId);
       const isAwakened = awakenedDecisionStrategies.includes(cfg.strategyId);
       const currentHeldCodes = ledgerHasOpen
-        ? this.getHeldCodesForStrategy(cfg.strategyId, ledgerBeforeSells)
+        ? this.getHeldCodesForStrategy(cfg.strategyId, planningLedger)
         : EMPTY_SECURITY_SET;
       const lockedMinWeights =
         currentHeldCodes.size > 0
           ? computeStrategyLockedMinWeights(
               cfg.strategyId,
               frozenSlice,
-              ledgerBeforeSells,
+              planningLedger,
             )
           : EMPTY_LOCKED_MIN_WEIGHTS;
 
@@ -717,7 +739,8 @@ export class PortfolioEngine {
       const queuedSellOrders = this.planSellOrdersAcrossStrategies(
         frozenSlice,
         finalIntents,
-        ledgerBeforeSells,
+        planningLedger,
+        assumePostDayCloseUnlocked,
       );
       const { presizedBuys, presizedKeys } =
         this.presizeCashBufferBuysForNextBar(
@@ -725,62 +748,19 @@ export class PortfolioEngine {
           finalIntents,
           ledgerBeforeSells,
         );
-      if (this.pendingNextBarBatch === null) {
-        this.pendingNextBarBatch = {
-          signalTime: new Date(frozenSlice.effectiveTime.getTime()),
+      this.pendingNextBarBatch = mergePendingNextBarBatch(
+        this.pendingNextBarBatch,
+        {
+          signalTime: frozenSlice.effectiveTime,
           finalIntents,
           sellOrders: queuedSellOrders,
-          presizedCashBufferBuys: presizedBuys,
-          presizedBuyKeys: presizedKeys,
-        };
-      } else {
-        const mergedIntents = new Map<string, TargetIntent>();
-        for (const intent of this.pendingNextBarBatch.finalIntents) {
-          mergedIntents.set(
-            encodeStrategySecurityKey({
-              strategyId: intent.strategyId,
-              securityCode: intent.securityCode,
-            }),
-            intent,
-          );
-        }
-        for (const intent of finalIntents) {
-          mergedIntents.set(
-            encodeStrategySecurityKey({
-              strategyId: intent.strategyId,
-              securityCode: intent.securityCode,
-            }),
-            intent,
-          );
-        }
-        const mergedSellOrders = [
-          ...this.pendingNextBarBatch.sellOrders,
-          ...queuedSellOrders,
-        ].sort(compareOrderRequestsDeterministic);
-        const mergedPresizedBuys = [
-          ...this.pendingNextBarBatch.presizedCashBufferBuys,
-          ...presizedBuys,
-        ].sort(compareOrderRequestsDeterministic);
-        const mergedPresizedKeys = new Set<string>([
-          ...this.pendingNextBarBatch.presizedBuyKeys,
-          ...presizedKeys,
-        ]);
-        this.pendingNextBarBatch = {
-          signalTime: new Date(frozenSlice.effectiveTime.getTime()),
-          finalIntents: Object.freeze([...mergedIntents.values()]),
-          sellOrders: Object.freeze(mergedSellOrders),
-          presizedCashBufferBuys: Object.freeze(mergedPresizedBuys),
-          presizedBuyKeys: mergedPresizedKeys,
-        };
-      }
+          presizedBuys,
+          presizedKeys,
+        },
+      );
     }
 
-    if (
-      frozenSlice.tickKind === 'BAR_CLOSE_5M' ||
-      frozenSlice.tickKind === 'BAR_CLOSE_30M'
-    ) {
-      this.sawIntradayTickOnCurrentDay = true;
-    }
+    this.recordIntradayTickCodes(frozenSlice);
 
     const allStepFills =
       stepSellFills.length === 0 && stepBuyFills.length === 0
@@ -1439,6 +1419,7 @@ export class PortfolioEngine {
     slice: PanelSlice,
     finalIntents: readonly TargetIntent[],
     ledger: PortfolioLedgerSnapshot,
+    assumePostDayCloseUnlocked = false,
   ): readonly OrderRequest[] {
     const grouped = this.groupIntentsByRebalancer(finalIntents);
     const orders: OrderRequest[] = [];
@@ -1448,11 +1429,141 @@ export class PortfolioEngine {
           slice,
           finalIntents: intents,
           ledger,
+          ...(assumePostDayCloseUnlocked
+            ? { assumePostDayCloseUnlocked: true }
+            : {}),
         }),
       );
     }
     orders.sort(compareOrderRequestsDeterministic);
     return Object.freeze(orders);
+  }
+
+  private recordIntradayTickCodes(slice: PanelSlice): void {
+    if (
+      slice.tickKind === 'BAR_CLOSE_5M' ||
+      slice.tickKind === 'BAR_CLOSE_30M'
+    ) {
+      for (const securityCode of slice.barsBySecurity.keys()) {
+        this.intradayTickCodesOnCurrentDay.add(securityCode);
+      }
+    }
+  }
+
+  private splitExecutablePendingBatch(
+    pending: PendingNextBarBatch,
+    slice: PanelSlice,
+    tradingDay: string,
+  ): {
+    readonly executable: PendingNextBarBatch | null;
+    readonly remaining: PendingNextBarBatch | null;
+  } {
+    const isExecutable = (
+      encodedKey: string,
+      securityCode: SecurityCode,
+    ): boolean => {
+      if (slice.tickKind === 'MARKET_CLOSE_1500') {
+        if (this.intradayTickCodesOnCurrentDay.has(securityCode)) {
+          return false;
+        }
+        const sigTime =
+          pending.signalTimeByKey.get(encodedKey) ?? pending.signalTime;
+        return formatShanghaiTradingDay(sigTime) !== tradingDay;
+      }
+      return slice.barsBySecurity.has(securityCode);
+    };
+
+    const execIntents: TargetIntent[] = [];
+    const remIntents: TargetIntent[] = [];
+    for (const intent of pending.finalIntents) {
+      const key = encodeStrategySecurityKey({
+        strategyId: intent.strategyId,
+        securityCode: intent.securityCode,
+      });
+      if (isExecutable(key, intent.securityCode)) {
+        execIntents.push(intent);
+      } else {
+        remIntents.push(intent);
+      }
+    }
+
+    const execSells: OrderRequest[] = [];
+    const remSells: OrderRequest[] = [];
+    for (const order of pending.sellOrders) {
+      const key = encodeStrategySecurityKey({
+        strategyId: order.strategyId,
+        securityCode: order.securityCode,
+      });
+      if (isExecutable(key, order.securityCode)) {
+        execSells.push(order);
+      } else {
+        remSells.push(order);
+      }
+    }
+
+    const execBuys: OrderRequest[] = [];
+    const remBuys: OrderRequest[] = [];
+    for (const order of pending.presizedCashBufferBuys) {
+      const key = encodeStrategySecurityKey({
+        strategyId: order.strategyId,
+        securityCode: order.securityCode,
+      });
+      if (isExecutable(key, order.securityCode)) {
+        execBuys.push(order);
+      } else {
+        remBuys.push(order);
+      }
+    }
+
+    const execBuyKeys = new Set<string>();
+    const remBuyKeys = new Set<string>();
+    for (const key of pending.presizedBuyKeys) {
+      const { securityCode } = decodeStrategySecurityKey(key);
+      if (isExecutable(key, securityCode)) {
+        execBuyKeys.add(key);
+      } else {
+        remBuyKeys.add(key);
+      }
+    }
+
+    const execSignalTimes = new Map<string, Date>();
+    const remSignalTimes = new Map<string, Date>();
+    for (const [key, time] of pending.signalTimeByKey) {
+      const { securityCode } = decodeStrategySecurityKey(key);
+      if (isExecutable(key, securityCode)) {
+        execSignalTimes.set(key, time);
+      } else {
+        remSignalTimes.set(key, time);
+      }
+    }
+
+    const hasExec =
+      execIntents.length > 0 || execSells.length > 0 || execBuys.length > 0;
+    const hasRem =
+      remIntents.length > 0 || remSells.length > 0 || remBuys.length > 0;
+
+    return {
+      executable: hasExec
+        ? {
+            signalTime: pending.signalTime,
+            finalIntents: Object.freeze(execIntents),
+            sellOrders: Object.freeze(execSells),
+            presizedCashBufferBuys: Object.freeze(execBuys),
+            presizedBuyKeys: execBuyKeys,
+            signalTimeByKey: execSignalTimes,
+          }
+        : null,
+      remaining: hasRem
+        ? {
+            signalTime: pending.signalTime,
+            finalIntents: Object.freeze(remIntents),
+            sellOrders: Object.freeze(remSells),
+            presizedCashBufferBuys: Object.freeze(remBuys),
+            presizedBuyKeys: remBuyKeys,
+            signalTimeByKey: remSignalTimes,
+          }
+        : null,
+    };
   }
 
   private planBuyOrdersAcrossStrategies(
@@ -1558,4 +1669,147 @@ export class PortfolioEngine {
       realizedPnlLi: this.ledger.getTotalRealizedPnlLi(),
     });
   }
+}
+
+function isEndOfDayNextBarTick(slice: PanelSlice): boolean {
+  if (slice.tickKind === 'MARKET_CLOSE_1500') {
+    return true;
+  }
+  return (
+    (slice.tickKind === 'BAR_CLOSE_5M' || slice.tickKind === 'BAR_CLOSE_30M') &&
+    isAtOrAfterShanghai1500(slice.effectiveTime)
+  );
+}
+
+function createPostDayCloseUnlockedSnapshot(
+  ledger: PortfolioLedgerSnapshot,
+): PortfolioLedgerSnapshot {
+  if (ledger.physicalPositions.size === 0) {
+    return ledger;
+  }
+  const unlockedPhysical = new Map<SecurityCode, PhysicalPositionState>();
+  for (const [code, phys] of ledger.physicalPositions) {
+    unlockedPhysical.set(
+      code,
+      phys.sellableShares === phys.totalShares
+        ? phys
+        : Object.freeze({ ...phys, sellableShares: phys.totalShares }),
+    );
+  }
+  const unlockedLogical = new Map<string, LogicalPositionState>();
+  for (const [key, logical] of ledger.logicalPositions) {
+    unlockedLogical.set(
+      key,
+      logical.virtualT1FrozenShares === 0
+        ? logical
+        : Object.freeze({ ...logical, virtualT1FrozenShares: 0 }),
+    );
+  }
+  return Object.freeze({
+    ...ledger,
+    physicalPositions: unlockedPhysical,
+    logicalPositions: unlockedLogical,
+  });
+}
+
+function mergePendingNextBarBatch(
+  existing: PendingNextBarBatch | null,
+  incoming: {
+    readonly signalTime: Date;
+    readonly finalIntents: readonly TargetIntent[];
+    readonly sellOrders: readonly OrderRequest[];
+    readonly presizedBuys: readonly OrderRequest[];
+    readonly presizedKeys: ReadonlySet<string>;
+  },
+): PendingNextBarBatch {
+  const mergedIntents = new Map<string, TargetIntent>();
+  const mergedSells = new Map<string, OrderRequest>();
+  const mergedPresizedBuys = new Map<string, OrderRequest>();
+  const mergedPresizedKeys = new Set<string>();
+  const mergedSignalTimes = new Map<string, Date>();
+
+  if (existing !== null) {
+    for (const intent of existing.finalIntents) {
+      const key = encodeStrategySecurityKey({
+        strategyId: intent.strategyId,
+        securityCode: intent.securityCode,
+      });
+      mergedIntents.set(key, intent);
+      mergedSignalTimes.set(
+        key,
+        existing.signalTimeByKey.get(key) ?? existing.signalTime,
+      );
+    }
+    for (const order of existing.sellOrders) {
+      mergedSells.set(
+        encodeStrategySecurityKey({
+          strategyId: order.strategyId,
+          securityCode: order.securityCode,
+        }),
+        order,
+      );
+    }
+    for (const order of existing.presizedCashBufferBuys) {
+      mergedPresizedBuys.set(
+        encodeStrategySecurityKey({
+          strategyId: order.strategyId,
+          securityCode: order.securityCode,
+        }),
+        order,
+      );
+    }
+    for (const key of existing.presizedBuyKeys) {
+      mergedPresizedKeys.add(key);
+    }
+  }
+
+  const incomingTime = new Date(incoming.signalTime.getTime());
+  for (const intent of incoming.finalIntents) {
+    const key = encodeStrategySecurityKey({
+      strategyId: intent.strategyId,
+      securityCode: intent.securityCode,
+    });
+    mergedIntents.set(key, intent);
+    mergedSignalTimes.set(key, incomingTime);
+    // 新意图覆盖同 (strategyId, securityCode) 旧挂单，严禁残留幽灵买单或重复买入
+    mergedSells.delete(key);
+    mergedPresizedBuys.delete(key);
+    mergedPresizedKeys.delete(key);
+  }
+  for (const order of incoming.sellOrders) {
+    const key = encodeStrategySecurityKey({
+      strategyId: order.strategyId,
+      securityCode: order.securityCode,
+    });
+    mergedSells.set(key, order);
+    mergedPresizedBuys.delete(key);
+    mergedPresizedKeys.delete(key);
+  }
+  for (const order of incoming.presizedBuys) {
+    const key = encodeStrategySecurityKey({
+      strategyId: order.strategyId,
+      securityCode: order.securityCode,
+    });
+    if (!mergedSells.has(key)) {
+      mergedPresizedBuys.set(key, order);
+    }
+  }
+  for (const key of incoming.presizedKeys) {
+    if (!mergedSells.has(key)) {
+      mergedPresizedKeys.add(key);
+    }
+  }
+
+  return {
+    signalTime: incomingTime,
+    finalIntents: Object.freeze([...mergedIntents.values()]),
+    sellOrders: Object.freeze(
+      [...mergedSells.values()].sort(compareOrderRequestsDeterministic),
+    ),
+    presizedCashBufferBuys: Object.freeze(
+      [...mergedPresizedBuys.values()].sort(compareOrderRequestsDeterministic),
+    ),
+    presizedBuyKeys: mergedPresizedKeys,
+    signalTimeByKey: mergedSignalTimes,
+  };
 }

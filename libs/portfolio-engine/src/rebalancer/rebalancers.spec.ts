@@ -600,5 +600,77 @@ describe('Two-phase real-cash rebalancers ([5] & [7])', () => {
         shares: 1000,
       });
     });
+
+    it('P0-14: assumePostDayCloseUnlocked unlocks T+1 frozen shares for next_bar_open EOD weight trim and full exit', () => {
+      const t0 = new Date('2026-05-29T06:50:00.000Z');
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: 1_000_000_000n,
+      });
+      // 500 old + 1000 today-bought = 1500 total (1000 T+1 frozen)
+      ledger.recordBuyFill({
+        strategyId: 'cs-rot',
+        securityCode: '510300.SH',
+        shares: 500,
+        priceLi: 10_000n,
+        effectiveTime: t0,
+        entryAnchors: anchor(10_000n),
+        feesLi: 0n,
+      });
+      ledger.settleDayClose(t0);
+      ledger.recordBuyFill({
+        strategyId: 'cs-rot',
+        securityCode: '510300.SH',
+        shares: 1000,
+        priceLi: 10_000n,
+        effectiveTime: t1,
+        entryAnchors: anchor(10_000n),
+        feesLi: 0n,
+      });
+
+      const slice = makeSlice([makeBar('510300.SH', 10.0, t1)], t1);
+      const rebalancer = new TargetWeightDiffRebalancer({ feeEnabled: false });
+
+      // Without assumePostDayCloseUnlocked (same_bar_close), truncated to 500 old shares
+      const sameBarOrders = rebalancer.planSellOrders({
+        slice,
+        finalIntents: [
+          {
+            strategyId: 'cs-rot',
+            securityCode: '510300.SH',
+            effectiveTime: t1,
+            source: 'ALPHA',
+            mode: 'WEIGHT',
+            targetWeight: 0,
+          },
+        ],
+        ledger: ledger.snapshot(t1),
+      });
+      expect(sameBarOrders[0].sizing).toEqual({
+        kind: 'EXACT_SHARES',
+        shares: 500,
+      });
+
+      // With assumePostDayCloseUnlocked (next_bar_open EOD), sells full 1500 shares
+      const nextBarOrders = rebalancer.planSellOrders({
+        slice,
+        finalIntents: [
+          {
+            strategyId: 'cs-rot',
+            securityCode: '510300.SH',
+            effectiveTime: t1,
+            source: 'ALPHA',
+            mode: 'WEIGHT',
+            targetWeight: 0,
+          },
+        ],
+        ledger: ledger.snapshot(t1),
+        assumePostDayCloseUnlocked: true,
+      });
+      expect(nextBarOrders[0].sizing).toEqual({
+        kind: 'EXACT_SHARES',
+        shares: 1500,
+      });
+    });
   });
 });
