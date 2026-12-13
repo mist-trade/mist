@@ -147,4 +147,12 @@ describe('backend Docker runtime config', () => {
     expect(envExample).toContain('UV_THREADPOOL_SIZE=8');
     expect(envExample).toContain('QMT_WS_HEARTBEAT_INTERVAL_MS=30000');
   });
+
+  it('P0-6: enables Nest shutdown hooks in apps/mist/src/main.ts before listen', () => {
+    const mainSource = readRepoFile('apps/mist/src/main.ts');
+    expect(mainSource).toContain('app.enableShutdownHooks()');
+    expect(mainSource.indexOf('app.enableShutdownHooks()')).toBeLessThan(
+      mainSource.indexOf('app.listen('),
+    );
+  });
 });

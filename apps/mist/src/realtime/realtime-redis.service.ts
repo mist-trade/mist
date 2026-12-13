@@ -63,13 +63,18 @@ export class RealtimeRedisService implements OnModuleInit, OnModuleDestroy {
     return this.injectedClient ?? this.ownedClient;
   }
 
-  /** True when a real Redis connection is desired and configured. */
-  isAvailable(): boolean {
+  /** True when realtime Redis is enabled by configuration. */
+  isConfigured(): boolean {
     return this.mode !== 'off' && this.url.length > 0;
   }
 
+  /** True when Redis is configured and the client connection is ready. */
+  isAvailable(): boolean {
+    return this.isConfigured() && this.client?.status === 'ready';
+  }
+
   async onModuleInit(): Promise<void> {
-    if (!this.isAvailable()) {
+    if (!this.isConfigured()) {
       this.logger.log(
         'Realtime Redis disabled (REALTIME_PRODUCTIZATION_MODE=off or no URL); ingress stays memory-only.',
       );
@@ -86,9 +91,8 @@ export class RealtimeRedisService implements OnModuleInit, OnModuleDestroy {
       maxRetriesPerRequest: 1,
       connectTimeout: 5_000,
       commandTimeout: 3_000,
-      // Keep reconnect attempts bounded; never block the event loop forever.
-      retryStrategy: (times) =>
-        times > 10 ? null : Math.min(times * 500, 5_000),
+      // Bounded exponential/linear backoff; keep reconnecting until explicitly closed.
+      retryStrategy: (times) => Math.min(times * 500, 5_000),
       // Do not let ioredis lazily hold the connection open without limits.
       lazyConnect: false,
     });

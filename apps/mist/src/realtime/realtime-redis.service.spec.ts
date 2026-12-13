@@ -9,6 +9,7 @@ import { RealtimeRedisService } from './realtime-redis.service';
 interface FakeClient {
   url: string;
   opts: unknown;
+  status: string;
   on: jest.Mock;
   disconnect: jest.Mock;
   emit: (event: string, ...args: unknown[]) => void;
@@ -19,6 +20,7 @@ function makeFakeClient(url = '', opts: unknown = {}): FakeClient {
   const client: FakeClient = {
     url,
     opts,
+    status: 'ready',
     on: jest.fn((event: string, cb: (...args: unknown[]) => void) => {
       handlers[event] = cb;
       return client;
@@ -75,14 +77,47 @@ describe('RealtimeRedisService', () => {
     expect(service.isAvailable()).toBe(false);
   });
 
-  it('is available when mode=shadow and a URL is set', () => {
+  it('P0-7: is available only when configured AND client status is ready', async () => {
     const service = new RealtimeRedisService(
       makeConfig({
         MIST_REALTIME_REDIS_URL: 'redis://localhost:6379',
         REALTIME_PRODUCTIZATION_MODE: 'shadow',
       }),
     );
+    // Before init, client is null -> unavailable
+    expect(service.isConfigured()).toBe(true);
+    expect(service.isAvailable()).toBe(false);
+
+    await service.onModuleInit();
+    const client = service.client as unknown as FakeClient;
     expect(service.isAvailable()).toBe(true);
+
+    client.status = 'reconnecting';
+    expect(service.isAvailable()).toBe(false);
+
+    client.status = 'ready';
+    expect(service.isAvailable()).toBe(true);
+  });
+
+  it('P0-7: uses bounded continuous retryStrategy even after 10 attempts', async () => {
+    const service = new RealtimeRedisService(
+      makeConfig({
+        MIST_REALTIME_REDIS_URL: 'redis://localhost:6379',
+        REALTIME_PRODUCTIZATION_MODE: 'shadow',
+      }),
+    );
+
+    await service.onModuleInit();
+
+    const callArgs = MockedRedis.mock.calls[0] as [
+      string,
+      { retryStrategy: (times: number) => number | null },
+    ];
+    const { retryStrategy } = callArgs[1];
+    expect(retryStrategy(1)).toBe(500);
+    expect(retryStrategy(10)).toBe(5_000);
+    expect(retryStrategy(11)).toBe(5_000);
+    expect(retryStrategy(100)).toBe(5_000);
   });
 
   it('does NOT create a Redis client on init when mode=off', async () => {

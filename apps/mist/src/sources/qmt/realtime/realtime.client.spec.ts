@@ -13,6 +13,9 @@ const mockInstances: Array<{
   url: unknown;
   options: unknown;
   emit: (event: string, ...args: unknown[]) => void;
+  send: jest.Mock;
+  close: jest.Mock;
+  terminate: jest.Mock;
 }> = [];
 jest.mock('ws', () => {
   class MockWebSocket {
@@ -24,6 +27,9 @@ jest.mock('ws', () => {
       string,
       Array<(...args: unknown[]) => void>
     > = {};
+    send = jest.fn();
+    close = jest.fn();
+    terminate = jest.fn();
     constructor(url: unknown, options?: unknown) {
       this.url = url;
       this.options = options;
@@ -34,12 +40,6 @@ jest.mock('ws', () => {
     }
     emit(event: string, ...args: unknown[]): void {
       this.handlers[event]?.forEach((h) => h(...args));
-    }
-    send(): void {
-      /* noop */
-    }
-    close(): void {
-      /* noop */
     }
   }
   return { __esModule: true, default: MockWebSocket };
@@ -383,5 +383,91 @@ describe('QmtRealtimeClient WS lifecycle logging', () => {
         securityId: 1,
       }),
     );
+  });
+
+  describe('P0-10: generation isolation and heartbeat protection', () => {
+    it('ignores stale close/error/message events from a superseded socket without affecting the active connection', () => {
+      const { client, store } = createClient({
+        QMT_WS_RECONNECT_DELAY_MS: 1_000,
+        QMT_WS_HEARTBEAT_INTERVAL_MS: 5_000,
+      });
+      client.onModuleInit();
+      const ws1 = mockInstances[0];
+      ws1.emit('open');
+      ws1.emit('message', message(buildReady()));
+
+      ws1.emit('close');
+      jest.advanceTimersByTime(1_000);
+      expect(mockInstances).toHaveLength(2);
+      const ws2 = mockInstances[1];
+      ws2.emit('open');
+      ws2.emit('message', message(buildReady()));
+      (store.markDisconnected as jest.Mock).mockClear();
+      (store.setError as jest.Mock).mockClear();
+
+      ws1.emit('error', new Error('stale qmt error'));
+      ws1.emit('close');
+      jest.advanceTimersByTime(1_000);
+
+      expect(mockInstances).toHaveLength(2);
+      expect(store.setError).not.toHaveBeenCalled();
+      expect(store.markDisconnected).not.toHaveBeenCalled();
+
+      jest.advanceTimersByTime(5_000);
+      expect(ws2.send).toHaveBeenCalledWith(JSON.stringify({ type: 'ping' }));
+      client.onModuleDestroy();
+    });
+
+    it('catches heartbeat ping send errors without throwing uncaught exceptions', () => {
+      const { client } = createClient({ QMT_WS_HEARTBEAT_INTERVAL_MS: 1_000 });
+      client.onModuleInit();
+      const ws = mockInstances[0];
+      ws.send.mockImplementation(() => {
+        throw new Error('qmt socket closing');
+      });
+      ws.emit('open');
+
+      expect(() => jest.advanceTimersByTime(1_000)).not.toThrow();
+      expect(
+        warnSpy.mock.calls.some((c) =>
+          String(c[0]).includes('event=heartbeat_send_failed'),
+        ),
+      ).toBe(true);
+      client.onModuleDestroy();
+    });
+
+    it('terminates zombie connection and reconnects after 2x heartbeat interval without pong/activity, but resets on pong', () => {
+      const { client } = createClient({
+        QMT_WS_HEARTBEAT_INTERVAL_MS: 1_000,
+        QMT_WS_RECONNECT_DELAY_MS: 500,
+      });
+      client.onModuleInit();
+      const ws1 = mockInstances[0];
+      ws1.terminate.mockImplementation(() => {
+        ws1.emit('close');
+      });
+      ws1.emit('open');
+
+      jest.advanceTimersByTime(1_000);
+      expect(ws1.send).toHaveBeenCalledTimes(1);
+      jest.advanceTimersByTime(200);
+      ws1.emit('pong');
+
+      jest.advanceTimersByTime(800);
+      expect(ws1.terminate).not.toHaveBeenCalled();
+      expect(ws1.send).toHaveBeenCalledTimes(2);
+
+      jest.advanceTimersByTime(2_000);
+      expect(ws1.terminate).toHaveBeenCalledTimes(1);
+      expect(
+        warnSpy.mock.calls.some((c) =>
+          String(c[0]).includes('event=heartbeat_timeout'),
+        ),
+      ).toBe(true);
+
+      jest.advanceTimersByTime(500);
+      expect(mockInstances).toHaveLength(2);
+      client.onModuleDestroy();
+    });
   });
 });

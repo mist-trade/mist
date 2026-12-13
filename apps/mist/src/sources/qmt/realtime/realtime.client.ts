@@ -77,6 +77,7 @@ export class QmtRealtimeClient
   private pendingControl: PendingControl | null = null;
   private connectionId = 0;
   private lastMessageAt: string | null = null;
+  private lastActivityAtMs = 0;
 
   constructor(
     config: ConfigService,
@@ -115,8 +116,15 @@ export class QmtRealtimeClient
 
   onModuleDestroy(): void {
     this.shuttingDown = true;
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.transportReady = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
     this.settleDisconnected();
     this.subscriptionRuntime?.unregisterControl(DataSource.QMT, this);
     this.ws?.close();
@@ -215,36 +223,105 @@ export class QmtRealtimeClient
 
   private connect(): void {
     if (this.shuttingDown) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    const previousWs = this.ws;
+    this.transportReady = false;
     const connectionId = ++this.connectionId;
     this.logger.log(
       `qmt realtime ws event=connecting connectionId=${connectionId} wsUrl=${this.wsUrl}`,
     );
-    this.ws = new WebSocket(this.wsUrl, {
+    const ws = new WebSocket(this.wsUrl, {
       maxPayload: WS_MAX_PAYLOAD_BYTES,
       perMessageDeflate: WS_PER_MESSAGE_DEFLATE,
     });
-    this.ws.on('open', () => {
+    this.ws = ws;
+    if (previousWs) {
+      try {
+        if (typeof previousWs.terminate === 'function') {
+          previousWs.terminate();
+        } else {
+          previousWs.close();
+        }
+      } catch {
+        // Ignore cleanup errors on superseded socket.
+      }
+    }
+    const isCurrent = (): boolean =>
+      ws === this.ws && connectionId === this.connectionId;
+
+    ws.on('open', () => {
+      if (!isCurrent()) return;
       this.transportReady = false;
+      this.lastActivityAtMs = Date.now();
       this.logger.log(
         `qmt realtime ws event=connected connectionId=${connectionId}`,
       );
+      if (this.heartbeatTimer) {
+        clearInterval(this.heartbeatTimer);
+      }
+      const heartbeatTimeoutMs = this.heartbeatIntervalMs * 2;
       this.heartbeatTimer = setInterval(() => {
-        if (this.ws?.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({ type: 'ping' }));
+        if (!isCurrent() || this.shuttingDown) return;
+        const idleMs = Date.now() - this.lastActivityAtMs;
+        if (idleMs >= heartbeatTimeoutMs) {
+          this.logger.warn(
+            `qmt realtime ws event=heartbeat_timeout connectionId=${connectionId} idleMs=${idleMs} timeoutMs=${heartbeatTimeoutMs}`,
+          );
+          if (this.heartbeatTimer) {
+            clearInterval(this.heartbeatTimer);
+            this.heartbeatTimer = null;
+          }
+          try {
+            if (typeof ws.terminate === 'function') {
+              ws.terminate();
+            } else {
+              ws.close();
+            }
+          } catch (error) {
+            this.logger.warn(
+              `qmt realtime ws event=heartbeat_terminate_failed connectionId=${connectionId} errorMessage=${toErrorMessage(error)}`,
+            );
+          }
+          return;
+        }
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          } catch (error) {
+            this.logger.warn(
+              `qmt realtime ws event=heartbeat_send_failed connectionId=${connectionId} errorMessage=${toErrorMessage(error)}`,
+            );
+          }
         }
       }, this.heartbeatIntervalMs);
     });
-    this.ws.on('message', (data: WebSocket.RawData) => {
+    ws.on('message', (data: WebSocket.RawData) => {
+      if (!isCurrent()) return;
+      this.lastActivityAtMs = Date.now();
       this.lastMessageAt = new Date().toISOString();
       this.handleMessage(data.toString());
     });
-    this.ws.on('error', (error) => {
+    ws.on('pong', () => {
+      if (!isCurrent()) return;
+      this.lastActivityAtMs = Date.now();
+    });
+    ws.on('error', (error) => {
+      if (!isCurrent()) return;
       this.logger.error(
         `qmt realtime ws event=error connectionId=${connectionId} errorMessage=${error.message} lastMessageAt=${this.lastMessageAt ?? '-'}`,
       );
       this.store.setError('QMT_REALTIME_WS_ERROR', error.message);
     });
-    this.ws.on('close', () => {
+    ws.on('close', () => {
+      if (!isCurrent()) return;
+      this.ws = null;
       this.transportReady = false;
       if (this.shuttingDown) {
         this.logger.log(
@@ -267,10 +344,10 @@ export class QmtRealtimeClient
         this.logger.log(
           `qmt realtime ws event=reconnecting connectionId=${connectionId} reconnectDelayMs=${this.reconnectDelayMs}`,
         );
-        this.reconnectTimer = setTimeout(
-          () => this.connect(),
-          this.reconnectDelayMs,
-        );
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          this.connect();
+        }, this.reconnectDelayMs);
       }
     });
   }

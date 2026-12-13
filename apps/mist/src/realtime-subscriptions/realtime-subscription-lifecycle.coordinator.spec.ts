@@ -524,6 +524,46 @@ describe('RealtimeSubscriptionLifecycleCoordinator', () => {
     expect(calls).not.toContain('unsubscribe:');
     await coordinator.onModuleDestroy();
   });
+
+  it('P0-9: replays connectionId when realtime.ready arrives before Coordinator finishes runtimeConfig.refresh()', async () => {
+    const runtime = new RealtimeSubscriptionRuntimeRegistry();
+    const calls: string[] = [];
+    const control = buildControl(calls);
+    runtime.registerControl(DataSource.TDX, control);
+
+    let releaseRefresh!: () => void;
+    const runtimeConfig = {
+      getAutoReconcileCached: jest.fn(() => true),
+      refresh: jest.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseRefresh = resolve;
+          }),
+      ),
+    } as never;
+
+    const coordinator = new RealtimeSubscriptionLifecycleCoordinator(
+      { createQueryBuilder: () => buildQuery(['600030.SH']) } as never,
+      new ConfigService({}),
+      runtime,
+      fixedClock('2026-08-04T02:00:00Z'),
+      new RealtimeSubscriptionLifecycleObservationStore(),
+      allowlistBoundary(),
+      ingressBoundary(),
+      runtimeConfig,
+      new SchedulerRegistry(),
+    );
+
+    const initPromise = coordinator.onModuleInit();
+    // WS becomes ready while Coordinator is still awaiting runtimeConfig.refresh()
+    runtime.observeAcceptedReady(DataSource.TDX, 42);
+    releaseRefresh();
+    await initPromise;
+    await settleRounds();
+
+    expect(calls).toEqual(['get', 'sync:600030.SH', 'get']);
+    await coordinator.onModuleDestroy();
+  });
 });
 
 describe('isIntradayAddWindow', () => {

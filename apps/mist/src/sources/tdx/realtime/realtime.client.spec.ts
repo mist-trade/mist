@@ -12,6 +12,9 @@ const mockInstances: Array<{
   url: unknown;
   options: unknown;
   emit: (event: string, ...args: unknown[]) => void;
+  send: jest.Mock;
+  close: jest.Mock;
+  terminate: jest.Mock;
 }> = [];
 jest.mock('ws', () => {
   class MockWebSocket {
@@ -23,6 +26,9 @@ jest.mock('ws', () => {
       string,
       Array<(...args: unknown[]) => void>
     > = {};
+    send = jest.fn();
+    close = jest.fn();
+    terminate = jest.fn();
     constructor(url: unknown, options?: unknown) {
       this.url = url;
       this.options = options;
@@ -33,12 +39,6 @@ jest.mock('ws', () => {
     }
     emit(event: string, ...args: unknown[]): void {
       this.handlers[event]?.forEach((h) => h(...args));
-    }
-    send(): void {
-      /* noop */
-    }
-    close(): void {
-      /* noop */
     }
   }
   return { __esModule: true, default: MockWebSocket };
@@ -311,5 +311,97 @@ describe('TdxRealtimeClient WS lifecycle logging', () => {
     ws.emit('open');
 
     expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 30_000);
+  });
+
+  describe('P0-10: generation isolation and heartbeat protection', () => {
+    it('ignores stale close/error/message events from a superseded socket without affecting the active connection', () => {
+      const { client, store } = createClient({
+        TDX_WS_RECONNECT_DELAY_MS: 1_000,
+        TDX_WS_HEARTBEAT_INTERVAL_MS: 5_000,
+      });
+      client.onModuleInit();
+      const ws1 = mockInstances[0];
+      ws1.emit('open');
+      ws1.emit('message', message(buildReady()));
+
+      // Close ws1 and advance timer so ws2 is created
+      ws1.emit('close');
+      jest.advanceTimersByTime(1_000);
+      expect(mockInstances).toHaveLength(2);
+      const ws2 = mockInstances[1];
+      ws2.emit('open');
+      ws2.emit('message', message(buildReady()));
+      (store.markDisconnected as jest.Mock).mockClear();
+      (store.setError as jest.Mock).mockClear();
+
+      // Stale ws1 emits late error and close -> must be completely ignored
+      ws1.emit('error', new Error('stale socket error'));
+      ws1.emit('close');
+      jest.advanceTimersByTime(1_000);
+
+      expect(mockInstances).toHaveLength(2);
+      expect(store.setError).not.toHaveBeenCalled();
+      expect(store.markDisconnected).not.toHaveBeenCalled();
+
+      // Heartbeat on ws2 still works
+      jest.advanceTimersByTime(5_000);
+      expect(ws2.send).toHaveBeenCalledWith(JSON.stringify({ type: 'ping' }));
+      client.onModuleDestroy();
+    });
+
+    it('catches heartbeat ping send errors without throwing uncaught exceptions', () => {
+      const { client } = createClient({ TDX_WS_HEARTBEAT_INTERVAL_MS: 1_000 });
+      client.onModuleInit();
+      const ws = mockInstances[0];
+      ws.send.mockImplementation(() => {
+        throw new Error('socket closing');
+      });
+      ws.emit('open');
+
+      expect(() => jest.advanceTimersByTime(1_000)).not.toThrow();
+      expect(
+        warnSpy.mock.calls.some((c) =>
+          String(c[0]).includes('event=heartbeat_send_failed'),
+        ),
+      ).toBe(true);
+      client.onModuleDestroy();
+    });
+
+    it('terminates zombie connection and reconnects after 2x heartbeat interval without pong/activity, but resets on pong', () => {
+      const { client } = createClient({
+        TDX_WS_HEARTBEAT_INTERVAL_MS: 1_000,
+        TDX_WS_RECONNECT_DELAY_MS: 500,
+      });
+      client.onModuleInit();
+      const ws1 = mockInstances[0];
+      ws1.terminate.mockImplementation(() => {
+        ws1.emit('close');
+      });
+      ws1.emit('open');
+
+      // 1st heartbeat at 1s sends ping; server responds with pong at 1.2s
+      jest.advanceTimersByTime(1_000);
+      expect(ws1.send).toHaveBeenCalledTimes(1);
+      jest.advanceTimersByTime(200);
+      ws1.emit('pong');
+
+      // At 2s, elapsed since pong (0.8s) < 2s -> still alive, sends 2nd ping
+      jest.advanceTimersByTime(800);
+      expect(ws1.terminate).not.toHaveBeenCalled();
+      expect(ws1.send).toHaveBeenCalledTimes(2);
+
+      // Advance 2s with no pong/message (at 4s, idle = 2.8s >= 2s) -> timeout terminates & schedules reconnect
+      jest.advanceTimersByTime(2_000);
+      expect(ws1.terminate).toHaveBeenCalledTimes(1);
+      expect(
+        warnSpy.mock.calls.some((c) =>
+          String(c[0]).includes('event=heartbeat_timeout'),
+        ),
+      ).toBe(true);
+
+      jest.advanceTimersByTime(500);
+      expect(mockInstances).toHaveLength(2);
+      client.onModuleDestroy();
+    });
   });
 });

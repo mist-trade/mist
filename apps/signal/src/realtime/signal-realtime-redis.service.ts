@@ -1,11 +1,13 @@
 import {
   Inject,
   Injectable,
+  Logger,
   OnModuleDestroy,
   OnModuleInit,
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { toErrorMessage } from '@app/utils';
 import Redis from 'ioredis';
 
 export const SIGNAL_MARKET_REDIS_CLIENT = Symbol('SIGNAL_MARKET_REDIS_CLIENT');
@@ -14,6 +16,7 @@ export const SIGNAL_MARKET_REDIS_CLIENT = Symbol('SIGNAL_MARKET_REDIS_CLIENT');
 export class SignalRealtimeRedisService
   implements OnModuleInit, OnModuleDestroy
 {
+  private readonly logger = new Logger(SignalRealtimeRedisService.name);
   private ownedClient: Redis | null = null;
 
   constructor(
@@ -36,13 +39,22 @@ export class SignalRealtimeRedisService
       maxRetriesPerRequest: 1,
       connectTimeout: 5_000,
       commandTimeout: 3_000,
-      retryStrategy: (times) =>
-        times > 10 ? null : Math.min(times * 500, 5_000),
+      retryStrategy: (times) => Math.min(times * 500, 5_000),
       lazyConnect: true,
     });
-    client.on('error', () => undefined);
+    client.on('error', (err) => {
+      this.logger.error(`Signal market Redis error: ${toErrorMessage(err)}`);
+    });
+    client.on('reconnecting', (delay: number) => {
+      this.logger.warn(`Signal market Redis reconnecting in ${delay}ms`);
+    });
     await client.connect();
     this.ownedClient = client;
+  }
+
+  /** True when the underlying Redis client is connected and ready. */
+  isAvailable(): boolean {
+    return (this.injectedClient ?? this.ownedClient)?.status === 'ready';
   }
 
   get client(): Redis {

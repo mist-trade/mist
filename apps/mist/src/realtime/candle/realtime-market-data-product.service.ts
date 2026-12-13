@@ -182,7 +182,7 @@ export class RealtimeMarketDataProductService
   onModuleInit(): void {
     if (
       this.mode === REALTIME_PRODUCTIZATION_MODES.OFF ||
-      !this.redis.isAvailable()
+      !this.isRedisEnabled()
     )
       return;
     this.initializeStartupBoundary();
@@ -222,7 +222,7 @@ export class RealtimeMarketDataProductService
    * snapshot to the per-market-series queue for ordered aggregation + Redis writes.
    */
   handleSnapshot(snapshot: CanonicalRealtimeSnapshot): void {
-    if (this.stopping || this.mode === 'off' || !this.redis.isAvailable()) {
+    if (this.stopping || this.mode === 'off' || !this.isRedisEnabled()) {
       const reason = this.stopping
         ? 'stopping'
         : this.mode === 'off'
@@ -1154,6 +1154,12 @@ export class RealtimeMarketDataProductService
     } catch {
       return false;
     }
+  }
+
+  private isRedisEnabled(): boolean {
+    return typeof this.redis.isConfigured === 'function'
+      ? this.redis.isConfigured()
+      : this.redis.isAvailable();
   }
 
   private currentTradingDay(nowMs: number): string | null {

@@ -18,6 +18,7 @@ export type RealtimeSubscriptionDisconnectListener = (
 interface RuntimeSourceState {
   control: RealtimeSubscriptionControl;
   connectionId: number | null;
+  acceptedAt: Date | null;
 }
 
 /**
@@ -40,7 +41,7 @@ export class RealtimeSubscriptionRuntimeRegistry {
     source: RealtimeSubscriptionSource,
     control: RealtimeSubscriptionControl,
   ): void {
-    this.sources.set(source, { control, connectionId: null });
+    this.sources.set(source, { control, connectionId: null, acceptedAt: null });
   }
 
   unregisterControl(
@@ -59,6 +60,7 @@ export class RealtimeSubscriptionRuntimeRegistry {
     const current = this.sources.get(source);
     if (!current || current.connectionId === connectionId) return;
     current.connectionId = connectionId;
+    current.acceptedAt = acceptedAt;
     const observation = { source, connectionId, acceptedAt };
     for (const listener of this.readyListeners) listener(observation);
   }
@@ -70,11 +72,21 @@ export class RealtimeSubscriptionRuntimeRegistry {
     const current = this.sources.get(source);
     if (current?.connectionId !== connectionId) return;
     current.connectionId = null;
+    current.acceptedAt = null;
     for (const listener of this.disconnectListeners) listener(source);
   }
 
   subscribeReady(listener: RealtimeSubscriptionReadyListener): () => void {
     this.readyListeners.add(listener);
+    for (const [source, state] of this.sources) {
+      if (state.connectionId !== null) {
+        listener({
+          source,
+          connectionId: state.connectionId,
+          acceptedAt: state.acceptedAt ?? new Date(),
+        });
+      }
+    }
     return () => this.readyListeners.delete(listener);
   }
 

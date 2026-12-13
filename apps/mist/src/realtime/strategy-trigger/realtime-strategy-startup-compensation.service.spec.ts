@@ -92,6 +92,44 @@ describe('RealtimeStrategyStartupCompensationService', () => {
       submitted: 0,
     });
   });
+
+  it('waits for Redis ready when connecting at startup instead of failing immediately', async () => {
+    const day = '20260804';
+    const hashes = new Map<string, Record<string, string>>();
+    seedSealed(hashes, day, 'tdx', 1, 1_785_825_840_000, 10);
+    const handoff = { publish: jest.fn().mockResolvedValue(undefined) };
+    const listeners: Record<string, Array<() => void>> = {};
+    const client = {
+      status: 'connecting',
+      once: jest.fn((event: string, cb: () => void) => {
+        (listeners[event] ??= []).push(cb);
+      }),
+      off: jest.fn(),
+      hgetall: (key: string) => hashes.get(key) ?? {},
+    };
+    const service = new RealtimeStrategyStartupCompensationService(
+      {
+        client,
+        isConfigured: () => true,
+        isAvailable: () => false,
+      } as never,
+      {
+        list: (source: DataSource) =>
+          source === DataSource.TDX ? [{ securityId: 1, formatCode: '1' }] : [],
+      } as never,
+      { nowDate: () => new Date('2026-08-04T07:00:00.000Z') } as never,
+      handoff,
+    );
+
+    const bootstrapPromise = service.onApplicationBootstrap();
+    // Simulate Redis finishing handshake right after bootstrap starts
+    client.status = 'ready';
+    listeners['ready']?.forEach((cb) => cb());
+    await bootstrapPromise;
+
+    expect(handoff.publish).toHaveBeenCalledTimes(1);
+    expect(service.snapshot()).toEqual({ outcome: 'completed', submitted: 1 });
+  });
 });
 
 function seedSealed(

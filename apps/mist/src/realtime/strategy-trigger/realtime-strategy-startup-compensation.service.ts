@@ -29,6 +29,8 @@ import { RealtimeStrategyHandoffObservabilityService } from './realtime-strategy
 
 export type StartupCompensationOutcome = 'not_enabled' | 'completed' | 'failed';
 
+const STARTUP_REDIS_READY_TIMEOUT_MS = 5_000;
+
 /** One bounded, same-day best-effort recovery pass. It is not a reconciler. */
 @Injectable()
 export class RealtimeStrategyStartupCompensationService
@@ -79,10 +81,15 @@ export class RealtimeStrategyStartupCompensationService
   }
 
   private async runOnce(): Promise<void> {
+    const redisEnabled =
+      typeof this.redis.isConfigured === 'function'
+        ? this.redis.isConfigured()
+        : this.redis.isAvailable();
     const client = this.redis.client;
-    if (!client || !this.redis.isAvailable()) {
+    if (!client || !redisEnabled) {
       throw new Error('current-day market Redis is unavailable');
     }
+    await this.waitForRedisReady(client);
     const tradingDay = shanghaiDayCompact(this.clock.nowDate());
     const triggers: CandleFinalizedTriggerV1[] = [];
     for (const source of [DataSource.TDX, DataSource.QMT] as const) {
@@ -102,6 +109,44 @@ export class RealtimeStrategyStartupCompensationService
       await this.handoff!.publish(trigger);
       this.submitted += 1;
     }
+  }
+
+  private async waitForRedisReady(client: Redis): Promise<void> {
+    if (!client.status || client.status === 'ready') {
+      return;
+    }
+    if (typeof client.once !== 'function') {
+      throw new Error('current-day market Redis is unavailable');
+    }
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        const remove = (client.off ?? client.removeListener)?.bind(client);
+        remove?.('ready', onReady);
+        remove?.('end', onEnd);
+      };
+      const onReady = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const onEnd = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('current-day market Redis is unavailable'));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('current-day market Redis is unavailable'));
+      }, STARTUP_REDIS_READY_TIMEOUT_MS);
+      client.once('ready', onReady);
+      client.once('end', onEnd);
+    });
   }
 }
 

@@ -1204,5 +1204,31 @@ describe('RealtimeMarketDataProductService', () => {
         t0 + 70_000,
       );
     });
+
+    it('P0-7 follow-up: handleSnapshot keeps aggregating in memory during connecting/reconnecting when Redis is configured', async () => {
+      const harness = makeRedisHarness();
+      (harness.client as any).status = 'reconnecting';
+      harness.redis.isConfigured = jest.fn().mockReturnValue(true);
+      harness.redis.isAvailable = jest.fn().mockReturnValue(false);
+
+      const aggregator = new OpenCandleAggregator();
+      const applySpy = jest.spyOn(aggregator, 'applySnapshot');
+      const fixedNow = Date.parse('2026-07-28T01:30:30.000Z');
+      const service = new RealtimeMarketDataProductService(
+        makeConfig('shadow'),
+        { now: () => fixedNow } as any,
+        harness.redis,
+        aggregator,
+        { seal: jest.fn(), discardDue: jest.fn() } as any,
+        emptyAllowlist,
+      );
+
+      service.handleSnapshot(makeSnapshot({ eventTime: sh(9, 30, 5) }));
+      await (
+        service as unknown as { queue: { drain: () => Promise<void> } }
+      ).queue.drain();
+
+      expect(applySpy).toHaveBeenCalledTimes(1);
+    });
   });
 });

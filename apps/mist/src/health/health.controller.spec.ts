@@ -94,4 +94,29 @@ describe('HealthController (mist)', () => {
       allowlistCount: 0,
     });
   });
+
+  it('reports redisAvailable: false when real RealtimeRedisService client is connecting or reconnecting', () => {
+    const fakeClient = { status: 'reconnecting' } as any;
+    const realRedis = new RealtimeRedisService(
+      {
+        get: (key: string) =>
+          key === 'MIST_REALTIME_REDIS_URL'
+            ? 'redis://localhost:6379'
+            : key === 'REALTIME_PRODUCTIZATION_MODE'
+              ? 'on'
+              : undefined,
+      } as any,
+      fakeClient,
+    );
+    const health = new HealthController(
+      mockConfigService as any,
+      realRedis,
+      mockAllowlistService as any,
+      mockRuntimeConfigService as any,
+    );
+
+    expect(health.getHealth().redisAvailable).toBe(false);
+    fakeClient.status = 'ready';
+    expect(health.getHealth().redisAvailable).toBe(true);
+  });
 });

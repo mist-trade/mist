@@ -16,6 +16,7 @@ async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   app.useBodyParser('json', { limit: EXPRESS_JSON_BODY_LIMIT });
   app.useLogger(app.get(Logger));
+  app.enableShutdownHooks();
   const productizationMode =
     app.get(ConfigService).get<string>('REALTIME_PRODUCTIZATION_MODE') ??
     DEFAULT_PRODUCTIZATION_MODE;

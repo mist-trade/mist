@@ -55,6 +55,30 @@ describe('RealtimeSubscriptionRuntimeRegistry', () => {
     registry.unregisterControl(DataSource.QMT, control);
     expect(registry.getReadyControl(DataSource.QMT)).toBeNull();
   });
+
+  it('P0-9: replays an already-ready connectionId immediately when subscribeReady() registers late', () => {
+    const registry = new RealtimeSubscriptionRuntimeRegistry();
+    const control = buildControl();
+    const acceptedAt = new Date('2026-08-04T01:00:00Z');
+    registry.registerControl(DataSource.TDX, control);
+    registry.observeAcceptedReady(DataSource.TDX, 5, acceptedAt);
+
+    const lateListener = jest.fn();
+    const unsubscribe = registry.subscribeReady(lateListener);
+
+    expect(lateListener).toHaveBeenCalledTimes(1);
+    expect(lateListener).toHaveBeenCalledWith({
+      source: DataSource.TDX,
+      connectionId: 5,
+      acceptedAt,
+    });
+
+    unsubscribe();
+    registry.observeDisconnected(DataSource.TDX, 5);
+    const afterDisconnectListener = jest.fn();
+    registry.subscribeReady(afterDisconnectListener);
+    expect(afterDisconnectListener).not.toHaveBeenCalled();
+  });
 });
 
 function buildControl(): RealtimeSubscriptionControl {
