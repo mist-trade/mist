@@ -69,7 +69,6 @@ import { RealtimeStrategyHandoffObservabilityService } from '../strategy-trigger
 const DUE_SCAN_INTERVAL_MS = 1_000;
 const FINALIZATION_HARD_HORIZON_MS = 60_000;
 const QUANTITY_MISSING_WARN_THROTTLE_MS = 60_000;
-const TRADING_DAY_GUARD_TTL_MS = 60 * 60 * 1_000;
 
 interface ExpectedSeriesState {
   securityId: number;
@@ -126,11 +125,6 @@ export class RealtimeMarketDataProductService
   private dueScanFailureCount = 0;
   private dueRegistrationFailureCount = 0;
   private finalizationHorizonExceededCount = 0;
-  private tradingDayGuardCache: {
-    tradingDay: string;
-    isTrading: boolean;
-    checkedAtMs: number;
-  } | null = null;
 
   constructor(
     private readonly config: ConfigService,
@@ -1096,33 +1090,12 @@ export class RealtimeMarketDataProductService
     if (!this.timezoneService) {
       return true;
     }
-    const tradingDay = formatTradingDayString(nowMs);
-    if (
-      this.tradingDayGuardCache &&
-      this.tradingDayGuardCache.tradingDay === tradingDay &&
-      nowMs - this.tradingDayGuardCache.checkedAtMs < TRADING_DAY_GUARD_TTL_MS
-    ) {
-      return this.tradingDayGuardCache.isTrading;
-    }
     try {
-      const isTrading = await this.timezoneService.isTradingDay(
-        new Date(nowMs),
-      );
-      this.tradingDayGuardCache = {
-        tradingDay,
-        isTrading,
-        checkedAtMs: nowMs,
-      };
-      return isTrading;
+      return await this.timezoneService.isTradingDay(new Date(nowMs));
     } catch (error) {
       this.logger.warn(
-        `Trading day guard check failed for ${tradingDay}, keeping scanner active with cooldown: ${toErrorMessage(error)}`,
+        `Trading day guard check failed, keeping scanner active: ${toErrorMessage(error)}`,
       );
-      this.tradingDayGuardCache = {
-        tradingDay,
-        isTrading: true,
-        checkedAtMs: nowMs,
-      };
       return true;
     }
   }

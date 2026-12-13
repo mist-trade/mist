@@ -32,14 +32,20 @@ describe('type-guards', () => {
   });
 
   describe('isRfc3339', () => {
-    it('validates RFC3339 timestamp strings', () => {
+    it('validates RFC3339 timestamp strings with or without milliseconds and Z/+08:00 offsets', () => {
       expect(isRfc3339('2026-10-11T12:00:00Z')).toBe(true);
       expect(isRfc3339('2026-10-11T12:00:00.123Z')).toBe(true);
+      expect(isRfc3339('2026-10-11T12:00:00.123456789+08:00')).toBe(true);
       expect(isRfc3339('2026-10-11T20:00:00+08:00')).toBe(true);
+      expect(isRfc3339('2026-10-11T07:00:00-05:00')).toBe(true);
     });
 
     it('rejects invalid timestamps or non-strings', () => {
       expect(isRfc3339('2026-10-11')).toBe(false);
+      expect(isRfc3339('2026-10-11 12:00:00Z')).toBe(false);
+      expect(isRfc3339('2026-10-11T12:00:00')).toBe(false);
+      expect(isRfc3339('2026-10-11T25:00:00Z')).toBe(false);
+      expect(isRfc3339('2026-13-11T12:00:00Z')).toBe(false);
       expect(isRfc3339('invalid')).toBe(false);
       expect(isRfc3339(123456789)).toBe(false);
       expect(isRfc3339(null)).toBe(false);

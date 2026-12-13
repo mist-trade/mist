@@ -21,6 +21,8 @@ import {
 } from './trading-session.util';
 
 const TRADING_DAY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const TRADING_DAY_FALLBACK_CACHE_TTL_MS = 60 * 1000;
+const MAX_TRADING_DAY_CACHE_ENTRIES = 400;
 const DEFAULT_SZSE_TIMEOUT_MS = 10_000;
 const DEFAULT_LOOKBACK_DAYS = 10;
 const SZSE_TRADING_FLAG = '1';
@@ -48,20 +50,12 @@ export class TimezoneService {
 
   /**
    * Trading day cache.
-   * Key: 'yyyy-MM-dd', Value: boolean (true = trading day, false = non-trading day)
+   * Key: 'yyyy-MM-dd', Value: { isTradingDay, expiresAt }
    */
-  private tradingDayCache: Map<string, boolean> = new Map();
-
-  /**
-   * Cache expiry time (in milliseconds). Default: 24 hours.
-   */
-  private readonly cacheExpiry = TRADING_DAY_CACHE_TTL_MS;
-
-  /**
-   * Cache timestamp map.
-   * Key: 'yyyy-MM-dd', Value: timestamp when the entry was cached
-   */
-  private cacheTimestamps: Map<string, number> = new Map();
+  private readonly tradingDayCache = new Map<
+    string,
+    { isTradingDay: boolean; expiresAt: number }
+  >();
 
   /**
    * Single-flight in-progress month queries keyed by 'yyyy-MM'.
@@ -202,15 +196,23 @@ export class TimezoneService {
         return fromMonth;
       }
 
-      this.setCachedTradingDay(dateKey, false);
+      const ttl =
+        monthMap.size > 0
+          ? TRADING_DAY_CACHE_TTL_MS
+          : TRADING_DAY_FALLBACK_CACHE_TTL_MS;
+      this.setCachedTradingDay(dateKey, false, ttl);
       return false;
     } catch (error) {
       this.logger.error(
         `Failed to fetch trading day from SZSE API, using weekend fallback: ${error}`,
       );
-      // Fallback to weekend check
+      // Fallback to weekend check with short TTL so transient failures recover quickly
       const isWeekend = this.isWeekend(date);
-      this.setCachedTradingDay(dateKey, !isWeekend);
+      this.setCachedTradingDay(
+        dateKey,
+        !isWeekend,
+        TRADING_DAY_FALLBACK_CACHE_TTL_MS,
+      );
       return !isWeekend;
     }
   }
@@ -242,13 +244,11 @@ export class TimezoneService {
       }
 
       const monthMap = new Map<string, boolean>();
-      const cachedAt = Date.now();
       for (const day of tradingDays) {
         if (day && typeof day.jyrq === 'string') {
           const isTrading = day.jybz === SZSE_TRADING_FLAG;
           monthMap.set(day.jyrq, isTrading);
-          this.tradingDayCache.set(day.jyrq, isTrading);
-          this.cacheTimestamps.set(day.jyrq, cachedAt);
+          this.setCachedTradingDay(day.jyrq, isTrading);
         }
       }
 
@@ -280,28 +280,40 @@ export class TimezoneService {
    * Returns null if not cached or cache expired.
    */
   private getCachedTradingDay(dateKey: string): boolean | null {
-    const timestamp = this.cacheTimestamps.get(dateKey);
-    if (!timestamp) {
+    const entry = this.tradingDayCache.get(dateKey);
+    if (!entry) {
       return null;
     }
 
-    const now = Date.now();
-    if (now - timestamp > this.cacheExpiry) {
-      // Cache expired
+    if (Date.now() >= entry.expiresAt) {
       this.tradingDayCache.delete(dateKey);
-      this.cacheTimestamps.delete(dateKey);
       return null;
     }
 
-    return this.tradingDayCache.get(dateKey) ?? null;
+    return entry.isTradingDay;
   }
 
   /**
-   * Set cached trading day status.
+   * Set cached trading day status with bounded capacity and TTL.
    */
-  private setCachedTradingDay(dateKey: string, isTradingDay: boolean): void {
-    this.tradingDayCache.set(dateKey, isTradingDay);
-    this.cacheTimestamps.set(dateKey, Date.now());
+  private setCachedTradingDay(
+    dateKey: string,
+    isTradingDay: boolean,
+    ttlMs = TRADING_DAY_CACHE_TTL_MS,
+  ): void {
+    if (
+      !this.tradingDayCache.has(dateKey) &&
+      this.tradingDayCache.size >= MAX_TRADING_DAY_CACHE_ENTRIES
+    ) {
+      const oldestKey = this.tradingDayCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.tradingDayCache.delete(oldestKey);
+      }
+    }
+    this.tradingDayCache.set(dateKey, {
+      isTradingDay,
+      expiresAt: Date.now() + ttlMs,
+    });
   }
 
   /**
@@ -310,7 +322,6 @@ export class TimezoneService {
    */
   clearTradingDayCache(): void {
     this.tradingDayCache.clear();
-    this.cacheTimestamps.clear();
     this.inFlightMonthQueries.clear();
   }
 }

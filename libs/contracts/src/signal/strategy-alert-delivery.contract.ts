@@ -19,7 +19,7 @@
  * NotificationChannel enum but are defined here as a local literal union.
  */
 import { createHash } from 'node:crypto';
-import { isRecord } from '@app/utils';
+import { isRecord, isRfc3339 } from '@app/utils';
 
 const SWEEP_FANOUT_DIGEST_ALGORITHM = 'sha256';
 const SWEEP_FANOUT_DIGEST_HEX_LENGTH = 16;
@@ -86,8 +86,6 @@ const CHANNEL_KEYS = Object.freeze([
 ]);
 const GROUP_KEYS_REQUIRED = Object.freeze(['securityId', 'effectiveTime']);
 const GROUP_KEYS_OPTIONAL = Object.freeze(['tradingDay']);
-const RFC3339_PATTERN =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const TRADING_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 function hasExactKeys(
@@ -129,11 +127,7 @@ function decodeGroup(
       `${jobName} group.securityId must be a positive safe integer`,
     );
   }
-  if (
-    typeof input.effectiveTime !== 'string' ||
-    !RFC3339_PATTERN.test(input.effectiveTime) ||
-    !Number.isFinite(Date.parse(input.effectiveTime))
-  ) {
+  if (!isRfc3339(input.effectiveTime)) {
     throw new TypeError(`${jobName} group.effectiveTime must be RFC3339`);
   }
   if (

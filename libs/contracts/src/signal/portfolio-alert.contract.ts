@@ -10,7 +10,7 @@
  * Pure TypeScript domain contract: zero NestJS/TypeORM/Redis/I/O dependencies.
  */
 import { createHash } from 'node:crypto';
-import { isRecord } from '@app/utils';
+import { isRecord, isRfc3339 } from '@app/utils';
 
 export const PORTFOLIO_ALERT_CONTRACT_VERSION = 1 as const;
 export const PORTFOLIO_ALERT_CONTEXT_KEY = 'portfolioAlert' as const;
@@ -134,8 +134,6 @@ export interface PortfolioAlertDedupeKeyInputV1 {
 const VALID_CATEGORIES: ReadonlySet<string> = new Set(
   PORTFOLIO_ALERT_EVENT_CATEGORIES,
 );
-const RFC3339_PATTERN =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const TRADING_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const NON_NEGATIVE_INT_STRING_PATTERN = /^\d+$/;
 const SIGNED_INT_STRING_PATTERN = /^-?\d+$/;
@@ -162,11 +160,7 @@ function isNonEmptyTrimmedString(value: unknown): value is string {
 }
 
 function isValidRfc3339(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    RFC3339_PATTERN.test(value) &&
-    Number.isFinite(Date.parse(value))
-  );
+  return isRfc3339(value);
 }
 
 function isValidTradingDay(value: unknown): value is string {

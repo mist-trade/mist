@@ -1159,7 +1159,7 @@ describe('RealtimeMarketDataProductService', () => {
       await scanAndDrain(service);
       clockMs += 1_000;
       await scanAndDrain(service);
-      expect(timezoneService.isTradingDay).toHaveBeenCalledTimes(1);
+      expect(timezoneService.isTradingDay).toHaveBeenCalledTimes(2);
       expect(harness.client.multi).not.toHaveBeenCalled();
       expect(harness.client.zrangebyscore).not.toHaveBeenCalled();
       expect(handoff.publish).not.toHaveBeenCalled();

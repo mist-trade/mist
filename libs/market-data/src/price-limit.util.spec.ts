@@ -43,6 +43,8 @@ describe('isEtfSecurity', () => {
   it('correctly recognizes all ETF code series including 516, 517, 56x', () => {
     expect(isEtfSecurity('510050')).toBe(true);
     expect(isEtfSecurity('512010.SH')).toBe(true);
+    expect(isEtfSecurity('SH512010')).toBe(true);
+    expect(isEtfSecurity('SZ159915')).toBe(true);
     expect(isEtfSecurity('516160')).toBe(true); // 产业 ETF
     expect(isEtfSecurity('517050')).toBe(true); // 港股通 ETF
     expect(isEtfSecurity('560010')).toBe(true); // 56x ETF
@@ -77,11 +79,15 @@ describe('isChiNextOrStarMarket', () => {
 });
 
 describe('isBseMarket', () => {
-  it('identifies Beijing Stock Exchange stock prefixes', () => {
+  it('identifies Beijing Stock Exchange stock prefixes across bare, suffixed, and prefixed formats', () => {
     expect(isBseMarket('832000')).toBe(true);
     expect(isBseMarket('430047.BJ')).toBe(true);
+    expect(isBseMarket('BJ430047')).toBe(true);
+    expect(isBseMarket('bj832000')).toBe(true);
     expect(isBseMarket('871981')).toBe(true);
     expect(isBseMarket('920002')).toBe(true);
+    expect(isBseMarket('920002.BJ')).toBe(true);
+    expect(isBseMarket('BJ920002')).toBe(true);
     expect(isBseMarket('600519')).toBe(false);
   });
 });

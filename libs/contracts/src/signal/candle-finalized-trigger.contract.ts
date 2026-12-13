@@ -1,5 +1,5 @@
 import type { StrategyTrigger } from '@app/market-data';
-import { isRecord } from '@app/utils';
+import { isRecord, isRfc3339 } from '@app/utils';
 
 export const STRATEGY_TRIGGER_BULLMQ_PREFIX = 'mist-bullmq';
 export const STRATEGY_TRIGGER_QUEUE_NAME = 'strategy-trigger';
@@ -42,8 +42,6 @@ const TRIGGER_KEYS = Object.freeze([
   'outcome',
   'triggerPrice',
 ]);
-const RFC3339_PATTERN =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export function decodeCandleFinalizedTriggerV1(
   input: unknown,
@@ -72,11 +70,7 @@ export function decodeCandleFinalizedTriggerV1(
   if (input.period !== '1m') {
     throw new TypeError('candle_finalized period must be 1m');
   }
-  if (
-    typeof input.triggerTime !== 'string' ||
-    !RFC3339_PATTERN.test(input.triggerTime) ||
-    !Number.isFinite(Date.parse(input.triggerTime))
-  ) {
+  if (!isRfc3339(input.triggerTime)) {
     throw new TypeError('candle_finalized triggerTime must be RFC3339');
   }
   if (input.outcome === 'sealed') {

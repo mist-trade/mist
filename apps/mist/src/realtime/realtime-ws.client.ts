@@ -2,7 +2,12 @@ import { Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DataSource } from '@app/shared-data';
 import { isMockMode } from '@app/config';
-import { isProviderSymbol, toErrorMessage } from '@app/utils';
+import {
+  hasExactKeys,
+  isProviderSymbol,
+  isRfc3339,
+  toErrorMessage,
+} from '@app/utils';
 import { SpanStatusCode } from '@opentelemetry/api';
 import WebSocket from 'ws';
 import {
@@ -648,28 +653,7 @@ const CONTROL_RESPONSE_OUTER_KEYS = [
   'data',
   'timestamp',
 ] as const;
-const RFC3339_PATTERN =
-  /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 
 function nativeField(value: unknown): string {
   return value === undefined || value === null ? '-' : String(value);
-}
-
-function hasExactKeys(
-  value: Record<string, unknown>,
-  expected: readonly string[],
-): boolean {
-  const keys = Object.keys(value);
-  return (
-    keys.length === expected.length &&
-    keys.every((key) => expected.includes(key))
-  );
-}
-
-function isRfc3339(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    RFC3339_PATTERN.test(value) &&
-    Number.isFinite(Date.parse(value))
-  );
 }

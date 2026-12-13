@@ -20,6 +20,7 @@ import {
   getShanghaiHourAndMinute,
   TimezoneService,
 } from '@app/timezone';
+import { normalizeSecurityCode } from '@app/utils';
 import { BaseKInput, saveBaseK } from '../sources/k-save.helper';
 import { normalizePushBarQuantities } from '../sources/k-quantity-normalization';
 import { PushBarsDto } from './dto/reconciliation.dto';
@@ -206,10 +207,8 @@ export class ReconciliationCollectorService {
    */
   async pushBars(dto: PushBarsDto): Promise<PushBarsResult> {
     const rawSymbol = dto.symbol.trim();
-    // 兼容可能传入的带后缀 symbol（如 600000.SH -> 600000）
-    const cleanCode = rawSymbol.includes('.')
-      ? rawSymbol.split('.')[0]
-      : rawSymbol;
+    // 兼容可能传入的带市场前缀/后缀 symbol（如 600000.SH / SH600000 -> 600000）
+    const cleanCode = normalizeSecurityCode(rawSymbol);
 
     const security = await this.securityRepo.findOne({
       where: [{ code: cleanCode }, { code: rawSymbol }],

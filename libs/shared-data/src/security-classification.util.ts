@@ -14,13 +14,31 @@ const BJ_INDEX_SUFFIX_PATTERN = /^899\d{3}\.BJ$/;
 const BJ_INDEX_PREFIX_PATTERN = /^BJ899\d{3}$/;
 const BARE_UNAMBIGUOUS_INDEX_PATTERN = /^(?:399|880|881|899)\d{3}$/;
 
+const MARKET_CODE_PATTERN = 'SH|SZ|BJ';
+const SUFFIXED_SECURITY_CODE_PATTERN = new RegExp(
+  `^(\\d{6})\\.(${MARKET_CODE_PATTERN})$`,
+);
+const PREFIXED_SECURITY_CODE_PATTERN = new RegExp(
+  `^(${MARKET_CODE_PATTERN})(\\d{6})$`,
+);
+
 /**
- * 提取 6 位标准证券代码（去除空白并转大写，优先匹配前导 6 位数字）。
+ * 提取 6 位标准证券代码（去除空白并转大写，剥离 SH/SZ/BJ 市场前缀或后缀）。
  */
 export function extractSixDigitCode(code: string): string {
-  const trimmed = code.trim().toUpperCase();
-  const match = trimmed.match(/^(\d{6})/);
-  return match ? match[1] : trimmed;
+  const normalized = code.trim().toUpperCase();
+
+  const suffixed = normalized.match(SUFFIXED_SECURITY_CODE_PATTERN);
+  if (suffixed) {
+    return suffixed[1];
+  }
+
+  const prefixed = normalized.match(PREFIXED_SECURITY_CODE_PATTERN);
+  if (prefixed) {
+    return prefixed[2];
+  }
+
+  return normalized;
 }
 
 /**

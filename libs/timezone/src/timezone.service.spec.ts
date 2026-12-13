@@ -196,6 +196,53 @@ describe('TimezoneService', () => {
 
         expect(result).toBe(false); // Saturday is weekend
       });
+
+      it('uses short fallback TTL on transient API error so high-frequency calls are throttled without permanent cache pollution', async () => {
+        jest.useFakeTimers();
+        try {
+          jest.setSystemTime(new Date('2024-02-12T02:00:00.000Z')); // CNY holiday Monday
+          mockAxios.get.mockRejectedValueOnce(
+            new AxiosError('Transient error'),
+          );
+
+          const cny = new Date('2024-02-12T02:00:00.000Z');
+          // First call fails -> weekend fallback returns true (Monday)
+          expect(await service.isTradingDay(cny)).toBe(true);
+          expect(mockAxios.get).toHaveBeenCalledTimes(1);
+
+          // High-frequency call within 60s cooldown hits fallback cache
+          jest.advanceTimersByTime(10_000);
+          expect(await service.isTradingDay(cny)).toBe(true);
+          expect(mockAxios.get).toHaveBeenCalledTimes(1);
+
+          // After 60s fallback TTL expires, re-fetches and heals with true holiday status
+          jest.advanceTimersByTime(55_000);
+          mockAxios.get.mockResolvedValueOnce(mockAxiosResponse);
+          expect(await service.isTradingDay(cny)).toBe(false);
+          expect(mockAxios.get).toHaveBeenCalledTimes(2);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
+      it('refreshes cache after 24h TTL across days', async () => {
+        jest.useFakeTimers();
+        try {
+          jest.setSystemTime(new Date('2024-01-08T02:00:00.000Z'));
+          mockAxios.get.mockResolvedValue(mockAxiosResponse);
+
+          const monday = new Date('2024-01-08T02:00:00.000Z');
+          expect(await service.isTradingDay(monday)).toBe(true);
+          expect(mockAxios.get).toHaveBeenCalledTimes(1);
+
+          // Advance 25 hours -> cache expired, next call refreshes
+          jest.advanceTimersByTime(25 * 60 * 60 * 1000);
+          expect(await service.isTradingDay(monday)).toBe(true);
+          expect(mockAxios.get).toHaveBeenCalledTimes(2);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
     });
   });
 

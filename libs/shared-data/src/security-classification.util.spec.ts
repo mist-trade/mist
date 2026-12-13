@@ -8,19 +8,25 @@ import {
 
 describe('security-classification.util', () => {
   describe('extractSixDigitCode', () => {
-    it('extracts leading 6 digits after trimming and uppercasing', () => {
+    it('extracts 6-digit codes across bare, suffixed, and prefixed formats', () => {
       expect(extractSixDigitCode(' 510300.sh ')).toBe('510300');
       expect(extractSixDigitCode('000001.sz')).toBe('000001');
+      expect(extractSixDigitCode('430047.bj')).toBe('430047');
+      expect(extractSixDigitCode('SH510300')).toBe('510300');
+      expect(extractSixDigitCode('sz159915')).toBe('159915');
+      expect(extractSixDigitCode(' bj430047 ')).toBe('430047');
       expect(extractSixDigitCode('399006')).toBe('399006');
       expect(extractSixDigitCode('abc')).toBe('ABC');
     });
   });
 
   describe('isEtfSecurity', () => {
-    it('matches standard SH and SZ ETF codes and rejects non-ETFs', () => {
+    it('matches standard SH and SZ ETF codes across bare, suffixed, and prefixed formats and rejects non-ETFs', () => {
       expect(ETF_SECURITY_PATTERN.test('510300')).toBe(true);
       for (const code of [
         '510300.SH',
+        'SH510300',
+        'sh510300',
         '520500.SH',
         '530060.SH',
         '551800.SH',
@@ -28,6 +34,8 @@ describe('security-classification.util', () => {
         '588000.SH',
         '589000.SH',
         '159915.SZ',
+        'SZ159915',
+        'sz159915',
         '510050',
       ]) {
         expect(isEtfSecurity(code)).toBe(true);
