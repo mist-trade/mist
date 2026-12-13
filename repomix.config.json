@@ -1,17 +1,28 @@
 {
+  "$schema": "https://repomix.com/schemas/latest/schema.json",
   "output": {
     "filePath": "repomix-output.xml",
     "style": "xml",
     "parsableStyle": false,
     "fileSummary": true,
     "directoryStructure": true,
+    "includeFullDirectoryStructure": true,
     "files": true,
-    "showLineNumbers": false
+    "showLineNumbers": true,
+    "splitOutput": 1200000,
+    "git": {
+      "sortByChanges": false
+    }
   },
   "ignore": {
     "useGitignore": true,
     "useDotIgnore": true,
-    "useDefaultPatterns": true
+    "useDefaultPatterns": true,
+    "customPatterns": [
+      "repomix-output*.xml",
+      "repomix-*.md",
+      "tools/audit/baseline-magic-literals.json"
+    ]
   },
   "security": {
     "enableSecurityCheck": true
