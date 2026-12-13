@@ -1071,4 +1071,115 @@ describe('MultiAssetBroker ([6] & [7])', () => {
     expect(day3Sell.fills[0].priceLi).toBe(9150n);
     expect(day3Sell.deferredSells).toHaveLength(0);
   });
+
+  it('defers T+1 locked sells until next sellable bar only when deferT1LockedSells is enabled', () => {
+    const buyOrder: OrderRequest = {
+      strategyId: 'strat-a',
+      securityCode: '000001.SH',
+      side: 'BUY',
+      sizing: { kind: 'EXACT_SHARES', shares: 1000 },
+      priorityScore: 10,
+      entryAnchors: createEntryAnchorEnvelope({
+        originPluginId: 'plugin.test.t1',
+        signalAnchorPriceLi: 10_000n,
+        initialDefensePriceLi: 9_000n,
+        atr0Li: 200n,
+      }),
+    };
+    const sellOrder: OrderRequest = {
+      strategyId: 'strat-a',
+      securityCode: '000001.SH',
+      side: 'SELL',
+      sizing: { kind: 'EXACT_SHARES', shares: 1000 },
+      priorityScore: 100,
+    };
+
+    const ledgerDefault = new PortfolioLedger({
+      cashPoolMode: 'ISOLATED',
+      initialCashByStrategyLi: { 'strat-a': 1_000_000_000n },
+    });
+    const brokerDefault = new MultiAssetBroker({ feeEnabled: false });
+
+    const ledgerDeferred = new PortfolioLedger({
+      cashPoolMode: 'ISOLATED',
+      initialCashByStrategyLi: { 'strat-a': 1_000_000_000n },
+    });
+    const brokerDeferred = new MultiAssetBroker({
+      feeEnabled: false,
+      deferT1LockedSells: true,
+    });
+
+    const d1Slice = makeSlice(
+      [
+        makeBar(
+          '000001.SH',
+          { open: 10.0, high: 10.1, low: 9.9, close: 10.0 },
+          day1,
+        ),
+      ],
+      day1,
+    );
+
+    expect(
+      brokerDefault.executeBuys({
+        slice: d1Slice,
+        orders: [buyOrder],
+        ledger: ledgerDefault,
+      }).fills,
+    ).toHaveLength(1);
+    expect(
+      brokerDeferred.executeBuys({
+        slice: d1Slice,
+        orders: [buyOrder],
+        ledger: ledgerDeferred,
+      }).fills,
+    ).toHaveLength(1);
+
+    // Default rejects T+0 sell with T1_LOCKED_SHARES and drops the order
+    const defaultSellD1 = brokerDefault.executeSells({
+      slice: d1Slice,
+      orders: [sellOrder],
+      ledger: ledgerDefault,
+    });
+    expect(defaultSellD1.fills).toHaveLength(0);
+    expect(defaultSellD1.rejections).toHaveLength(1);
+    expect(defaultSellD1.rejections[0].reason).toBe('T1_LOCKED_SHARES');
+    expect(defaultSellD1.deferredSells).toHaveLength(0);
+
+    // Opt-in deferT1LockedSells defers T+0 sell without rejection
+    const deferredSellD1 = brokerDeferred.executeSells({
+      slice: d1Slice,
+      orders: [sellOrder],
+      ledger: ledgerDeferred,
+    });
+    expect(deferredSellD1.fills).toHaveLength(0);
+    expect(deferredSellD1.rejections).toHaveLength(0);
+    expect(deferredSellD1.deferredSells).toHaveLength(1);
+    expect(deferredSellD1.deferredSells[0].reason).toBe(
+      'SELL_DEFERRED_T1_LOCKED',
+    );
+
+    // Next trading day: settle T+1 lock and execute deferred sell cleanly
+    ledgerDeferred.settleDayClose(day1);
+    brokerDeferred.settleDayClose();
+    const d2Slice = makeSlice(
+      [
+        makeBar(
+          '000001.SH',
+          { open: 10.2, high: 10.3, low: 10.1, close: 10.25 },
+          day2,
+        ),
+      ],
+      day2,
+    );
+    const deferredSellD2 = brokerDeferred.executeSells({
+      slice: d2Slice,
+      orders: [],
+      ledger: ledgerDeferred,
+    });
+    expect(deferredSellD2.fills).toHaveLength(1);
+    expect(deferredSellD2.fills[0].shares).toBe(1000);
+    expect(deferredSellD2.fills[0].priceLi).toBe(10250n);
+    expect(deferredSellD2.deferredSells).toHaveLength(0);
+  });
 });

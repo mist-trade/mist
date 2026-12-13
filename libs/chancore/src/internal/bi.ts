@@ -219,8 +219,26 @@ export class BiCalculator {
     const start = data[startIndex];
     const end = data[endIndex];
     const rangeStats = collectMergedKRange(data, startIndex, endIndex);
-    const trend =
-      start.low <= end.high ? TrendDirection.Up : TrendDirection.Down;
+
+    // 方向必须由「后续区间是否刷新上一笔终点极值」决定，不能用 start.low <= end.high
+    // 这类首尾比较：刚由顶分型确认的向上笔，其尾段只要未跌破 start.low 就会被误判为 Up，
+    // 从而把已 Complete + Valid 的上一笔覆盖降级为 UnComplete + Unknown。
+    let trend: TrendDirection;
+    if (prevBi !== null) {
+      const breaksPrevExtreme =
+        prevBi.trend === TrendDirection.Up
+          ? rangeStats.high > prevBi.high
+          : rangeStats.low < prevBi.low;
+      trend = breaksPrevExtreme
+        ? prevBi.trend
+        : prevBi.trend === TrendDirection.Up
+          ? TrendDirection.Down
+          : TrendDirection.Up;
+    } else {
+      const startMid = (start.high + start.low) / 2;
+      const endMid = (end.high + end.low) / 2;
+      trend = endMid >= startMid ? TrendDirection.Up : TrendDirection.Down;
+    }
 
     // 计算开始时间：优先使用上一笔的结束分型时间
     let startTime: Date;

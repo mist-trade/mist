@@ -84,6 +84,7 @@ export interface StrategyPanelPlanConfig {
   readonly evaluationPeriod: number;
   readonly requiredBarCount: number;
   readonly contextRequirements?: Readonly<Record<number, number>>;
+  readonly contextWindowBudgets?: Readonly<Record<number, number>>;
   readonly externalContextRequirements?: readonly ExternalContextRequirement[];
   readonly surveillancePeriods?: readonly number[];
   readonly signalKind?: 'entry' | 'exit';
@@ -241,6 +242,23 @@ function computePeriodBudgetsForPlan(
     if (Number.isSafeInteger(survPeriod) && survPeriod > 0) {
       if (!budgets.has(survPeriod)) {
         budgets.set(survPeriod, 1);
+      }
+    }
+  }
+  for (const [rawPeriod, windowBudget] of Object.entries(
+    plan.contextWindowBudgets ?? {},
+  )) {
+    const p = Number(rawPeriod);
+    if (
+      Number.isSafeInteger(p) &&
+      p > 0 &&
+      Number.isFinite(windowBudget) &&
+      windowBudget > 0
+    ) {
+      const prev = budgets.get(p) ?? 0;
+      const safeBudget = Math.max(1, Math.trunc(windowBudget));
+      if (safeBudget > prev) {
+        budgets.set(p, safeBudget);
       }
     }
   }

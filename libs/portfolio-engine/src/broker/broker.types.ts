@@ -34,6 +34,7 @@ export type BrokerRejectionReason =
 export type BrokerDeferReason =
   | 'SELL_DEFERRED_SUSPENDED'
   | 'SELL_BLOCKED_LIMIT_DOWN'
+  | 'SELL_DEFERRED_T1_LOCKED'
   | 'STOP_NOT_TRIGGERED'
   | 'LIMIT_NOT_MET'
   | 'MISSING_BAR';
@@ -71,6 +72,8 @@ export interface MultiAssetBrokerOptions {
   readonly securityMetadata?:
     | ReadonlyMap<SecurityCode, BrokerSecurityMetadata>
     | Readonly<Record<SecurityCode, BrokerSecurityMetadata>>;
+  /** 是否在卖出遇到 A 股 T+1 冻结时自动顺延至次一可卖 Bar（默认 `false` 保持既有拒单语义）。 */
+  readonly deferT1LockedSells?: boolean;
 }
 
 export interface BrokerFillRecord {

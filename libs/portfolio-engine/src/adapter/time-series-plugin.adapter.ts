@@ -254,6 +254,7 @@ export interface MapOpinionToTargetIntentOptions {
   readonly effectiveTime?: Date;
   readonly source?: TargetIntentSource;
   readonly mode?: TargetIntentMode;
+  readonly targetWeight?: number;
   readonly priorityScore?: number;
   readonly stage?: string;
   readonly originPluginId?: string;
@@ -293,6 +294,44 @@ function extractEntryAnchors(
     return createEntryAnchorEnvelope(candidate as EntryAnchorEnvelope);
   }
   return undefined;
+}
+
+function resolvePositiveTargetWeight(
+  opinion: FactorOpinion,
+  explicitWeight: number | undefined,
+): number {
+  if (explicitWeight !== undefined) {
+    if (
+      typeof explicitWeight !== 'number' ||
+      !Number.isFinite(explicitWeight) ||
+      explicitWeight < 0 ||
+      explicitWeight > 1
+    ) {
+      throw new InvalidPluginAdapterInputError(
+        `targetWeight must be a finite ratio in [0, 1], got ${String(explicitWeight)}`,
+      );
+    }
+    return explicitWeight;
+  }
+  const fromEvidenceTarget = opinion.evidence?.targetWeight;
+  if (
+    typeof fromEvidenceTarget === 'number' &&
+    Number.isFinite(fromEvidenceTarget) &&
+    fromEvidenceTarget > 0 &&
+    fromEvidenceTarget <= 1
+  ) {
+    return fromEvidenceTarget;
+  }
+  const fromMultiplier = opinion.evidence?.weightMultiplier;
+  if (
+    typeof fromMultiplier === 'number' &&
+    Number.isFinite(fromMultiplier) &&
+    fromMultiplier > 0 &&
+    fromMultiplier <= 1
+  ) {
+    return fromMultiplier;
+  }
+  return 1.0;
 }
 
 function extractPriorityScore(
@@ -484,7 +523,10 @@ export class DefaultTimeSeriesPluginAdapter implements TimeSeriesPluginAdapter {
     if (isRiskCut || opinion.action === 'SELL') {
       targetWeight = 0.0;
     } else if (opinion.action === 'BUY') {
-      targetWeight = 1.0;
+      targetWeight = resolvePositiveTargetWeight(
+        opinion,
+        options?.targetWeight,
+      );
     } else {
       targetWeight = undefined;
     }

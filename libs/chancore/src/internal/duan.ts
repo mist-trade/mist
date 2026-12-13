@@ -1,4 +1,4 @@
-import { DuanStatus, DuanType, TrendDirection } from '../contracts';
+import { BiStatus, DuanStatus, DuanType, TrendDirection } from '../contracts';
 import type { ChanBi, ChanDuan } from '../contracts';
 import { ChanInvariantError } from '../errors';
 import { collectBiRangeStats } from './duan-range';
@@ -96,14 +96,17 @@ export class DuanCalculator {
    * 不需要两阶段 envelope。返回确认后的段序列（单数组，无 phaseA）。
    */
   createDuan(bis: readonly ChanBi[]): ChanDuan[] {
-    if (bis.length < CHAN_DUAN_MIN_BI_COUNT) {
+    // 仅确认且有效的笔参与线段切分（对齐 BiChannelCalculator 与 algorithmVersion=6）：
+    // 末端 UnComplete/Unknown 笔不得误触已确认线段重绘。
+    const validBis = bis.filter((b) => b.status === BiStatus.Valid);
+    if (validBis.length < CHAN_DUAN_MIN_BI_COUNT) {
       return [];
     }
-    const startIdx = this.findValidSegmentStart(bis);
-    if (startIdx > bis.length - CHAN_DUAN_MIN_BI_COUNT) {
+    const startIdx = this.findValidSegmentStart(validBis);
+    if (startIdx > validBis.length - CHAN_DUAN_MIN_BI_COUNT) {
       return [];
     }
-    return this.segment(bis, startIdx);
+    return this.segment(validBis, startIdx);
   }
 
   /**
@@ -213,7 +216,7 @@ export class DuanCalculator {
                 : nextSameDirBi.low < extremumPrice);
 
             if (!immediateBreak) {
-              if (!this.hasGap(bis, first, prev)) {
+              if (!this.hasGap(first, prev)) {
                 return { endIdx: candidateEndIdx, nextStart: prev.biIndex };
               }
               if (
@@ -348,7 +351,8 @@ export class DuanCalculator {
             return true;
           }
         }
-        secondSeq = this.mergeFeatureInclusion(secondSeq, prevS, originalDir);
+        // 第二特征序列属于反向新线段，包含合并必须按新线段方向（reverseDir）执行。
+        secondSeq = this.mergeFeatureInclusion(secondSeq, prevS, reverseDir);
       }
 
       if (originalDir === TrendDirection.Up && bi.high > extremumPrice)
@@ -432,17 +436,10 @@ export class DuanCalculator {
    * 缺口判定：特征序列元素价格区间无重叠判定（严格遵循缠论第 67 课基准）。
    * 检查相邻两个特征序列元素对应笔区间 [low, high] 是否存在物理无重叠（即 high_A < low_B 或 high_B < low_A）。
    */
-  private hasGap(
-    bis: readonly ChanBi[],
-    a: FeatureElement,
-    b: FeatureElement,
-  ): boolean {
-    const biA = bis[a.biIndex];
-    const biB = bis[b.biIndex];
-    if (biA && biB) {
-      return hasTruePhysicalGap(biA, biB);
-    }
-    return a.high < b.low || b.high < a.low;
+  private hasGap(a: FeatureElement, b: FeatureElement): boolean {
+    // 缺口必须基于包含处理后的特征元素区间判定；回查原始笔会绕过合并结果，
+    // 把已被包含合并消除的缺口误判为物理缺口。
+    return hasTruePhysicalGap(a, b);
   }
 
   /** 由 bis[startIdx..endIdx] 构建 ChanDuan。 */

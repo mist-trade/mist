@@ -247,6 +247,11 @@ export interface ChanDivergenceInput {
   readonly zhongshus: readonly ChanDivergenceZhongshu[];
   readonly forces: readonly ChanUnitForce[];
   readonly level?: ChannelLevel;
+  /**
+   * 可选口径（默认 false）：背驰必须切实突破中枢内部极值 gg/dd。
+   * true 时底背驰额外要求 leave.low < dd，顶背驰额外要求 leave.high > gg。
+   */
+  readonly requireBreakChannelExtreme?: boolean;
 }
 
 export interface ChanDivergence {
@@ -290,6 +295,16 @@ export interface ChanBspInput {
   readonly zhongshus: readonly ChanDivergenceZhongshu[];
   readonly forces: readonly ChanUnitForce[]; // 空数组 → 一类不输出；二三类照常
   readonly level?: ChannelLevel;
+  /**
+   * 可选口径（默认 false）：允许单中枢盘整背驰（Consolidation）产出一类买卖点，
+   * 进而由 detectSecond 自动带动二类。false 时严格只消费趋势背驰（Trend）。
+   */
+  readonly includeConsolidationFirstBsp?: boolean;
+  /**
+   * 可选口径（默认 false）：一类买卖点必须切实突破中枢内部极值 gg/dd。
+   * true 时一买额外要求 leave.low < dd，一卖额外要求 leave.high > gg。
+   */
+  readonly requireBreakChannelExtreme?: boolean;
 }
 
 /**

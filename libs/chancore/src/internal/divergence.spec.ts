@@ -451,6 +451,128 @@ describe('DivergenceDetector (背驰，24课 A/B/C 三段结构，双口径)', (
       expect(trend?.level).toBe(ChannelLevel.Bi);
     });
   });
+
+  describe('可选口径 requireBreakChannelExtreme（默认 false）', () => {
+    it('盘整底背驰：离开段跌破 zd 但未破 dd → 开启后不报', () => {
+      const units = [
+        makeUnit('down', 0, 100, 90), // enter.low = 90
+        makeUnit('up', 1, 92, 88),
+        makeUnit('down', 2, 91, 88),
+        makeUnit('up', 3, 92, 89),
+        makeUnit('down', 4, 92, 89), // leave.low = 89：破 zd=90，未破 dd=88
+      ];
+      const zs = makeZhongshu(
+        units[1].startTime,
+        units[3].endTime,
+        92,
+        88,
+        92,
+        90,
+      );
+      const forces = [
+        makeForce(10, 100),
+        makeForce(5, 50),
+        makeForce(5, 50),
+        makeForce(5, 50),
+        makeForce(4, 40),
+      ];
+      const base = { units, zhongshus: [zs], forces };
+
+      expect(
+        calc
+          .detectDivergences(base)
+          .some((d) => d.type === ChanDivergenceType.Consolidation),
+      ).toBe(true);
+      expect(
+        calc.detectDivergences({
+          ...base,
+          requireBreakChannelExtreme: true,
+        }),
+      ).toEqual([]);
+    });
+
+    it('盘整顶背驰：离开段突破 zg 但未破 gg → 开启后不报', () => {
+      const units = [
+        makeUnit('up', 0, 90, 88), // enter.high = 90
+        makeUnit('down', 1, 100, 89),
+        makeUnit('up', 2, 101, 90),
+        makeUnit('down', 3, 102, 91),
+        makeUnit('up', 4, 111, 110), // leave.high = 111：破 zg=110，未破 gg=112
+      ];
+      const zs = makeZhongshu(
+        units[1].startTime,
+        units[3].endTime,
+        112,
+        108,
+        110,
+        108,
+      );
+      const forces = [
+        makeForce(10, 100),
+        makeForce(5, 50),
+        makeForce(5, 50),
+        makeForce(5, 50),
+        makeForce(4, 40),
+      ];
+      const base = { units, zhongshus: [zs], forces };
+
+      expect(
+        calc
+          .detectDivergences(base)
+          .some((d) => d.type === ChanDivergenceType.Consolidation),
+      ).toBe(true);
+      expect(
+        calc.detectDivergences({
+          ...base,
+          requireBreakChannelExtreme: true,
+        }),
+      ).toEqual([]);
+    });
+
+    it('趋势背驰：链末离开段未破末中枢 gg → 开启后不报', () => {
+      const units: ChanDivergenceUnit[] = [
+        makeUnit('up', 0, 95, 90),
+        makeUnit('down', 1, 94, 85),
+        makeUnit('up', 2, 96, 86),
+        makeUnit('down', 3, 95, 84),
+        makeUnit('up', 4, 100, 95), // A
+        makeUnit('down', 5, 99, 90),
+        makeUnit('up', 6, 101, 91),
+        makeUnit('down', 7, 100, 89),
+        makeUnit('up', 8, 121, 118), // C：破 zg=120，未破 gg=125
+      ];
+      const zhongshus = [
+        makeZhongshu(units[1].startTime, units[3].endTime, 100, 80, 100, 80),
+        makeZhongshu(units[5].startTime, units[7].endTime, 125, 100, 120, 100),
+      ];
+      const forces: ChanUnitForce[] = [
+        makeForce(10, 100),
+        makeForce(5, 50),
+        makeForce(5, 50),
+        makeForce(5, 50),
+        makeForce(8, 80),
+        makeForce(5, 50),
+        makeForce(5, 50),
+        makeForce(5, 50),
+        makeForce(4, 40),
+      ];
+      const base = { units, zhongshus, forces };
+
+      expect(
+        calc
+          .detectDivergences(base)
+          .some((d) => d.type === ChanDivergenceType.Trend),
+      ).toBe(true);
+      expect(
+        calc
+          .detectDivergences({
+            ...base,
+            requireBreakChannelExtreme: true,
+          })
+          .some((d) => d.type === ChanDivergenceType.Trend),
+      ).toBe(false);
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------

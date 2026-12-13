@@ -89,6 +89,144 @@ describe('BuySellPointDetector', () => {
     );
   });
 
+  describe('可选口径 includeConsolidationFirstBsp（默认 false）', () => {
+    const consolidationWithPullback = () => {
+      const units = [
+        makeBspUnit('up', 0, 20, 10),
+        makeBspUnit('down', 1, 18, 12),
+        makeBspUnit('up', 2, 17, 13),
+        makeBspUnit('down', 3, 16, 11),
+        makeBspUnit('up', 4, 25, 15), // 单中枢向上离开段，力度衰竭
+        makeBspUnit('down', 5, 22, 18),
+        makeBspUnit('up', 6, 23, 19), // 回抽不破离开段高点 → 二卖
+      ];
+      const zhongshus = [
+        makeBspZhongshu(units[1].startTime, units[3].endTime, 18, 11, 18, 12),
+      ];
+      const forces = units.map((_, i) => makeBspForce(10 - i, 100 - i * 10));
+      return { units, zhongshus, forces };
+    };
+
+    it('默认关闭：单中枢盘整背驰不产 1s/2s', () => {
+      const points = calc.detectBuySellPoints(consolidationWithPullback());
+      expect(
+        points.filter(
+          (p) =>
+            p.type === ChanBspType.FirstSell ||
+            p.type === ChanBspType.SecondSell,
+        ),
+      ).toHaveLength(0);
+    });
+
+    it('开启后：单中枢盘整背驰产出 1s，并带动 2s', () => {
+      const points = calc.detectBuySellPoints({
+        ...consolidationWithPullback(),
+        includeConsolidationFirstBsp: true,
+      });
+      expect(
+        points.find((p) => p.type === ChanBspType.FirstSell),
+      ).toMatchObject({ unitIndex: 4, zhongshuIndex: 0 });
+      const second = points.find((p) => p.type === ChanBspType.SecondSell);
+      expect(second).toMatchObject({ unitIndex: 6 });
+      expect(second!.firstTypeIndex).toBe(
+        points.indexOf(points.find((p) => p.type === ChanBspType.FirstSell)!),
+      );
+    });
+
+    it('requireBreakChannelExtreme：一买离开段未破 dd → 不报（默认仍报）', () => {
+      const units = [
+        makeBspUnit('down', 0, 38, 32),
+        makeBspUnit('up', 1, 37, 31),
+        makeBspUnit('down', 2, 36, 30),
+        makeBspUnit('up', 3, 35, 29),
+        makeBspUnit('down', 4, 34, 25), // A
+        makeBspUnit('up', 5, 33, 24),
+        makeBspUnit('down', 6, 32, 23),
+        makeBspUnit('up', 7, 31, 22),
+        makeBspUnit('down', 8, 30, 19), // C：破 zd=20，未破 dd=18
+      ];
+      const zhongshus = [
+        makeBspZhongshu(units[1].startTime, units[3].endTime, 40, 30, 40, 30),
+        makeBspZhongshu(units[5].startTime, units[7].endTime, 32, 18, 32, 20),
+      ];
+      const forces = [
+        makeBspForce(10, 100),
+        makeBspForce(5, 50),
+        makeBspForce(5, 50),
+        makeBspForce(5, 50),
+        makeBspForce(8, 80),
+        makeBspForce(5, 50),
+        makeBspForce(5, 50),
+        makeBspForce(5, 50),
+        makeBspForce(4, 40),
+      ];
+      const base = { units, zhongshus, forces };
+
+      expect(
+        calc
+          .detectBuySellPoints(base)
+          .find((p) => p.type === ChanBspType.FirstBuy),
+      ).toBeDefined();
+      expect(
+        calc
+          .detectBuySellPoints({ ...base, requireBreakChannelExtreme: true })
+          .find((p) => p.type === ChanBspType.FirstBuy),
+      ).toBeUndefined();
+    });
+
+    it('requireBreakChannelExtreme：一卖离开段未破 gg → 不报（默认仍报）', () => {
+      const units = [
+        makeBspUnit('up', 0, 32, 26),
+        makeBspUnit('down', 1, 33, 27),
+        makeBspUnit('up', 2, 34, 28),
+        makeBspUnit('down', 3, 35, 29),
+        makeBspUnit('up', 4, 36, 34), // A
+        makeBspUnit('down', 5, 37, 35),
+        makeBspUnit('up', 6, 38, 36),
+        makeBspUnit('down', 7, 39, 37),
+        makeBspUnit('up', 8, 41, 39), // C：破 zg=40，未破 gg=42
+      ];
+      const zhongshus = [
+        makeBspZhongshu(units[1].startTime, units[3].endTime, 30, 20, 30, 20),
+        makeBspZhongshu(units[5].startTime, units[7].endTime, 42, 28, 40, 30),
+      ];
+      const forces = [
+        makeBspForce(10, 100),
+        makeBspForce(5, 50),
+        makeBspForce(5, 50),
+        makeBspForce(5, 50),
+        makeBspForce(8, 80),
+        makeBspForce(5, 50),
+        makeBspForce(5, 50),
+        makeBspForce(5, 50),
+        makeBspForce(4, 40),
+      ];
+      const base = { units, zhongshus, forces };
+
+      expect(
+        calc
+          .detectBuySellPoints(base)
+          .find((p) => p.type === ChanBspType.FirstSell),
+      ).toBeDefined();
+      expect(
+        calc
+          .detectBuySellPoints({ ...base, requireBreakChannelExtreme: true })
+          .find((p) => p.type === ChanBspType.FirstSell),
+      ).toBeUndefined();
+    });
+
+    it('Trend 优先于 Consolidation，同一 leaveIndex 只产一个一类点', () => {
+      const input = makeTrendDownInput();
+      const points = calc.detectBuySellPoints({
+        ...input,
+        includeConsolidationFirstBsp: true,
+      });
+      const firstBuys = points.filter((p) => p.type === ChanBspType.FirstBuy);
+      expect(firstBuys).toHaveLength(1);
+      expect(firstBuys[0].unitIndex).toBe(8);
+    });
+  });
+
   it('forces 为空 → 无一类点', () => {
     const input = makeTrendDownInput();
     const points = calc.detectBuySellPoints({
@@ -499,6 +637,61 @@ describe('BuySellPointDetector', () => {
       expect(secondBuy).toBeDefined();
       expect(secondBuy!.unitIndex).toBe(10);
       expect(secondBuy!.firstTypeIndex).toBe(points.indexOf(firstBuy!));
+    });
+
+    it('detectDuanBuySellPoints 透传 difRetracedToZeroFlags（按中枢下标逐位）', () => {
+      const input = makeFirstBuyThenPullbackInput();
+      const duans: ChanDuan[] = input.units.map((u, i) =>
+        makeMockDuan(
+          u.trend === TrendDirection.Up ? 'up' : 'down',
+          u.high,
+          u.low,
+          i,
+        ),
+      );
+      const duanChannels: ChanDuanChannel[] = input.zhongshus.map((z, i) => ({
+        duans: [duans[i * 4 + 1], duans[i * 4 + 2], duans[i * 4 + 3]],
+        entryDuan: duans[i * 4],
+        leaveDuan: duans[i * 4 + 4],
+        zg: z.zg,
+        zd: z.zd,
+        gg: z.gg,
+        dd: z.dd,
+        level: ChannelLevel.Duan,
+        type: ChannelType.Complete,
+        status: ChannelStatus.Valid,
+        trend: TrendDirection.Down,
+        startId: i * 4 + 1,
+        endId: i * 4 + 3,
+        expanded: false,
+      }));
+
+      const base = { duans, duanChannels, forces: input.forces };
+      const defaultPoints = ChanCore.detectDuanBuySellPoints(base);
+      expect(
+        defaultPoints.find((p) => p.type === ChanBspType.FirstBuy),
+      ).toBeDefined();
+
+      // 末中枢（index 1）false → 段级 G1 一票否决趋势背驰 → 一买/二买消失
+      const gated = ChanCore.detectDuanBuySellPoints({
+        ...base,
+        difRetracedToZeroFlags: [true, false],
+      });
+      expect(
+        gated.find((p) => p.type === ChanBspType.FirstBuy),
+      ).toBeUndefined();
+      expect(
+        gated.find((p) => p.type === ChanBspType.SecondBuy),
+      ).toBeUndefined();
+
+      // 仅首中枢 false 不影响末中枢 → 一买仍在（验证按位映射而非全局开关）
+      const firstOnly = ChanCore.detectDuanBuySellPoints({
+        ...base,
+        difRetracedToZeroFlags: [false, true],
+      });
+      expect(
+        firstOnly.find((p) => p.type === ChanBspType.FirstBuy),
+      ).toBeDefined();
     });
   });
 

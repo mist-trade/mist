@@ -33,7 +33,8 @@ export class DivergenceDetector {
    * ChanBiChannel[]/ChanDuanChannel[] 与 @app/indicators 力度计算结果映射而来。
    */
   detectDivergences(input: ChanDivergenceInput): ChanDivergence[] {
-    const { units, zhongshus, forces, level } = input;
+    const { units, zhongshus, forces, level, requireBreakChannelExtreme } =
+      input;
     if (units.length === 0 || zhongshus.length === 0 || forces.length === 0) {
       return [];
     }
@@ -43,7 +44,13 @@ export class DivergenceDetector {
 
     // 盘整背驰（每中枢独立，无趋势前提）
     for (const span of spans) {
-      const divergence = this.detectConsolidation(span, units, forces, level);
+      const divergence = this.detectConsolidation(
+        span,
+        units,
+        forces,
+        level,
+        requireBreakChannelExtreme,
+      );
       if (divergence) {
         results.push(divergence);
       }
@@ -52,7 +59,13 @@ export class DivergenceDetector {
     // 趋势链构造 → 趋势背驰
     const chains = this.buildChains(spans, units);
     for (const chain of chains) {
-      const divergence = this.detectTrend(chain, units, forces, level);
+      const divergence = this.detectTrend(
+        chain,
+        units,
+        forces,
+        level,
+        requireBreakChannelExtreme,
+      );
       if (divergence) {
         results.push(divergence);
       }
@@ -67,6 +80,7 @@ export class DivergenceDetector {
     units: readonly ChanDivergenceUnit[],
     forces: readonly ChanUnitForce[],
     inputLevel?: ChannelLevel,
+    requireBreakChannelExtreme?: boolean,
   ): ChanDivergence | null {
     const enter = span.firstIndex - 1;
     const leave = span.lastIndex + 1;
@@ -95,9 +109,15 @@ export class DivergenceDetector {
         if (leaveLow >= enterLow || leaveLow >= span.zd) {
           return null; // 未创新低，不构成底背驰
         }
+        if (requireBreakChannelExtreme && leaveLow >= span.dd) {
+          return null; // 可选严格口径：必须跌破中枢内部极值 DD
+        }
       } else if (units[leave].trend === TrendDirection.Up) {
         if (leaveHigh <= enterHigh || leaveHigh <= span.zg) {
           return null; // 未创新高，不构成顶背驰
+        }
+        if (requireBreakChannelExtreme && leaveHigh <= span.gg) {
+          return null; // 可选严格口径：必须突破中枢内部极值 GG
         }
       }
     }
@@ -203,6 +223,7 @@ export class DivergenceDetector {
     units: readonly ChanDivergenceUnit[],
     forces: readonly ChanUnitForce[],
     inputLevel?: ChannelLevel,
+    requireBreakChannelExtreme?: boolean,
   ): ChanDivergence | null {
     const lastSpan = chain.spans[chain.spans.length - 1];
     const firstSpan = chain.spans[0];
@@ -219,9 +240,15 @@ export class DivergenceDetector {
         if (leaveLow >= lastSpan.zd) {
           return null; // 趋势向下未跌破末中枢
         }
+        if (requireBreakChannelExtreme && leaveLow >= lastSpan.dd) {
+          return null; // 可选严格口径：必须跌破末中枢内部极值 DD
+        }
       } else if (chain.direction === TrendDirection.Up) {
         if (leaveHigh <= lastSpan.zg) {
           return null; // 趋势向上未突破末中枢
+        }
+        if (requireBreakChannelExtreme && leaveHigh <= lastSpan.gg) {
+          return null; // 可选严格口径：必须突破末中枢内部极值 GG
         }
       }
     }

@@ -100,6 +100,8 @@ export interface PortfolioEngineOptions {
   readonly rebalancer?: PortfolioRebalancer;
   readonly broker?: MultiAssetBroker;
   readonly brokerOptions?: MultiAssetBrokerOptions;
+  /** 是否将 T+1 冻结拦截的卖单自动顺延至次一可卖 Bar（默认 `false` 透传至默认 Broker）。 */
+  readonly deferT1LockedSells?: boolean;
   /** 覆盖撮合口径（默认取 `broker.executionMode` 或 `'same_bar_close'`）。 */
   readonly executionMode?: BrokerExecutionMode;
   /**

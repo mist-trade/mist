@@ -43,8 +43,9 @@ export class ChanCore {
   // 不参与中枢；可视化同口径），数据层 createBi/createDuan 输出不变。
   // 7：rework-chan-channel-lifecycle-and-expansion 起，中枢计算重构为顺序确认生命周期状态机，
   // 落实第 20 课触及延伸、第三类买卖点闭合与 9 单元扩展，相邻扩张严格判定。
-  // 8：restore-chan-duan-three-bi-axiom 起，严格恢复第 65 课线段至少三笔公理，废除单笔 Complete
-  // 线段输出，使线段与笔中枢达成严格嵌套统一（一段内包含同向笔中枢）。
+  // 8：restore-chan-duan-three-bi-axiom 起，标准线段严格遵循第 65 课至少三笔公理，与笔中枢
+  // 达成严格嵌套统一（一段内包含同向笔中枢）；但保留第 71 课单笔转折破坏特判
+  // （findSegmentEnd first===null 分支：转笔独立成段破位时，单笔 Complete 段合法输出）。
   static readonly algorithmVersion = 8 as const;
 
   private constructor() {}
@@ -128,15 +129,22 @@ export class ChanCore {
     readonly duans: readonly ChanDuan[];
     readonly duanChannels: readonly ChanDuanChannel[];
     readonly forces?: readonly ChanUnitForce[];
+    readonly difRetracedToZeroFlags?: readonly (boolean | undefined)[];
+    readonly includeConsolidationFirstBsp?: boolean;
+    readonly requireBreakChannelExtreme?: boolean;
   }): readonly ChanBuySellPoint[] {
     const validDuans = input.duans.filter((d) => d.status === DuanStatus.Valid);
     const units = validDuans.map(chanUnitToBspUnit);
-    const zhongshus = input.duanChannels.map((c) => chanChannelToZhongshu(c));
+    const zhongshus = input.duanChannels.map((c, idx) =>
+      chanChannelToZhongshu(c, input.difRetracedToZeroFlags?.[idx]),
+    );
     return new BuySellPointDetector().detectBuySellPoints({
       units,
       zhongshus,
       forces: input.forces ?? [],
       level: ChannelLevel.Duan,
+      includeConsolidationFirstBsp: input.includeConsolidationFirstBsp,
+      requireBreakChannelExtreme: input.requireBreakChannelExtreme,
     });
   }
 
@@ -148,6 +156,8 @@ export class ChanCore {
     readonly bis: readonly ChanBi[];
     readonly biChannels: readonly ChanBiChannel[];
     readonly forces?: readonly ChanUnitForce[];
+    readonly includeConsolidationFirstBsp?: boolean;
+    readonly requireBreakChannelExtreme?: boolean;
   }): readonly ChanBuySellPoint[] {
     const validBis = input.bis.filter((b) => b.status === BiStatus.Valid);
     const units = validBis.map(chanUnitToBspUnit);
@@ -157,6 +167,8 @@ export class ChanCore {
       zhongshus,
       forces: input.forces ?? [],
       level: ChannelLevel.Bi,
+      includeConsolidationFirstBsp: input.includeConsolidationFirstBsp,
+      requireBreakChannelExtreme: input.requireBreakChannelExtreme,
     });
   }
 

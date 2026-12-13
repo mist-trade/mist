@@ -446,4 +446,61 @@ describe('Optimizer Layer ([3B] PassThroughEvent / SlotCappedCta / CrossSectiona
       );
     });
   });
+
+  describe('Mod 6: targetWeight / weightMultiplier tilt propagation', () => {
+    it('scales SlotCappedCtaOptimizer and PassThroughEventOptimizer weights by buyer multiplier (1.0x vs 0.6x)', () => {
+      const slice = makeSlice();
+      const pass = new PassThroughEventOptimizer();
+      const slot = new SlotCappedCtaOptimizer({ maxSlots: 2 });
+
+      const buyFull = makeIntent('chan-swing', '510300.SH', {
+        targetWeight: 1.0,
+        priorityScore: 90,
+      });
+      const buyTilted = makeIntent('chan-swing', '510050.SH', {
+        targetWeight: 0.6,
+        priorityScore: 80,
+      });
+
+      const passOut = pass.optimize({
+        strategyId: 'chan-swing',
+        slice,
+        tickKind: 'BAR_CLOSE_30M',
+        alphaIntents: [buyFull, buyTilted],
+        buyableMask: new Map([
+          ['510300.SH', true],
+          ['510050.SH', true],
+        ]),
+        currentHeldCodes: new Set(),
+        lockedMinWeights: new Map(),
+        grossExposureCap: 1.0,
+      });
+      expect(
+        passOut.find((a) => a.securityCode === '510300.SH')?.targetWeight,
+      ).toBe(1.0);
+      expect(
+        passOut.find((a) => a.securityCode === '510050.SH')?.targetWeight,
+      ).toBe(0.6);
+
+      const slotOut = slot.optimize({
+        strategyId: 'chan-swing',
+        slice,
+        tickKind: 'BAR_CLOSE_30M',
+        alphaIntents: [buyFull, buyTilted],
+        buyableMask: new Map([
+          ['510300.SH', true],
+          ['510050.SH', true],
+        ]),
+        currentHeldCodes: new Set(),
+        lockedMinWeights: new Map(),
+        grossExposureCap: 1.0,
+      });
+      expect(
+        slotOut.find((a) => a.securityCode === '510300.SH')?.targetWeight,
+      ).toBeCloseTo(0.5, 6);
+      expect(
+        slotOut.find((a) => a.securityCode === '510050.SH')?.targetWeight,
+      ).toBeCloseTo(0.3, 6);
+    });
+  });
 });

@@ -534,12 +534,15 @@ export class ChannelStateMachine<T extends ChannelElement> {
     const pullback = data[currIdx + 1];
     const bounce = data[currIdx + 2];
 
-    const pullbackGuarded = this.isUp
+    // 段中枢可能发生反向离开（上涨中枢 Down 破 zd / 下跌中枢 Up 破 zg），
+    // 此时必须按离开构件自身的真实方向做回抽与衰竭判定，不能沿用中枢方向 this.isUp。
+    const isDepartureUp = candidate.element.trend === TrendDirection.Up;
+    const pullbackGuarded = isDepartureUp
       ? pullback.low >= this.zd
       : pullback.high <= this.zg;
     if (!pullbackGuarded) return false;
 
-    return this.isUp
+    return isDepartureUp
       ? bounce.high < candidate.element.high
       : bounce.low > candidate.element.low;
   }

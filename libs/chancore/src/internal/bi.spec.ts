@@ -4,6 +4,7 @@ import { BiStatus, BiType, FenxingType, TrendDirection } from '../contracts';
 import type { ChanBi, ChanFenxing, ChanK, ChanMergedK } from '../contracts';
 import { ChanInvariantError } from '../errors';
 import { BiCalculator } from './bi';
+import { KMergeCalculator } from './k-merge';
 
 const createK = (
   id: number,
@@ -268,6 +269,106 @@ describe('BiCalculator', () => {
       independentCount: 8,
       startFenxing: null,
       endFenxing: null,
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // Bug 1 回归：buildUnCompleteBi 方向判别不得覆盖已 Confirm 的反向完整笔。
+  // -----------------------------------------------------------------------
+  describe('buildUnCompleteBi 方向判别', () => {
+    const rawK = (id: number, high: number, low: number): ChanK => ({
+      id,
+      symbol: 'TEST',
+      time: new Date(Date.UTC(2026, 0, id)),
+      open: low + 1,
+      close: high - 1,
+      high,
+      low,
+      volume: '1',
+      amount: '1',
+    });
+
+    it('顶分型完成后：向上 Valid 笔保持 Complete，末尾追加 Down UnComplete', () => {
+      const rows: readonly (readonly [number, number])[] = [
+        [10, 9], // 0
+        [9, 5], // 1 底分型
+        [12, 7], // 2
+        [14, 9], // 3
+        [16, 11], // 4
+        [18, 13], // 5
+        [20, 15], // 6 顶分型
+        [19, 14], // 7
+        [18, 13], // 8
+        [17, 12], // 9 尾高 17 >= 顶分型左沿 low 15
+      ];
+      const merged = new KMergeCalculator().merge(
+        rows.map(([h, l], i) => rawK(i + 1, h, l)),
+      );
+      const { phaseB } = new BiCalculator().getBi(merged);
+
+      expect(phaseB[0]).toMatchObject({
+        trend: TrendDirection.Up,
+        type: BiType.Complete,
+        status: BiStatus.Valid,
+        high: 20,
+      });
+      expect(phaseB[phaseB.length - 1]).toMatchObject({
+        trend: TrendDirection.Down,
+        type: BiType.UnComplete,
+        status: BiStatus.Unknown,
+      });
+    });
+
+    it('尾段刷新 prevBi 高点时：向上笔延续为 Up UnComplete（isSequence=true）', () => {
+      const data = [
+        createMergedK(0, 20, 15, [1, 2]),
+        createMergedK(1, 25, 18, [11, 12]), // 新高中继
+        createMergedK(2, 14, 10, [21, 22]), // 尾 K 高点 14 < start.low 15
+      ];
+      const top = createFenxing(FenxingType.Top, 0, 20, 15, 1);
+      const bottom = createFenxing(FenxingType.Bottom, 2, 14, 10, 21);
+      const prevBi = createCompleteBi(bottom, top, TrendDirection.Up);
+
+      const { isSequence, bi } = service['buildUnCompleteBi'](
+        data,
+        0,
+        2,
+        prevBi,
+      );
+
+      expect(isSequence).toBe(true);
+      expect(bi).toMatchObject({
+        trend: TrendDirection.Up,
+        type: BiType.UnComplete,
+        status: BiStatus.Unknown,
+        high: 25,
+      });
+    });
+
+    it('尾段刷新 prevBi 低点时：向下笔延续为 Down UnComplete（对称用例）', () => {
+      const data = [
+        createMergedK(0, 15, 12, [1, 2]),
+        createMergedK(1, 12, 5, [11, 12]), // 新低中继
+        createMergedK(2, 16, 13, [21, 22]), // 尾 K 低点 13 > start.high? start.low=12 <= end.high=16
+      ];
+      const top = createFenxing(FenxingType.Top, 0, 15, 12, 1);
+      const bottom = createFenxing(FenxingType.Bottom, 1, 12, 8, 11);
+      const prevBi = createCompleteBi(top, bottom, TrendDirection.Down);
+
+      const { isSequence, bi } = service['buildUnCompleteBi'](
+        data,
+        0,
+        2,
+        prevBi,
+      );
+
+      expect(isSequence).toBe(true);
+      expect(bi).toMatchObject({
+        trend: TrendDirection.Down,
+        type: BiType.UnComplete,
+        status: BiStatus.Unknown,
+        low: 5,
+      });
     });
   });
 

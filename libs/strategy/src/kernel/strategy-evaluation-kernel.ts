@@ -72,6 +72,7 @@ export class StrategyEvaluationKernel {
     ExternalWindowState[]
   >();
   private readonly budgets = new Map<number, number>();
+  private readonly retentionBudgets = new Map<number, number>();
   private readonly cursors = new Map<number, number>();
   private readonly preWarmActual = new Map<number, number>();
   private readonly preWarmEvaluated = new Set<number>();
@@ -83,6 +84,9 @@ export class StrategyEvaluationKernel {
   private emittedSignalCount = 0;
   private planSkips = 0;
   private readonly virtualExitPolicy?: VirtualExitPolicyPort;
+  private readonly contextEnricher?: (
+    context: FactorContext,
+  ) => void | Promise<void>;
 
   constructor(config: KernelConfig) {
     if (config.plans.length === 0) {
@@ -99,6 +103,7 @@ export class StrategyEvaluationKernel {
     this.securityCode = config.securityCode.trim();
     this.publicFrom = config.publicFrom;
     this.plans = config.plans;
+    this.contextEnricher = config.contextEnricher;
 
     const periodSet = new Set<number>();
     for (const plan of config.plans) {
@@ -113,21 +118,37 @@ export class StrategyEvaluationKernel {
         assertPositiveInteger(rawBars, `contextRequirements[${rawPeriod}]`);
         periodSet.add(period);
       }
+      for (const [rawPeriod, rawBars] of Object.entries(
+        plan.contextWindowBudgets ?? {},
+      )) {
+        const period = Number(rawPeriod);
+        assertPositiveInteger(period, `contextWindowBudgets[${rawPeriod}]`);
+        assertPositiveInteger(rawBars, `contextWindowBudgets[${rawPeriod}]`);
+        periodSet.add(period);
+      }
     }
     this.periods = [...periodSet].sort((left, right) => left - right);
 
     for (const period of this.periods) {
       let budget = 0;
+      let retentionBudget = 0;
       for (const plan of config.plans) {
         if (plan.period === period) {
           budget = Math.max(budget, plan.requiredBarCount);
+          retentionBudget = Math.max(retentionBudget, plan.requiredBarCount);
         }
         const contextDemand = plan.contextRequirements?.[period];
         if (typeof contextDemand === 'number') {
           budget = Math.max(budget, contextDemand);
+          retentionBudget = Math.max(retentionBudget, contextDemand);
+        }
+        const windowBudget = plan.contextWindowBudgets?.[period];
+        if (typeof windowBudget === 'number') {
+          retentionBudget = Math.max(retentionBudget, windowBudget);
         }
       }
       this.budgets.set(period, budget);
+      this.retentionBudgets.set(period, retentionBudget);
       this.windows.set(period, new StrategySeriesImputer());
     }
     const surveillanceSet = new Set<number>();
@@ -484,7 +505,8 @@ export class StrategyEvaluationKernel {
 
   private trimWindow(period: number): void {
     const window = this.windowOf(period);
-    const budget = this.budgets.get(period)!;
+    const budget =
+      this.retentionBudgets.get(period) ?? this.budgets.get(period)!;
     while (window.read().length > budget) {
       window.trim();
     }
@@ -575,6 +597,7 @@ export class StrategyEvaluationKernel {
   /** 预热相静默求值：仅推进该周期 plan 的插件游标，信号全部丢弃。 */
   private async evaluateSilent(period: number, timestamp: Date): Promise<void> {
     const baseContext = this.buildContext(timestamp, period);
+    await this.contextEnricher?.(baseContext);
     const missingContextErrors = new Map<string, Error>();
     await this.prefetchContextOpinions(baseContext, missingContextErrors);
     for (const plan of this.plans) {
@@ -602,6 +625,7 @@ export class StrategyEvaluationKernel {
     bar: StrategyBar,
   ): Promise<readonly KernelSignal[]> {
     const baseContext = this.buildContext(bar.timestamp, bar.period);
+    await this.contextEnricher?.(baseContext);
     const missingContextErrors = new Map<string, Error>();
     await this.prefetchContextOpinions(baseContext, missingContextErrors);
     const signals: KernelSignal[] = [];

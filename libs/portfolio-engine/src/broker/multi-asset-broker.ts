@@ -146,6 +146,7 @@ export class MultiAssetBroker {
   readonly feeEnabled: boolean;
   readonly enforcePriceLimits: boolean;
   readonly limitCheckMode: BrokerLimitCheckMode;
+  readonly deferT1LockedSells: boolean;
 
   private readonly feeConfig?: FeeConfigLi;
   private readonly macroRegime?: MacroRegimeSnapshot;
@@ -210,6 +211,7 @@ export class MultiAssetBroker {
       );
     }
     this.limitCheckMode = limitCheckMode;
+    this.deferT1LockedSells = options.deferT1LockedSells === true;
     this.feeConfig = options.feeConfig
       ? Object.freeze({ ...options.feeConfig })
       : undefined;
@@ -799,6 +801,18 @@ export class MultiAssetBroker {
           logical.virtualT1FrozenShares > 0 ||
           (physical !== undefined &&
             physical.totalShares > physical.sellableShares);
+        if (this.deferT1LockedSells && isT1Locked) {
+          nextDeferred.set(
+            encodedKey,
+            this.createDeferredSell(
+              order,
+              'SELL_DEFERRED_T1_LOCKED',
+              submittedAt,
+              input.slice.effectiveTime,
+            ),
+          );
+          continue;
+        }
         rejections.push(
           this.recordRejection(
             input.ledger,

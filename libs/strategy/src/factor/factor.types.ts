@@ -108,6 +108,17 @@ export interface FactorPluginMetadata {
   ): Readonly<Record<number, number>>;
 
   /**
+   * 声明多周期上下文滑窗保留上限（可选）：context 周期 → 最多保留根数。
+   * 用于把“最小可行启动预热根数 (`resolveContextRequirements`)”与“自适应历史保留窗口”解耦：
+   * 内核在达到 `resolveContextRequirements` 后即允许放行求值（`planSkips === 0`），
+   * 同时将对应周期滑窗上限扩充至 `resolveContextWindowBudgets`（如 875 根日线）。
+   */
+  resolveContextWindowBudgets?(
+    params?: Record<string, unknown>,
+    options?: ContextRequirementResolveOptions,
+  ): Readonly<Record<number, number>>;
+
+  /**
    * 声明跨标的上下文依赖（可选）：内核为外部标的维护独立窗口，
    * 并以 `series.<securityCode>.<period>` 注入黑板。窗口不足 → fail-closed。
    */

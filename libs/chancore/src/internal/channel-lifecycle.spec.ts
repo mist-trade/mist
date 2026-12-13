@@ -2,6 +2,7 @@ import { TrendDirection } from '../contracts';
 import {
   BiChannelLifecycleEngine,
   BiStateMachine,
+  ChannelStateMachine,
   computeSymmetricGeometry,
   resolveChannelAnchorIds,
   validateTrendAlternating,
@@ -71,6 +72,40 @@ describe('ChannelLifecycle Utilities & BiStateMachine Engine (Batch 2 TDD)', () 
         makeElem(2, TrendDirection.Up, 6, 12),
       ];
       expect(computeSymmetricGeometry(items)).toBeNull();
+    });
+  });
+
+  describe('isSecondClassReversal（Bug 4：段中枢反向离开 2b 衰竭）', () => {
+    it('上涨中枢发生向下反向离开时，按离开笔自身方向做 2b 回抽/衰竭判定', () => {
+      const core = [
+        makeElem(0, TrendDirection.Up, 90, 100),
+        makeElem(1, TrendDirection.Down, 92, 98),
+        makeElem(2, TrendDirection.Up, 94, 99),
+        makeElem(3, TrendDirection.Down, 93, 97),
+      ];
+      const geometry = { zg: 97, zd: 94, gg: 100, dd: 92 };
+      const sm = new ChannelStateMachine(0, core, {
+        geometry,
+        isUp: true,
+      });
+
+      const departure = makeElem(4, TrendDirection.Down, 88, 96); // 向下破 zd
+      const candidate = {
+        departureIndex: 4,
+        element: departure,
+        elementCount: 5,
+        extremePrice: 88,
+        geometry,
+      };
+      const data = [
+        ...core,
+        departure,
+        makeElem(5, TrendDirection.Up, 89, 93), // 反弹不破 zg(97)
+        makeElem(6, TrendDirection.Down, 90, 92), // 再下探不破离开笔 low(88)
+      ];
+
+      expect(sm.isUp).toBe(true);
+      expect(sm.isSecondClassReversal(candidate, data, 4)).toBe(true);
     });
   });
 

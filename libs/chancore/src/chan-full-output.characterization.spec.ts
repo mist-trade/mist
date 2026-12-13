@@ -314,8 +314,9 @@ const EXPECTED_DUAN_EXPANSION_SHA256 =
   'a44c7cc7ae497931360bcbea9fb07d35dc3d8963681c937da7259759592d004e';
 
 /** Duan lesson-71 first-Bi-break fingerprint（restore-chan-duan-first-bi-break 更新）。 */
+// createDuan 统一过滤 BiStatus.Valid 后剔除 Invalid/Unknown 笔，指纹随之更新；单笔转折段断言不变。
 const EXPECTED_DUAN_71_SHA256 =
-  '129c99d23823a54ef337c2c229973b25198c916f089d7ddb5dbd089824ccc297';
+  '67550e047fc52af46086472b3a8f50758e50b19593dd6af4a0e4afd287832092';
 
 function toContractDuan(duan: ChanDuan) {
   return {

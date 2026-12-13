@@ -96,6 +96,7 @@ export class BuySellPointDetector {
       zhongshus: input.zhongshus,
       forces: input.forces,
       level: input.level,
+      requireBreakChannelExtreme: input.requireBreakChannelExtreme,
     };
     const divergences = new DivergenceDetector().detectDivergences(divInput);
 
@@ -120,13 +121,26 @@ export class BuySellPointDetector {
     const { units } = input;
     const seenLeaves = new Set<number>();
 
-    // 严格遵循 Live Spec 与原典第 24/29/108 课公理：一类买卖点仅由趋势背驰（Trend）产生，盘整背驰严禁产出一类点
-    const trendDivs = divergences
-      .filter((d) => d.type === ChanDivergenceType.Trend)
+    // 默认严格遵循 Live Spec 与原典第 24/29/108 课：一类仅由趋势背驰（Trend）产生；
+    // 可选口径 includeConsolidationFirstBsp=true 时额外消费盘整背驰（Consolidation）。
+    const includeConsolidation = input.includeConsolidationFirstBsp === true;
+    const typeOrder: Record<ChanDivergenceType, number> = {
+      [ChanDivergenceType.Trend]: 0,
+      [ChanDivergenceType.Consolidation]: 1,
+    };
+    const candidateDivs = divergences
+      .filter(
+        (d) =>
+          d.type === ChanDivergenceType.Trend ||
+          (includeConsolidation && d.type === ChanDivergenceType.Consolidation),
+      )
       .slice()
-      .sort((a, b) => a.zhongshuIndex - b.zhongshuIndex);
+      .sort((a, b) => {
+        const byType = typeOrder[a.type] - typeOrder[b.type];
+        return byType !== 0 ? byType : a.zhongshuIndex - b.zhongshuIndex;
+      });
 
-    for (const div of trendDivs) {
+    for (const div of candidateDivs) {
       if (seenLeaves.has(div.leaveIndex)) {
         continue;
       }
@@ -155,6 +169,16 @@ export class BuySellPointDetector {
           continue;
         }
         if (zhongshu && leaveUnit.high <= zhongshu.zg) {
+          continue;
+        }
+      }
+
+      // 可选严格口径：一类点必须切实突破中枢内部极值（一买破 DD / 一卖破 GG）
+      if (input.requireBreakChannelExtreme && zhongshu) {
+        if (isBuy && leaveUnit.low >= zhongshu.dd) {
+          continue;
+        }
+        if (!isBuy && leaveUnit.high <= zhongshu.gg) {
           continue;
         }
       }

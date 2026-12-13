@@ -92,6 +92,83 @@ describe('DuanCalculator (特征序列法)', () => {
     expect(result[0].originBis).toHaveLength(7); // bi[0..6]
   });
 
+  it('未确认尾笔不参与段切分（仅 Valid 笔进入 findValidSegmentStart / segment）', () => {
+    // 对齐 BiChannelCalculator 与 algorithmVersion=6 契约：UnComplete/Unknown 末端笔
+    // 不得误触已确认线段的重绘，结果必须与只用 Valid 笔完全一致。
+    const valid = [
+      makeBi('up', 8, 4, 0),
+      makeBi('down', 8, 5, 1), // e1
+      makeBi('up', 11, 5, 2),
+      makeBi('down', 11, 7, 3), // e2 顶分型中间
+      makeBi('up', 9, 7, 4),
+      makeBi('down', 9, 6, 5), // e3
+      makeBi('up', 13, 6, 6),
+    ];
+    const withoutTail = new DuanCalculator().createDuan(valid);
+    const unconfirmedTail: ChanBi = {
+      ...makeBi('down', 12, 8, 7),
+      type: BiType.UnComplete,
+      status: BiStatus.Unknown,
+    };
+
+    const withTail = new DuanCalculator().createDuan([
+      ...valid,
+      unconfirmedTail,
+    ]);
+
+    expect(withTail).toEqual(withoutTail);
+    expect(withTail[0].type).toBe(DuanType.Complete);
+  });
+
+  describe('hasGap / 第二特征序列包含方向（Bug 3 回归）', () => {
+    it('包含合并消除原单笔缺口后 hasGap 返回 false（直接消费特征元素区间）', () => {
+      const calc = new DuanCalculator();
+      const r1 = { high: 10, low: 7, biIndex: 1 };
+      const r2 = { high: 12, low: 11, biIndex: 2 }; // 原始笔与 r1 物理缺口 10 < 11
+      const r3 = { high: 13, low: 10, biIndex: 3 }; // 包含 r2，向下合并后 low 变 10
+
+      const seq = calc['mergeFeatureInclusion'](
+        calc['mergeFeatureInclusion']([], r1, TrendDirection.Down),
+        r2,
+        TrendDirection.Down,
+      );
+      const merged = calc['mergeFeatureInclusion'](
+        seq,
+        r3,
+        TrendDirection.Down,
+      );
+      const afterMerge = merged[merged.length - 1];
+
+      expect(afterMerge).toMatchObject({ high: 12, low: 10 });
+      expect(calc['hasGap'](r1, r2)).toBe(true); // 原始笔确有缺口
+      expect(calc['hasGap'](r1, afterMerge)).toBe(false); // 合并后缺口消除
+    });
+
+    it('向上段转下向时第二特征序列按 reverseDir（向下低低）合并', () => {
+      const bis: ChanBi[] = [
+        makeBi('up', 20, 15, 0), // 原向上段极值 20
+        makeBi('down', 18, 10, 1), // reverseStart，reverseDir = Down
+        makeBi('up', 12, 8, 2),
+        makeBi('down', 11, 7, 3),
+        makeBi('up', 10, 9, 4), // 被 bi2 包含：Up 合并=(12,9)，Down 合并=(10,8)
+        makeBi('down', 9, 6, 5),
+        makeBi('up', 11, 8, 6),
+        makeBi('down', 8, 5, 7),
+        makeBi('up', 10, 7, 8), // 顶分型：需 Down 合并结果才能确认
+      ];
+
+      const confirmed = new DuanCalculator()['isReverseMovementConfirmed'](
+        bis,
+        1,
+        TrendDirection.Up,
+        20,
+        true,
+      );
+
+      expect(confirmed).toBe(true);
+    });
+  });
+
   it('does not confirm a single-Bi Complete Duan (strictly enforces lesson-65 minimum 3-Bi axiom)', () => {
     // 缠论 65 课「线段至少由三笔组成」公理：任何已完成线段 originBis 必须 >= 3。
     // 单笔反向破坏不能作为独立 Complete 线段输出。

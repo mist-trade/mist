@@ -259,6 +259,9 @@ export class PortfolioEngine {
         ...(options.executionMode !== undefined
           ? { executionMode: options.executionMode }
           : {}),
+        ...(options.deferT1LockedSells !== undefined
+          ? { deferT1LockedSells: options.deferT1LockedSells }
+          : {}),
         ...options.brokerOptions,
       });
     }

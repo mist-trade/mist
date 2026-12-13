@@ -1,4 +1,5 @@
 import type { DecisionFlowNode } from '../decision-flow/decision-flow.types';
+import type { FactorContext } from '../factor/factor.types';
 import type { FactorPluginRegistry } from '../factor/factor-plugin-registry';
 import type { VirtualExitPolicyPort } from '../virtual-exit/virtual-exit.port';
 
@@ -34,6 +35,12 @@ export interface KernelPlan {
    */
   readonly contextRequirements: Readonly<Record<number, number>>;
   /**
+   * context 周期 → 滑窗保留上限（可选，编译边界由插件 resolveContextWindowBudgets 推导）。
+   * 未声明时保留上限与最少根数一致；声明更大值时，内核达标 contextRequirements 即启动求值，
+   * 滑窗随数据累积扩展至 contextWindowBudgets 才触发淘汰裁剪。
+   */
+  readonly contextWindowBudgets?: Readonly<Record<number, number>>;
+  /**
    * 跨标的 context 依赖（可选）：内核为每个外部标的维护独立窗口，
    * 并以 `series.<securityCode>.<period>` 注入黑板。任一窗口不足 → fail-closed。
    */
@@ -61,6 +68,11 @@ export interface KernelConfig {
   readonly virtualExitPolicy?: VirtualExitPolicyPort;
   /** 附加轻量监控周期（如 [5]），与 plan.surveillancePeriods 自动并集 */
   readonly surveillancePeriods?: readonly number[];
+  /**
+   * 可选的黑板上下文增强回调（例如预计算 Layer 0 共享体制快照写入 attributes）：
+   * 在内核注入 `series.<code/id>.<period>` 之后、`prefetchContextOpinions` 之前执行。
+   */
+  readonly contextEnricher?: (context: FactorContext) => void | Promise<void>;
   /**
    * 多周期：不再有单值 period——内核周期集合 = ∪ plans 的求值周期 ∪ contextRequirements keys，
    * 每周期一个独立滑窗（StrategySeriesImputer）与单调游标。

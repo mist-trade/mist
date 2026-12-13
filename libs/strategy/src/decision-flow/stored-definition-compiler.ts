@@ -32,6 +32,8 @@ export interface CompiledStoredDefinition {
   readonly requiredBarCount: number;
   /** context 周期 → 最少保留根数（由插件元数据推导，可能为空对象） */
   readonly contextRequirements: Readonly<Record<number, number>>;
+  /** context 周期 → 滑窗保留上限（由插件 resolveContextWindowBudgets 推导，可能为空对象） */
+  readonly contextWindowBudgets?: Readonly<Record<number, number>>;
   /** 跨标的上下文依赖（由插件元数据推导，可能为空数组） */
   readonly externalContextRequirements: readonly ExternalContextRequirement[];
   /** 轻量监控周期集合（如 [5]，由规则或插件元数据汇总，可能为空数组） */
@@ -106,6 +108,11 @@ export function compileStoredDefinitionVersion(
           registry,
           input.evaluationPeriod,
         ),
+        contextWindowBudgets: deriveContextWindowBudgets(
+          flow,
+          registry,
+          input.evaluationPeriod,
+        ),
         externalContextRequirements: deriveExternalContextRequirements(
           flow,
           registry,
@@ -134,6 +141,11 @@ export function compileStoredDefinitionVersion(
           flow,
           requiredBarCount: compilation.plan.requiredBarCount,
           contextRequirements: deriveContextRequirements(
+            flow,
+            registry,
+            input.evaluationPeriod,
+          ),
+          contextWindowBudgets: deriveContextWindowBudgets(
             flow,
             registry,
             input.evaluationPeriod,
@@ -168,6 +180,11 @@ export function compileStoredDefinitionVersion(
         requiredBarCount:
           chanPlan.requiredBarCount ?? DEFAULT_REQUIRED_BAR_COUNT,
         contextRequirements: deriveContextRequirements(
+          flow,
+          registry,
+          input.evaluationPeriod,
+        ),
+        contextWindowBudgets: deriveContextWindowBudgets(
           flow,
           registry,
           input.evaluationPeriod,
@@ -509,6 +526,54 @@ export function deriveContextRequirements(
         throw new StoredDefinitionCompileError(
           'DECISION_FLOW_RULE_INVALID',
           `factor plugin ${pluginId} declared an invalid context requirement: ${rawPeriod}=${String(rawBars)}`,
+        );
+      }
+      merged[period] = Math.max(merged[period] ?? 0, rawBars as number);
+    }
+  }
+  return merged;
+}
+
+/**
+ * 汇总决策流所引用插件的上下文滑窗保留上限（resolveContextWindowBudgets）。
+ * 未实现该可选方法时返回 `{}`，内核按需退化为仅按 `contextRequirements` 裁剪。
+ */
+export function deriveContextWindowBudgets(
+  flow: DecisionFlowNode,
+  registry: FactorPluginRegistry = factorPluginRegistry,
+  evaluationPeriod?: number,
+): Readonly<Record<number, number>> {
+  const references = collectPluginReferences(flow);
+  if (references.size === 0) return {};
+  if (registry === factorPluginRegistry) {
+    ensureStandardPluginsRegistered();
+  }
+  const merged: Record<number, number> = {};
+  for (const [pluginId, params] of references) {
+    const plugin = registry.get(pluginId);
+    if (!plugin) {
+      throw new StoredDefinitionCompileError(
+        'DECISION_FLOW_RULE_INVALID',
+        `decision flow references unknown factor plugin: ${pluginId}`,
+      );
+    }
+    const resolved =
+      evaluationPeriod !== undefined
+        ? plugin.resolveContextWindowBudgets?.(params, { evaluationPeriod })
+        : plugin.resolveContextWindowBudgets?.(params);
+    if (!resolved) continue;
+    for (const [rawPeriod, rawBars] of Object.entries(resolved)) {
+      const period = Number(rawPeriod);
+      if (
+        !Number.isSafeInteger(period) ||
+        period <= 0 ||
+        typeof rawBars !== 'number' ||
+        !Number.isSafeInteger(rawBars) ||
+        rawBars <= 0
+      ) {
+        throw new StoredDefinitionCompileError(
+          'DECISION_FLOW_RULE_INVALID',
+          `factor plugin ${pluginId} declared an invalid context window budget: ${rawPeriod}=${String(rawBars)}`,
         );
       }
       merged[period] = Math.max(merged[period] ?? 0, rawBars as number);

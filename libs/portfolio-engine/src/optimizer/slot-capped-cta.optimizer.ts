@@ -342,7 +342,15 @@ export class SlotCappedCtaOptimizer implements PortfolioOptimizer {
     const solvedWeights = solveConstrainedWeights(weightItems, slotBudget);
 
     for (const candidate of selected) {
-      const weight = solvedWeights.get(candidate.securityCode) ?? 0;
+      const baseWeight = solvedWeights.get(candidate.securityCode) ?? 0;
+      const weightMultiplier =
+        candidate.targetWeight !== undefined &&
+        Number.isFinite(candidate.targetWeight) &&
+        candidate.targetWeight > 0 &&
+        candidate.targetWeight < 1
+          ? candidate.targetWeight
+          : 1;
+      const weight = baseWeight * weightMultiplier;
       if (weight <= WEIGHT_EPSILON) {
         continue;
       }
