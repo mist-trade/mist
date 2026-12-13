@@ -102,3 +102,9 @@ AGENTS.md
 # Repomix 打包产物（生成文件，禁止提交；配置与 .repomixignore 要提交）
 repomix-output.*
 mist-core.xml
+
+# Repomix generated bundles
+repomix-output*
+repomix-*.md
+repomix-*.xml
+repomix-*.txt
