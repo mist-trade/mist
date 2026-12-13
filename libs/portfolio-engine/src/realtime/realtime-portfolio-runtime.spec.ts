@@ -3436,4 +3436,304 @@ describe('RealtimePortfolioRuntime', () => {
     // codeB 因 11:30 终端桶 discarded 少 1 桶（241/242），日线精确标记 incomplete
     expect(closeTicks[2].barTypesByCode[codeB]).toBe('incomplete');
   });
+
+  /* ─── 12. P0-15：短周期 flushUpTo 后延迟 1m 帧仍补全长周期 OHLCV，全周期过期才拒收 ─── */
+  it('12. allows delayed 1m bars to feed unfinished longer periods (30m/1440m) after 5m flushUpTo while ignoring expired 5m and still rejecting fully stale 1m', async () => {
+    const codeA = '600000.SH';
+    const codeB = '000001.SZ';
+    const day = '2026-10-13';
+    const capturedBars: StrategyBar[] = [];
+
+    const recorder: ContextBlackboardEvaluator = {
+      id: 'test.p0_15.recorder',
+      evaluate(_bb, slice) {
+        for (const bar of slice.barsBySecurity.values()) {
+          capturedBars.push(bar);
+        }
+      },
+    };
+
+    const runtime = new RealtimePortfolioRuntime({
+      tradableSecurityCodes: [codeA, codeB],
+      decisionPeriods: [5, 30, 1440],
+      contextEvaluators: [recorder],
+      strategies: [
+        {
+          strategyId: 's_p0_15',
+          schedule: {
+            strategyId: 's_p0_15',
+            decisionTicks: [
+              'BAR_CLOSE_5M',
+              'BAR_CLOSE_30M',
+              'MARKET_CLOSE_1500',
+            ],
+            exitTicks: [],
+          },
+          universeCodes: [codeA, codeB],
+          optimizer: new PassThroughEventOptimizer(),
+        },
+      ],
+      ledgerOptions: {
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(100_000),
+      },
+      enableSkipTickFastPath: false,
+    });
+
+    const fullA = generateFullTradingDay1mBars({
+      code: codeA,
+      day,
+      defaultPrice: 10,
+    });
+    const fullB = generateFullTradingDay1mBars({
+      code: codeB,
+      day,
+      defaultPrice: 20,
+      overrides: {
+        '09:30': {
+          open: 21.0,
+          high: 21.4,
+          low: 20.8,
+          close: 21.2,
+          volume: '1000',
+        },
+        '09:31': {
+          open: 21.2,
+          high: 23.5,
+          low: 19.2,
+          close: 21.5,
+          volume: '2500',
+        },
+      },
+    });
+
+    // 先喂完 codeA 09:30..09:34，并通过 flushUpTo(09:35) 提交残缺 5m@09:35（推进水位到 09:35）
+    for (let i = 0; i < 5; i += 1) {
+      await runtime.ingestMinuteBar(toMinuteEvent(fullA[i]));
+    }
+    const ms0935 = new Date(`${day}T09:35:00.000+08:00`).getTime();
+    const flushRes = await runtime.flushUpTo(ms0935);
+    expect(flushRes.flushedBucketCount).toBe(1);
+    expect(runtime.getRuntimeStats().lastCommittedEffectiveMs).toBe(ms0935);
+
+    // 延迟喂入 codeB 的 09:30..09:34：30m 与 1440m 仍在聚集中，不得整根判 OUT_OF_ORDER 丢弃
+    for (let i = 0; i < 5; i += 1) {
+      const delayedRes = await runtime.ingestMinuteBar(toMinuteEvent(fullB[i]));
+      expect(delayedRes.status).toBe('buffered');
+      expect(delayedRes.steps).toHaveLength(0);
+    }
+
+    // 过期 5m@09:35 未重放、未污染横截面
+    expect(
+      capturedBars.some(
+        (b) =>
+          b.securityCode === codeB &&
+          b.period === 5 &&
+          b.timestamp.getTime() === ms0935,
+      ),
+    ).toBe(false);
+
+    // 继续喂入当日其余 1m（09:35..15:00）
+    for (let i = 5; i < fullA.length; i += 1) {
+      await runtime.ingestMinuteBar(toMinuteEvent(fullA[i]));
+      await runtime.ingestMinuteBar(toMinuteEvent(fullB[i]));
+    }
+
+    const ms1000 = new Date(`${day}T10:00:00.000+08:00`).getTime();
+    const b30m = capturedBars.find(
+      (b) =>
+        b.securityCode === codeB &&
+        b.period === 30 &&
+        b.timestamp.getTime() === ms1000,
+    );
+    expect(b30m).toBeDefined();
+    expect(b30m!.open).toBe(21.0);
+    expect(b30m!.high).toBe(23.5);
+    expect(b30m!.low).toBe(19.2);
+    expect(b30m!.type).toBe('complete');
+
+    const bDaily = capturedBars.find(
+      (b) => b.securityCode === codeB && b.period === 1440,
+    );
+    expect(bDaily).toBeDefined();
+    expect(bDaily!.open).toBe(21.0);
+    expect(bDaily!.high).toBe(23.5);
+    expect(bDaily!.low).toBe(19.2);
+    expect(bDaily!.type).toBe('complete');
+
+    // 当全部周期均已越过水位（15:01 已提交）时，过期历史 1m 仍返回 out_of_order
+    const stalePrevDay = toMinuteEvent(
+      makeMinuteBar(codeB, '2026-10-12', '09:30', { open: 19, close: 19 }),
+    );
+    const staleRes = await runtime.ingestMinuteBar(stalePrevDay);
+    expect(staleRes.status).toBe('out_of_order');
+  });
+
+  /* ─── 13. P0-16a：盘中水合零 Bar 标的不提前提交 5m 残桶并推进水位 ─── */
+  it('13. defers incomplete intraday hydration slot when a tradable security has zero 1m bars and completes on realtime catch-up', async () => {
+    const codeA = '600000.SH';
+    const codeB = '000001.SZ';
+    const day = '2026-10-14';
+    const committedSlices: Array<{
+      readonly effectiveMs: number;
+      readonly codes: readonly string[];
+    }> = [];
+
+    const sliceRecorder: ContextBlackboardEvaluator = {
+      id: 'test.p0_16a.recorder',
+      evaluate(_bb, slice) {
+        committedSlices.push({
+          effectiveMs: slice.effectiveTime.getTime(),
+          codes: [...slice.barsBySecurity.keys()].sort(),
+        });
+      },
+    };
+
+    const runtime = new RealtimePortfolioRuntime({
+      tradableSecurityCodes: [codeA, codeB],
+      decisionPeriods: [5],
+      contextEvaluators: [sliceRecorder],
+      strategies: [
+        {
+          strategyId: 's_p0_16a',
+          schedule: {
+            strategyId: 's_p0_16a',
+            decisionTicks: ['BAR_CLOSE_5M'],
+            exitTicks: [],
+          },
+          universeCodes: [codeA, codeB],
+          optimizer: new PassThroughEventOptimizer(),
+        },
+      ],
+      ledgerOptions: {
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(100_000),
+      },
+      enableSkipTickFastPath: false,
+    });
+
+    const fullA = generateFullTradingDay1mBars({
+      code: codeA,
+      day,
+      defaultPrice: 10,
+    });
+    const fullB = generateFullTradingDay1mBars({
+      code: codeB,
+      day,
+      defaultPrice: 20,
+    });
+
+    const summary = await runtime.hydrate({
+      events: [],
+      intradayMinuteEvents: fullA.slice(0, 5).map((b) => toMinuteEvent(b)),
+    });
+
+    expect(summary.activeEventCount).toBe(0);
+    expect(summary.stepCount).toBe(0);
+    expect(summary.lastCommittedEffectiveMs).toBeNull();
+    expect(committedSlices).toHaveLength(0);
+    expect(runtime.getRuntimeStats().pendingBucketCount).toBe(1);
+
+    // 实时补齐 codeB 的 09:30..09:34 后完整合桶提交 09:35
+    for (let i = 0; i < 4; i += 1) {
+      const res = await runtime.ingestMinuteBar(toMinuteEvent(fullB[i]));
+      expect(res.status).toBe('buffered');
+    }
+    const commitRes = await runtime.ingestMinuteBar(toMinuteEvent(fullB[4]));
+    expect(commitRes.status).toBe('committed');
+    expect(commitRes.steps).toHaveLength(1);
+    expect(runtime.getRuntimeStats().outOfOrderCount).toBe(0);
+    expect(committedSlices).toEqual([
+      {
+        effectiveMs: new Date(`${day}T09:35:00.000+08:00`).getTime(),
+        codes: [codeB, codeA],
+      },
+    ]);
+  });
+
+  /* ─── 14. P0-16b：盘中水合跨闭合边界滞后整槽（A 到 10:04，B 停 09:59）不吞 B 的 10:00..10:04 ─── */
+  it('14. commits complete earlier intraday slots while deferring trailing slot when lagging security stopped cleanly on previous boundary', async () => {
+    const codeA = '600000.SH';
+    const codeB = '000001.SZ';
+    const day = '2026-10-15';
+    const committedSlices: Array<{
+      readonly effectiveMs: number;
+      readonly codes: readonly string[];
+    }> = [];
+
+    const sliceRecorder: ContextBlackboardEvaluator = {
+      id: 'test.p0_16b.recorder',
+      evaluate(_bb, slice) {
+        committedSlices.push({
+          effectiveMs: slice.effectiveTime.getTime(),
+          codes: [...slice.barsBySecurity.keys()].sort(),
+        });
+      },
+    };
+
+    const runtime = new RealtimePortfolioRuntime({
+      tradableSecurityCodes: [codeA, codeB],
+      decisionPeriods: [5],
+      contextEvaluators: [sliceRecorder],
+      strategies: [
+        {
+          strategyId: 's_p0_16b',
+          schedule: {
+            strategyId: 's_p0_16b',
+            decisionTicks: ['BAR_CLOSE_5M'],
+            exitTicks: [],
+          },
+          universeCodes: [codeA, codeB],
+          optimizer: new PassThroughEventOptimizer(),
+        },
+      ],
+      ledgerOptions: {
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(100_000),
+      },
+      enableSkipTickFastPath: false,
+    });
+
+    const fullA = generateFullTradingDay1mBars({
+      code: codeA,
+      day,
+      defaultPrice: 10,
+    });
+    const fullB = generateFullTradingDay1mBars({
+      code: codeB,
+      day,
+      defaultPrice: 20,
+    });
+
+    // A 到达 10:04（35 根：09:35..10:05 共 7 个 5m 桶），B 停在 09:59（30 根：09:35..10:00 共 6 个 5m 桶）
+    const summary = await runtime.hydrate({
+      events: [],
+      intradayMinuteEvents: [
+        ...fullA.slice(0, 35).map((b) => toMinuteEvent(b)),
+        ...fullB.slice(0, 30).map((b) => toMinuteEvent(b)),
+      ],
+    });
+
+    const ms1000 = new Date(`${day}T10:00:00.000+08:00`).getTime();
+    const ms1005 = new Date(`${day}T10:05:00.000+08:00`).getTime();
+
+    expect(summary.stepCount).toBe(6);
+    expect(summary.lastCommittedEffectiveMs).toBe(ms1000);
+    expect(runtime.getRuntimeStats().pendingBucketCount).toBe(1);
+    expect(committedSlices).toHaveLength(6);
+
+    // 实时补齐 B 的 10:00..10:04（数组下标 30..34）：不得被 OUT_OF_ORDER 拒收，并在 10:04 完整提交 10:05
+    for (let i = 30; i < 34; i += 1) {
+      const res = await runtime.ingestMinuteBar(toMinuteEvent(fullB[i]));
+      expect(res.status).toBe('buffered');
+    }
+    const commit1005 = await runtime.ingestMinuteBar(toMinuteEvent(fullB[34]));
+    expect(commit1005.status).toBe('committed');
+    expect(commit1005.steps).toHaveLength(1);
+    expect(runtime.getRuntimeStats().outOfOrderCount).toBe(0);
+    expect(committedSlices[6]).toEqual({
+      effectiveMs: ms1005,
+      codes: [codeB, codeA],
+    });
+  });
 });

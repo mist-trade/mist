@@ -1714,17 +1714,10 @@ export class RealtimePortfolioRuntime {
     }
   }
 
-  private bufferClassifiedEvent(ev: ClassifiedRealtimeBarEvent): void {
-    let slot = this.pendingByEffectiveMs.get(ev.effectiveMs);
-    if (slot === undefined) {
-      slot = {
-        effectiveMs: ev.effectiveMs,
-        backgroundEvents: new Map<string, ClassifiedRealtimeBarEvent>(),
-        engineBuckets: new Map<EngineTickKind, PendingEngineBucket>(),
-      };
-      this.pendingByEffectiveMs.set(ev.effectiveMs, slot);
-    }
-
+  private appendClassifiedEventToSlot(
+    slot: PendingTimeSlot,
+    ev: ClassifiedRealtimeBarEvent,
+  ): void {
     if (!ev.isEngineTick) {
       slot.backgroundEvents.set(ev.lookupKey, ev);
       return;
@@ -1741,6 +1734,19 @@ export class RealtimePortfolioRuntime {
       slot.engineBuckets.set(tickKind, bucket);
     }
     bucket.entries.set(ev.lookupKey, ev);
+  }
+
+  private bufferClassifiedEvent(ev: ClassifiedRealtimeBarEvent): void {
+    let slot = this.pendingByEffectiveMs.get(ev.effectiveMs);
+    if (slot === undefined) {
+      slot = {
+        effectiveMs: ev.effectiveMs,
+        backgroundEvents: new Map<string, ClassifiedRealtimeBarEvent>(),
+        engineBuckets: new Map<EngineTickKind, PendingEngineBucket>(),
+      };
+      this.pendingByEffectiveMs.set(ev.effectiveMs, slot);
+    }
+    this.appendClassifiedEventToSlot(slot, ev);
   }
 
   private collectExpectedBackgroundKeysAt(
@@ -2162,6 +2168,7 @@ export class RealtimePortfolioRuntime {
       return `1m barTimestampMs (${validated.barTimestampMs}) precedes security 1m watermark (${lastMinuteMs})`;
     }
 
+    let firstOutOfOrderReason: string | null = null;
     for (const [period, tickPriority] of spec.streamPrioritiesByPeriod) {
       const slotEffectiveMs = resolveContainingSlotEffectiveMs(
         validated.barTimestampMs,
@@ -2172,12 +2179,15 @@ export class RealtimePortfolioRuntime {
         slotEffectiveMs,
         tickPriority,
       );
-      if (engineOutOfOrderReason !== null) {
-        return engineOutOfOrderReason;
+      if (engineOutOfOrderReason === null) {
+        return null;
+      }
+      if (firstOutOfOrderReason === null) {
+        firstOutOfOrderReason = engineOutOfOrderReason;
       }
     }
 
-    return null;
+    return firstOutOfOrderReason;
   }
 
   private deriveEventsFromMinuteBar(
@@ -2331,19 +2341,56 @@ export class RealtimePortfolioRuntime {
       }
     }
 
-    if (inFlightPeriodSlotKeys.size === 0) {
+    let firstIntradayEffectiveMs: number | null = null;
+    for (const ev of activeEvents) {
+      if (intradayDerivedKeys.has(ev.idempotencyKey)) {
+        firstIntradayEffectiveMs = ev.effectiveMs;
+        break;
+      }
+    }
+    if (firstIntradayEffectiveMs === null) {
       return { readyActiveEvents: activeEvents, deferredTailEvents: [] };
     }
 
     let firstDeferredIndex = -1;
-    for (let i = 0; i < activeEvents.length; i += 1) {
-      const ev = activeEvents[i];
-      if (!intradayDerivedKeys.has(ev.idempotencyKey)) {
+    let cursor = 0;
+    while (cursor < activeEvents.length) {
+      const slotEffectiveMs = activeEvents[cursor].effectiveMs;
+      if (slotEffectiveMs < firstIntradayEffectiveMs) {
+        cursor += 1;
         continue;
       }
-      const slotKey = `${ev.period}${REALTIME_IDEMPOTENCY_SEPARATOR}${ev.effectiveMs}`;
-      if (inFlightPeriodSlotKeys.has(slotKey)) {
-        firstDeferredIndex = i;
+
+      const slotStartIndex = cursor;
+      const slot: PendingTimeSlot = {
+        effectiveMs: slotEffectiveMs,
+        backgroundEvents: new Map<string, ClassifiedRealtimeBarEvent>(),
+        engineBuckets: new Map<EngineTickKind, PendingEngineBucket>(),
+      };
+      let hasInFlightPeriodSlot = false;
+
+      while (
+        cursor < activeEvents.length &&
+        activeEvents[cursor].effectiveMs === slotEffectiveMs
+      ) {
+        const ev = activeEvents[cursor];
+        cursor += 1;
+        if (
+          intradayDerivedKeys.has(ev.idempotencyKey) &&
+          inFlightPeriodSlotKeys.has(
+            `${ev.period}${REALTIME_IDEMPOTENCY_SEPARATOR}${ev.effectiveMs}`,
+          )
+        ) {
+          hasInFlightPeriodSlot = true;
+        }
+        this.appendClassifiedEventToSlot(slot, ev);
+      }
+
+      if (
+        hasInFlightPeriodSlot ||
+        !this.isIntradayHydrationSlotComplete(slot)
+      ) {
+        firstDeferredIndex = slotStartIndex;
         break;
       }
     }
@@ -2356,5 +2403,36 @@ export class RealtimePortfolioRuntime {
       readyActiveEvents: activeEvents.slice(0, firstDeferredIndex),
       deferredTailEvents: activeEvents.slice(firstDeferredIndex),
     };
+  }
+
+  private isIntradayHydrationSlotComplete(slot: PendingTimeSlot): boolean {
+    const expectedBgKeys = this.collectExpectedBackgroundKeysAt(
+      slot.effectiveMs,
+      slot,
+    );
+    if (
+      expectedBgKeys.size > 0 &&
+      !this.areAllKeysPresent(expectedBgKeys, slot.backgroundEvents)
+    ) {
+      return false;
+    }
+
+    for (const tickKind of this.orderedEngineTickKinds) {
+      const bucket = slot.engineBuckets.get(tickKind);
+      const expectedKeys = this.collectExpectedEngineKeysForTickAt(
+        tickKind,
+        slot.effectiveMs,
+        bucket,
+      );
+      if (
+        expectedKeys.size > 0 &&
+        (bucket === undefined ||
+          !this.areAllKeysPresent(expectedKeys, bucket.entries))
+      ) {
+        return false;
+      }
+    }
+
+    return true;
   }
 }
