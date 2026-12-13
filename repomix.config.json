@@ -9,7 +9,7 @@
     "includeFullDirectoryStructure": true,
     "files": true,
     "showLineNumbers": true,
-    "splitOutput": 1200000,
+    "splitOutput": 280000,
     "git": {
       "sortByChanges": false
     }
