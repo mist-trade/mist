@@ -118,6 +118,10 @@ export interface StrategyPanelRunInput {
   readonly macroRegime?: MacroRegimeSnapshot;
   readonly lockoutRule?: RiskLockoutRule;
   readonly securityMetadata?: Readonly<Record<string, BrokerSecurityMetadata>>;
+  /** 可选 T+0 结算白名单（支持当日买入即时卖出/止损）。 */
+  readonly t0SecurityCodes?:
+    | readonly SecurityCode[]
+    | ReadonlySet<SecurityCode>;
   readonly enableExternalContext?: boolean;
   readonly contextEvaluators?: readonly ContextBlackboardEvaluator[];
   /** 可选自定义调仓分配器（缺省使用 `AllInSingleAssetSizer`，用于与实时宿主 `PriorityCappedAllocator` 0 厘对账）。 */
@@ -442,6 +446,7 @@ export async function runDecisionFlowPortfolioBacktest(
     macroRegime,
     lockoutRule = { kind: 'SAME_DAY_ONLY', reason: 'same_day_exit_lockout' },
     securityMetadata,
+    t0SecurityCodes,
     enableExternalContext = true,
     contextEvaluators,
     rebalancer,
@@ -596,6 +601,7 @@ export async function runDecisionFlowPortfolioBacktest(
               rules: mergedExitRules,
               executionMode: exitExecMode,
               enforceT1: brokerExecMode === 'next_bar_open',
+              ...(t0SecurityCodes !== undefined ? { t0SecurityCodes } : {}),
               lockoutRule,
               evaluationPeriod: plan.evaluationPeriod,
               onExitSignal: (ev) => exitSignals.push(ev),
@@ -843,6 +849,7 @@ export async function runDecisionFlowPortfolioBacktest(
 
   const engine = new PortfolioEngine({
     strategies: registeredStrategies,
+    ...(t0SecurityCodes !== undefined ? { t0SecurityCodes } : {}),
     ledgerOptions:
       cashPoolMode === 'ISOLATED'
         ? {

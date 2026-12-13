@@ -53,6 +53,9 @@ export interface PriceLevelPositionExitPluginOptions {
   readonly rules: readonly VirtualExitRule[];
   readonly executionMode?: 'same_bar_close' | 'next_bar_open' | 'assumed_close';
   readonly enforceT1?: boolean;
+  readonly t0SecurityCodes?:
+    | readonly SecurityCode[]
+    | ReadonlySet<SecurityCode>;
   readonly lockoutRule?: RiskLockoutRule;
   readonly evaluationPeriod?: number;
   readonly onExitSignal?: (event: PortfolioExitSignalEvent) => void;
@@ -71,6 +74,7 @@ export class PriceLevelPositionExitPlugin implements PositionExitPlugin {
   readonly id: string;
   private readonly rules: readonly PriceLevelVirtualExitRule[];
   private readonly enforceT1: boolean;
+  private readonly t0SecurityCodes: ReadonlySet<SecurityCode>;
   private readonly lockoutRule?: RiskLockoutRule;
   private readonly evaluationPeriod?: number;
   private readonly onExitSignal?: (event: PortfolioExitSignalEvent) => void;
@@ -80,6 +84,7 @@ export class PriceLevelPositionExitPlugin implements PositionExitPlugin {
     this.rules = options.rules.filter(isPriceLevelExitRule);
     const execMode = options.executionMode ?? 'same_bar_close';
     this.enforceT1 = options.enforceT1 ?? execMode === 'next_bar_open';
+    this.t0SecurityCodes = new Set(options.t0SecurityCodes ?? []);
     this.lockoutRule = options.lockoutRule;
     this.evaluationPeriod = options.evaluationPeriod;
     this.onExitSignal = options.onExitSignal;
@@ -163,7 +168,10 @@ export class PriceLevelPositionExitPlugin implements PositionExitPlugin {
       return { nextState: nextBaseState };
     }
 
-    if (this.enforceT1 && position.openedAt !== undefined) {
+    const isT0Security =
+      input.isT0Security === true ||
+      this.t0SecurityCodes.has(position.securityCode);
+    if (this.enforceT1 && !isT0Security && position.openedAt !== undefined) {
       const openedDay = formatShanghaiTradingDay(position.openedAt);
       const barDay = formatShanghaiTradingDay(slice.effectiveTime);
       if (barDay <= openedDay) {
@@ -435,6 +443,7 @@ export class CompositePortfolioExitPlugin implements PositionExitPlugin {
         slice,
         position,
         ...(prevPriceState !== undefined ? { prevState: prevPriceState } : {}),
+        ...(input.isT0Security === true ? { isT0Security: true } : {}),
       });
       this.priceStates.set(stateKey, {
         openedAtMs,

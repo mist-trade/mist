@@ -16,6 +16,7 @@ import {
   PassThroughEventOptimizer,
   PortfolioEngine,
   PortfolioLedger,
+  PriceLevelPositionExitPlugin,
   PriorityCappedAllocator,
   PriorityStrategyBudgetArbiter,
   SlotCappedCtaOptimizer,
@@ -1481,6 +1482,178 @@ describe('PortfolioEngine [0] -> [7] end-to-end integration', () => {
       expect(stepSell.rejections).toHaveLength(1);
       expect(stepSell.rejections[0].securityCode).toBe(t1Code);
       expect(stepSell.rejections[0].reason).toBe('T1_LOCKED_SHARES');
+    });
+
+    it('propagates t0SecurityCodes to PriceLevelPositionExitPlugin so T+0 intraday 5m stop-loss exits same day while T+1 stays locked', async () => {
+      const t0Code = '518880.SH';
+      const t1Code = '510300.SH';
+      const openTime = new Date('2026-06-01T02:00:00.000Z'); // 10:00+08
+      const entryFillTime = new Date('2026-06-01T02:05:00.000Z'); // 10:05+08
+      const stopTime = new Date('2026-06-01T02:10:00.000Z'); // 10:10+08
+      const nextFillTime = new Date('2026-06-01T02:15:00.000Z'); // 10:15+08
+
+      const priceLevelExit = new PriceLevelPositionExitPlugin({
+        rules: [{ kind: 'stop', lossRatio: 0.03 }],
+        executionMode: 'next_bar_open',
+        enforceT1: true,
+      });
+
+      const engine = new PortfolioEngine({
+        ledgerOptions: {
+          cashPoolMode: 'SHARED_POOL',
+          initialCashLi: 200_000_000n,
+        },
+        t0SecurityCodes: [t0Code],
+        rebalancer: new TargetWeightDiffRebalancer({
+          allowFractionalShares: true,
+          feeEnabled: false,
+        }),
+        broker: new MultiAssetBroker({
+          executionMode: 'next_bar_open',
+          feeEnabled: false,
+        }),
+        executionMode: 'next_bar_open',
+        strategies: [
+          {
+            strategyId: 's-t0-exit',
+            schedule: {
+              strategyId: 's-t0-exit',
+              decisionTicks: ['BAR_CLOSE_30M'],
+              exitTicks: ['BAR_CLOSE_5M'],
+            },
+            crossSectionalPlugin: {
+              id: 'plugin.test.t0-exit-entry',
+              evaluate: ({ slice }) => {
+                if (slice.effectiveTime.getTime() !== openTime.getTime()) {
+                  return [];
+                }
+                return [
+                  {
+                    strategyId: 's-t0-exit',
+                    securityCode: t0Code,
+                    effectiveTime: openTime,
+                    source: 'ALPHA',
+                    mode: 'EVENT',
+                    targetWeight: 0.4,
+                    priorityScore: 100,
+                    entryAnchors: anchor(5000n, 'plugin.test.t0-exit-entry'),
+                  },
+                  {
+                    strategyId: 's-t0-exit',
+                    securityCode: t1Code,
+                    effectiveTime: openTime,
+                    source: 'ALPHA',
+                    mode: 'EVENT',
+                    targetWeight: 0.4,
+                    priorityScore: 90,
+                    entryAnchors: anchor(4000n, 'plugin.test.t0-exit-entry'),
+                  },
+                ];
+              },
+            },
+            optimizer: new PassThroughEventOptimizer(),
+            exitPlugins: [priceLevelExit],
+          },
+        ],
+      });
+
+      // 10:00 30m 发出买单，next_bar_open 挂至 10:05 成交开仓
+      await engine.step(
+        makeSlice({
+          effectiveTime: openTime,
+          tickKind: 'BAR_CLOSE_30M',
+          bars: [
+            makeBar(t0Code, { open: 5, high: 5, low: 5, close: 5 }, openTime, {
+              period: 30,
+            }),
+            makeBar(t1Code, { open: 4, high: 4, low: 4, close: 4 }, openTime, {
+              period: 30,
+            }),
+          ],
+        }),
+      );
+
+      // 10:05 5m 开盘成交开仓（openedAt = 10:05）
+      const stepBuyFill = await engine.step(
+        makeSlice({
+          effectiveTime: entryFillTime,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              t0Code,
+              { open: 5.0, high: 5.0, low: 5.0, close: 5.0 },
+              entryFillTime,
+              { period: 5 },
+            ),
+            makeBar(
+              t1Code,
+              { open: 4.0, high: 4.0, low: 4.0, close: 4.0 },
+              entryFillTime,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      expect(stepBuyFill.buyFills).toHaveLength(2);
+
+      // 10:10 5m 同日暴跌 -4% 触发止损：T+0 标的放行出场，T+1 标的受 enforceT1 拦截不出场
+      const stepStop = await engine.step(
+        makeSlice({
+          effectiveTime: stopTime,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              t0Code,
+              { open: 5.0, high: 5.0, low: 4.8, close: 4.8 },
+              stopTime,
+              { period: 5 },
+            ),
+            makeBar(
+              t1Code,
+              { open: 4.0, high: 4.0, low: 3.8, close: 3.84 },
+              stopTime,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      expect(
+        stepStop.finalIntents.some(
+          (i) => i.securityCode === t0Code && i.source === 'RISK_EXIT',
+        ),
+      ).toBe(true);
+      expect(
+        stepStop.finalIntents.some(
+          (i) => i.securityCode === t1Code && i.source === 'RISK_EXIT',
+        ),
+      ).toBe(false);
+
+      // 10:15 5m 撮合卖出：T+0 标的同日止损成交平仓，T+1 标的依然持有
+      const stepFill = await engine.step(
+        makeSlice({
+          effectiveTime: nextFillTime,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              t0Code,
+              { open: 4.79, high: 4.8, low: 4.78, close: 4.79 },
+              nextFillTime,
+              { period: 5 },
+            ),
+            makeBar(
+              t1Code,
+              { open: 3.83, high: 3.85, low: 3.82, close: 3.84 },
+              nextFillTime,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      expect(stepFill.sellFills).toHaveLength(1);
+      expect(stepFill.sellFills[0].securityCode).toBe(t0Code);
+      expect(
+        engine.getRejections().filter((r) => r.securityCode === t0Code),
+      ).toHaveLength(0);
     });
 
     it('P0-11: executes mixed-period next_bar_open per slice availability without MISSING_BAR or sawIntradayTickOnCurrentDay deadlock', async () => {

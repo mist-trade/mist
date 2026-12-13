@@ -111,6 +111,10 @@ export interface RealtimePortfolioRuntimeOptions {
 
   /** 参与组合交易、`tradableMask` 与横截面凑齐的交易标的池（非空）。 */
   readonly tradableSecurityCodes: readonly SecurityCode[];
+  /** 可选 T+0 结算白名单（透传至 `PortfolioEngine`、`PortfolioLedger` 与 `[4]` 出场插件）。 */
+  readonly t0SecurityCodes?:
+    | readonly SecurityCode[]
+    | ReadonlySet<SecurityCode>;
   /** 纯上下文标的池（仅更新 `TickBlackboard` 滑窗，严禁进入 `tradableMask` 或生成交易指令）。 */
   readonly contextSecurityCodes?: readonly SecurityCode[];
   /** 细粒度纯上下文目标声明（按 `(securityCode, period)` 精确声明外部背景序列）。 */

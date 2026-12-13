@@ -309,4 +309,146 @@ describe('Arbiter Layer ([3A] PriorityStrategyBudgetArbiter)', () => {
       InvalidArbiterConfigError,
     );
   });
+
+  it('redistributes surplus budget across same-tier and downstream strategies without exceeding total or per-strategy caps', () => {
+    const ledger = new PortfolioLedger({
+      cashPoolMode: 'SHARED_POOL',
+      initialCashLi: 100_000_000n,
+      initialEffectiveTime: day1,
+    });
+
+    // Case A: 高优非独占策略实际需求 (0.2) < 其单策略上限 (0.6)，剩余 0.8 顺延流向后续策略
+    const crossTierArbiter = new PriorityStrategyBudgetArbiter({
+      totalBudgetRatio: 0.9,
+      rules: [
+        {
+          strategyId: 'strat-high',
+          priority: 100,
+          maxBudgetRatio: 0.6,
+          exclusiveOnActive: false,
+        },
+        {
+          strategyId: 'strat-mid',
+          priority: 50,
+          maxBudgetRatio: 0.5,
+          exclusiveOnActive: false,
+        },
+        {
+          strategyId: 'strat-low',
+          priority: 10,
+          maxBudgetRatio: 0.4,
+          exclusiveOnActive: false,
+        },
+      ],
+    });
+
+    const crossDirs = crossTierArbiter.arbitrate({
+      slice: makeSlice(day1),
+      tickKind: 'EOD_SENTINEL_1450',
+      alphaIntentsByStrategy: new Map([
+        [
+          'strat-high',
+          [
+            {
+              ...makeBuyIntent('strat-high', '510300.SH', day1),
+              targetWeight: 0.2,
+            },
+          ],
+        ],
+        [
+          'strat-mid',
+          [
+            {
+              ...makeBuyIntent('strat-mid', '510500.SH', day1),
+              targetWeight: 0.8,
+            },
+          ],
+        ],
+        [
+          'strat-low',
+          [
+            {
+              ...makeBuyIntent('strat-low', '510300.SH', day1),
+              targetWeight: 0.4,
+            },
+          ],
+        ],
+      ]),
+      ledger: ledger.snapshot(day1),
+    });
+
+    expect(crossDirs.get('strat-high')?.maxBudgetRatio).toBeCloseTo(0.2, 12);
+    // strat-mid 触达单策略上限 0.5，剩余 0.2 留给 strat-low
+    expect(crossDirs.get('strat-mid')?.maxBudgetRatio).toBeCloseTo(0.5, 12);
+    expect(crossDirs.get('strat-low')?.maxBudgetRatio).toBeCloseTo(0.2, 12);
+    expect(crossDirs.get('strat-low')?.allowNewEntries).toBe(true);
+
+    // Case B: 同层多策略（两遍水桶再分配），部分需求低于均分(0.1)且部分触达单策略上限(0.25)，余量精确流向第3条策略
+    const sameTierArbiter = new PriorityStrategyBudgetArbiter({
+      totalBudgetRatio: 0.9,
+      rules: [
+        {
+          strategyId: 'peer-1',
+          priority: 100,
+          maxBudgetRatio: 0.6,
+          exclusiveOnActive: false,
+        },
+        {
+          strategyId: 'peer-2',
+          priority: 100,
+          maxBudgetRatio: 0.25,
+          exclusiveOnActive: false,
+        },
+        {
+          strategyId: 'peer-3',
+          priority: 100,
+          maxBudgetRatio: 0.7,
+          exclusiveOnActive: false,
+        },
+      ],
+    });
+
+    const sameTierDirs = sameTierArbiter.arbitrate({
+      slice: makeSlice(day1),
+      tickKind: 'EOD_SENTINEL_1450',
+      alphaIntentsByStrategy: new Map([
+        [
+          'peer-1',
+          [
+            {
+              ...makeBuyIntent('peer-1', '510300.SH', day1),
+              targetWeight: 0.1,
+            },
+          ],
+        ],
+        [
+          'peer-2',
+          [
+            {
+              ...makeBuyIntent('peer-2', '510500.SH', day1),
+              targetWeight: 0.6,
+            },
+          ],
+        ],
+        [
+          'peer-3',
+          [
+            {
+              ...makeBuyIntent('peer-3', '510300.SH', day1),
+              targetWeight: 0.8,
+            },
+          ],
+        ],
+      ]),
+      ledger: ledger.snapshot(day1),
+    });
+
+    const p1 = sameTierDirs.get('peer-1')!.maxBudgetRatio;
+    const p2 = sameTierDirs.get('peer-2')!.maxBudgetRatio;
+    const p3 = sameTierDirs.get('peer-3')!.maxBudgetRatio;
+    expect(p1).toBeCloseTo(0.1, 12);
+    expect(p2).toBeCloseTo(0.25, 12);
+    expect(p3).toBeCloseTo(0.55, 12);
+    expect(p1 + p2 + p3).toBeLessThanOrEqual(0.9 + 1e-12);
+  });
 });

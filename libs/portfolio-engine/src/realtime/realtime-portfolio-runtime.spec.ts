@@ -13,6 +13,7 @@ import {
 import {
   AllInSingleAssetSizer,
   createContextKey,
+  createEntryAnchorEnvelope,
   DecisionFlowAlphaPlugin,
   InMemoryExitStateStore,
   InvalidPortfolioEngineConfigError,
@@ -22,6 +23,7 @@ import {
   RealtimePortfolioRuntime,
   runDecisionFlowPortfolioBacktest,
   seriesLookupKey,
+  TargetWeightDiffRebalancer,
   type BrokerFillRecord,
   type BrokerRejectionRecord,
   type ContextBlackboardEvaluator,
@@ -3735,5 +3737,285 @@ describe('RealtimePortfolioRuntime', () => {
       effectiveMs: ms1005,
       codes: [codeB, codeA],
     });
+  });
+
+  /* ─── 15. 11:30 / 15:00 午休与收盘混合周期（1m/5m/15m/30m/60m/1440m）预期键精准对齐 ─── */
+  it('15. handles 11:30 and 15:00 boundary expectations across 1m/5m/15m/30m/60m/1440m without deadlock or waiting for 1440m at lunch', async () => {
+    const codeA = '600000.SH';
+    const day = '2026-10-16';
+    const tickOrder: Array<{
+      readonly effectiveMs: number;
+      readonly tickKind: string;
+      readonly periodsInSlice: readonly number[];
+    }> = [];
+
+    const runtime = new RealtimePortfolioRuntime({
+      tradableSecurityCodes: [codeA],
+      decisionPeriods: [15, 30, 60, 1440],
+      exitSurveillancePeriods: [5],
+      contextPeriods: [1],
+      contextEvaluators: [
+        {
+          id: 'test.boundary.recorder',
+          evaluate(_bb, slice) {
+            tickOrder.push({
+              effectiveMs: slice.effectiveTime.getTime(),
+              tickKind: slice.tickKind,
+              periodsInSlice: [...slice.barsBySecurity.values()].map(
+                (b) => b.period,
+              ),
+            });
+          },
+        },
+      ],
+      strategies: [
+        {
+          strategyId: 's_boundary',
+          schedule: {
+            strategyId: 's_boundary',
+            decisionTicks: ['BAR_CLOSE_30M', 'MARKET_CLOSE_1500'],
+            exitTicks: ['BAR_CLOSE_5M'],
+          },
+          universeCodes: [codeA],
+          optimizer: new PassThroughEventOptimizer(),
+        },
+      ],
+      ledgerOptions: {
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(100_000),
+      },
+      enableSkipTickFastPath: false,
+    });
+
+    const fullDay = generateFullTradingDay1mBars({
+      code: codeA,
+      day,
+      defaultPrice: 10.0,
+    });
+
+    // 1. 喂入 09:30..11:29（11:29 1m 的 effectiveMs 恰为 11:30）：严禁卡死等待 5m/15m/30m/60m
+    for (let i = 0; i < 120; i += 1) {
+      await runtime.ingestMinuteBar(toMinuteEvent(fullDay[i]));
+    }
+    const morning1130Ms = new Date(`${day}T11:30:00.000+08:00`).getTime();
+    const morning1131Ms = morning1130Ms + MINUTE_MS;
+    expect(runtime.getRuntimeStats().pendingBucketCount).toBe(0);
+    expect(runtime.getRuntimeStats().lastCommittedEffectiveMs).toBe(
+      morning1130Ms,
+    );
+
+    // 2. 喂入 11:30 午休终端 1m（effectiveMs=11:31）：5m/15m/30m/60m 立即闭合且不等待 1440m
+    const lunchRes = await runtime.ingestMinuteBar(toMinuteEvent(fullDay[120]));
+    expect(lunchRes.status).toBe('committed');
+    expect(runtime.getRuntimeStats().pendingBucketCount).toBe(0);
+    expect(runtime.getRuntimeStats().lastCommittedEffectiveMs).toBe(
+      morning1131Ms,
+    );
+    const lunchTicks = tickOrder.filter((t) => t.effectiveMs === morning1131Ms);
+    expect(lunchTicks.map((t) => t.tickKind)).toEqual([
+      'BAR_CLOSE_5M',
+      'BAR_CLOSE_30M',
+    ]);
+
+    // 3. 喂入 13:00..14:59（14:59 1m 的 effectiveMs 恰为 15:00）：15:00 背景 1m 立即提交不卡死
+    for (let i = 121; i < 241; i += 1) {
+      await runtime.ingestMinuteBar(toMinuteEvent(fullDay[i]));
+    }
+    const close1500Ms = new Date(`${day}T15:00:00.000+08:00`).getTime();
+    const close1501Ms = close1500Ms + MINUTE_MS;
+    expect(runtime.getRuntimeStats().pendingBucketCount).toBe(0);
+    expect(runtime.getRuntimeStats().lastCommittedEffectiveMs).toBe(
+      close1500Ms,
+    );
+
+    // 4. 喂入 15:00 收盘终端 1m（effectiveMs=15:01）：5m -> 30m(含15/30/60) -> MARKET_CLOSE_1500(1440m) 无重复/无遗漏收口
+    const closeRes = await runtime.ingestMinuteBar(toMinuteEvent(fullDay[241]));
+    expect(closeRes.status).toBe('committed');
+    expect(runtime.getRuntimeStats().pendingBucketCount).toBe(0);
+    expect(runtime.getRuntimeStats().lastCommittedEffectiveMs).toBe(
+      close1501Ms,
+    );
+    const closeTicks = tickOrder.filter((t) => t.effectiveMs === close1501Ms);
+    expect(closeTicks.map((t) => t.tickKind)).toEqual([
+      'BAR_CLOSE_5M',
+      'BAR_CLOSE_30M',
+      'MARKET_CLOSE_1500',
+    ]);
+  });
+
+  /* ─── 16. 跨多交易日有界幂等缓存裁剪 & 当日判重保真 ─── */
+  it('16. prunes committed historical-day idempotency keys on cross-day rollovers while preserving same-day duplicate detection', async () => {
+    const codeA = '600000.SH';
+    const tradingDays = [
+      '2026-10-12',
+      '2026-10-13',
+      '2026-10-14',
+      '2026-10-15',
+      '2026-10-16',
+    ];
+
+    const runtime = new RealtimePortfolioRuntime({
+      tradableSecurityCodes: [codeA],
+      decisionPeriods: [30, 1440],
+      exitSurveillancePeriods: [5],
+      strategies: [
+        {
+          strategyId: 's_dedup_bound',
+          schedule: {
+            strategyId: 's_dedup_bound',
+            decisionTicks: ['BAR_CLOSE_30M', 'MARKET_CLOSE_1500'],
+            exitTicks: ['BAR_CLOSE_5M'],
+          },
+          universeCodes: [codeA],
+          optimizer: new PassThroughEventOptimizer(),
+        },
+      ],
+      ledgerOptions: {
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(100_000),
+      },
+      enableSkipTickFastPath: true,
+    });
+
+    let lastDayBars: readonly StrategyBar[] = [];
+    for (const day of tradingDays) {
+      const bars = generateFullTradingDay1mBars({
+        code: codeA,
+        day,
+        defaultPrice: 10.0,
+      });
+      for (const bar of bars) {
+        const res = await runtime.ingestMinuteBar(toMinuteEvent(bar));
+        expect(res.status).not.toBe('duplicate');
+        expect(res.status).not.toBe('out_of_order');
+      }
+      lastDayBars = bars;
+    }
+
+    // 跨 5 个交易日（5 * 242 = 1210 根 1m）后，缓存仅保留当前交易日（<= 1 日容量，不再单调累积前 4 日）
+    const cacheStats = runtime.getIdempotencyCacheStats();
+    expect(cacheStats.minuteKeyCount).toBe(242);
+    expect(cacheStats.barKeyCount).toBeLessThan(100);
+
+    // 当日重复 1m Bar 仍准确判重为 duplicate
+    const sameDayDup = await runtime.ingestMinuteBar(
+      toMinuteEvent(lastDayBars[241]),
+    );
+    expect(sameDayDup.status).toBe('duplicate');
+    expect(runtime.getRuntimeStats().duplicateCount).toBe(1);
+  });
+
+  /* ─── 17. RealtimePortfolioRuntime t0SecurityCodes 透传同日止损出场 ─── */
+  it('17. forwards t0SecurityCodes in RealtimePortfolioRuntime for same-day 5m exit on T+0 ETFs', async () => {
+    const t0Code = '518880.SH';
+    const day = '2026-10-19';
+    const entryTime = new Date(`${day}T10:00:00.000+08:00`);
+    const entryFillTime = new Date(`${day}T10:05:00.000+08:00`);
+    const stopTime = new Date(`${day}T10:10:00.000+08:00`);
+    const fillTime = new Date(`${day}T10:15:00.000+08:00`);
+
+    const runtime = new RealtimePortfolioRuntime({
+      tradableSecurityCodes: [t0Code],
+      t0SecurityCodes: [t0Code],
+      decisionPeriods: [30],
+      exitSurveillancePeriods: [5],
+      executionMode: 'next_bar_open',
+      rebalancer: new TargetWeightDiffRebalancer({
+        allowFractionalShares: true,
+        feeEnabled: false,
+      }),
+      brokerOptions: {
+        executionMode: 'next_bar_open',
+        feeEnabled: false,
+      },
+      strategies: [
+        {
+          strategyId: 's_rt_t0',
+          schedule: {
+            strategyId: 's_rt_t0',
+            decisionTicks: ['BAR_CLOSE_30M'],
+            exitTicks: ['BAR_CLOSE_5M'],
+          },
+          universeCodes: [t0Code],
+          crossSectionalPlugin: {
+            id: 'plugin.rt.t0.buy',
+            evaluate: ({ slice }) => {
+              if (slice.effectiveTime.getTime() !== entryTime.getTime()) {
+                return [];
+              }
+              return [
+                {
+                  strategyId: 's_rt_t0',
+                  securityCode: t0Code,
+                  effectiveTime: entryTime,
+                  source: 'ALPHA',
+                  mode: 'EVENT',
+                  targetWeight: 0.5,
+                  priorityScore: 100,
+                  entryAnchors: createEntryAnchorEnvelope({
+                    signalAnchorPriceLi: yuanToLi(5.0),
+                    originPluginId: 'plugin.rt.t0.buy',
+                  }),
+                },
+              ];
+            },
+          },
+          optimizer: new PassThroughEventOptimizer(),
+          exitPlugins: [
+            new PriceLevelPositionExitPlugin({
+              rules: [{ kind: 'stop', lossRatio: 0.03 }],
+              executionMode: 'next_bar_open',
+              enforceT1: true,
+            }),
+          ],
+        },
+      ],
+      ledgerOptions: {
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(100_000),
+      },
+      enableSkipTickFastPath: false,
+    });
+
+    await runtime.ingestBar({
+      securityCode: t0Code,
+      period: 5,
+      barTimestampMs: entryTime.getTime(),
+      effectiveMs: entryTime.getTime(),
+      bar: makeIntradayBar(t0Code, 5, day, '10:00', 5.0, 5.0),
+    });
+    await runtime.ingestBar({
+      securityCode: t0Code,
+      period: 30,
+      barTimestampMs: entryTime.getTime(),
+      effectiveMs: entryTime.getTime(),
+      bar: makeIntradayBar(t0Code, 30, day, '10:00', 5.0, 5.0),
+    });
+    await runtime.ingestBar({
+      securityCode: t0Code,
+      period: 5,
+      barTimestampMs: entryFillTime.getTime(),
+      effectiveMs: entryFillTime.getTime(),
+      bar: makeIntradayBar(t0Code, 5, day, '10:05', 5.0, 5.0),
+    });
+    await runtime.ingestBar({
+      securityCode: t0Code,
+      period: 5,
+      barTimestampMs: stopTime.getTime(),
+      effectiveMs: stopTime.getTime(),
+      bar: makeIntradayBar(t0Code, 5, day, '10:10', 5.0, 4.8),
+    });
+    await runtime.ingestBar({
+      securityCode: t0Code,
+      period: 5,
+      barTimestampMs: fillTime.getTime(),
+      effectiveMs: fillTime.getTime(),
+      bar: makeIntradayBar(t0Code, 5, day, '10:15', 4.79, 4.79),
+    });
+
+    const fills = runtime.getAllFills();
+    expect(fills.filter((f) => f.side === 'BUY')).toHaveLength(1);
+    expect(fills.filter((f) => f.side === 'SELL')).toHaveLength(1);
+    expect(runtime.getAllRejections()).toHaveLength(0);
   });
 });

@@ -19,6 +19,7 @@ export interface EvaluatePositionExitsInput {
   readonly position: StrategyPositionView;
   readonly plugins: readonly PositionExitPlugin[];
   readonly prevState?: PositionExitState;
+  readonly isT0Security?: boolean;
 }
 
 export interface EvaluatePositionExitsResult {
@@ -34,6 +35,7 @@ export interface ApplyPositionExitsInput {
   readonly plugins: readonly PositionExitPlugin[];
   readonly exitStateStore: ExitStateStore;
   readonly lockoutRegistry?: RiskLockoutRegistry;
+  readonly isT0Security?: boolean;
 }
 
 const FORBIDDEN_POSITION_FIELDS = [
@@ -307,6 +309,7 @@ export function evaluatePositionExits(
       slice: input.slice,
       position: frozenPosition,
       ...(currentState !== undefined ? { prevState: currentState } : {}),
+      ...(input.isT0Security === true ? { isT0Security: true } : {}),
     });
 
     const result = plugin.evaluateExit(evalInput);
@@ -361,6 +364,7 @@ export function applyPositionExits(
     position: input.position,
     plugins: input.plugins,
     prevState,
+    ...(input.isT0Security === true ? { isT0Security: true } : {}),
   });
 
   if (result.nextState !== undefined) {

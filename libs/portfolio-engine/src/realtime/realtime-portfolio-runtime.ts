@@ -89,6 +89,7 @@ import type {
 
 const EMPTY_STEPS: readonly PortfolioStepResult[] = Object.freeze([]);
 const EMPTY_FROZEN_BLACKBOARD = new TickBlackboard().freeze();
+const MAX_IDEMPOTENCY_KEY_CACHE_SIZE = 50_000;
 const SUPPORTED_AGGREGATION_PERIOD_SET: ReadonlySet<number> = new Set<number>(
   REALTIME_STRATEGY_PERIODS.filter((period) => period > MINUTE_PERIOD_MINUTES),
 );
@@ -337,6 +338,12 @@ export function buildRealtimeBarIdempotencyKey(
   return `${securityCode}${REALTIME_IDEMPOTENCY_SEPARATOR}${period}${REALTIME_IDEMPOTENCY_SEPARATOR}${barTimestampMs}`;
 }
 
+function getShanghaiDayIndex(ms: number): number {
+  return Math.floor(
+    (ms + SHANGHAI_UTC_OFFSET_MS) / (MINUTES_PER_DAY * MS_PER_MINUTE),
+  );
+}
+
 function getShanghaiWallMinute(effectiveMs: number): number {
   const totalMinutes = Math.floor(
     (effectiveMs + SHANGHAI_UTC_OFFSET_MS) / MS_PER_MINUTE,
@@ -356,24 +363,41 @@ function isPeriodExpectedAtEffectiveMs(
     return wallMinute === ASHARE_DAILY_AVAILABILITY_MINUTE;
   }
 
-  const normalizedMinute =
-    wallMinute === ASHARE_MORNING_AVAILABILITY_MINUTE
-      ? ASHARE_MORNING_CLOSE_MINUTE
-      : wallMinute === ASHARE_DAILY_AVAILABILITY_MINUTE
-        ? ASHARE_AFTERNOON_CLOSE_MINUTE
-        : wallMinute;
+  if (period === MINUTE_PERIOD_MINUTES) {
+    return (
+      (wallMinute > ASHARE_MORNING_OPEN_MINUTE &&
+        wallMinute <= ASHARE_MORNING_AVAILABILITY_MINUTE) ||
+      (wallMinute > ASHARE_AFTERNOON_OPEN_MINUTE &&
+        wallMinute <= ASHARE_DAILY_AVAILABILITY_MINUTE)
+    );
+  }
 
+  // 派生周期（5m / 15m / 30m / 60m）的午休与收盘终端桶统一在 11:31 / 15:01 封存可用，
+  // 11:30 与 15:00 仅可能出现 1m 桶可用时刻，严禁误判派生周期在 11:30 / 15:00 闭合。
   if (
-    normalizedMinute > ASHARE_MORNING_OPEN_MINUTE &&
-    normalizedMinute <= ASHARE_MORNING_CLOSE_MINUTE
+    wallMinute === ASHARE_MORNING_CLOSE_MINUTE ||
+    wallMinute === ASHARE_AFTERNOON_CLOSE_MINUTE
   ) {
-    return (normalizedMinute - ASHARE_MORNING_OPEN_MINUTE) % period === 0;
+    return false;
   }
   if (
-    normalizedMinute > ASHARE_AFTERNOON_OPEN_MINUTE &&
-    normalizedMinute <= ASHARE_AFTERNOON_CLOSE_MINUTE
+    wallMinute === ASHARE_MORNING_AVAILABILITY_MINUTE ||
+    wallMinute === ASHARE_DAILY_AVAILABILITY_MINUTE
   ) {
-    return (normalizedMinute - ASHARE_AFTERNOON_OPEN_MINUTE) % period === 0;
+    return true;
+  }
+
+  if (
+    wallMinute > ASHARE_MORNING_OPEN_MINUTE &&
+    wallMinute < ASHARE_MORNING_CLOSE_MINUTE
+  ) {
+    return (wallMinute - ASHARE_MORNING_OPEN_MINUTE) % period === 0;
+  }
+  if (
+    wallMinute > ASHARE_AFTERNOON_OPEN_MINUTE &&
+    wallMinute < ASHARE_AFTERNOON_CLOSE_MINUTE
+  ) {
+    return (wallMinute - ASHARE_AFTERNOON_OPEN_MINUTE) % period === 0;
   }
   return false;
 }
@@ -487,8 +511,8 @@ export class RealtimePortfolioRuntime {
     SecurityMinuteAggregationSpec
   >();
 
-  private readonly processedIdempotencyKeys = new Set<string>();
-  private readonly processedMinuteIdempotencyKeys = new Set<string>();
+  private readonly processedIdempotencyKeys = new Map<string, number>();
+  private readonly processedMinuteIdempotencyKeys = new Map<string, number>();
   private readonly lastMinuteBarTimestampMsBySecurity = new Map<
     SecurityCode,
     number
@@ -605,6 +629,9 @@ export class RealtimePortfolioRuntime {
       ...(options.ledger !== undefined ? { ledger: options.ledger } : {}),
       ...(options.ledgerOptions !== undefined
         ? { ledgerOptions: options.ledgerOptions }
+        : {}),
+      ...(options.t0SecurityCodes !== undefined
+        ? { t0SecurityCodes: options.t0SecurityCodes }
         : {}),
       ...(options.contextEvaluators !== undefined
         ? { contextEvaluators: options.contextEvaluators }
@@ -1014,7 +1041,10 @@ export class RealtimePortfolioRuntime {
 
         const spec = this.minuteSpecBySecurity.get(minuteEv.securityCode)!;
         const derivedEvents = this.deriveEventsFromMinuteBar(minuteEv, spec);
-        this.processedMinuteIdempotencyKeys.add(minuteEv.idempotencyKey);
+        this.recordProcessedMinuteKey(
+          minuteEv.idempotencyKey,
+          minuteEv.effectiveMs,
+        );
         this.lastMinuteBarTimestampMsBySecurity.set(
           minuteEv.securityCode,
           minuteEv.barTimestampMs,
@@ -1057,7 +1087,7 @@ export class RealtimePortfolioRuntime {
       const prewarmedDecisionKeys = new Set<string>();
 
       for (const ev of prewarmEvents) {
-        this.processedIdempotencyKeys.add(ev.idempotencyKey);
+        this.recordProcessedBarKey(ev.idempotencyKey, ev.effectiveMs);
         prewarmCount += 1;
         this.prewarmEventCount += 1;
         this.lastPrewarmEffectiveMs = ev.effectiveMs;
@@ -1108,7 +1138,7 @@ export class RealtimePortfolioRuntime {
           ) {
             const item = readyActiveEvents[cursor];
             cursor += 1;
-            this.processedIdempotencyKeys.add(item.idempotencyKey);
+            this.recordProcessedBarKey(item.idempotencyKey, item.effectiveMs);
             activeCount += 1;
             this.activeHydrationEventCount += 1;
             if (item.status !== REALTIME_BAR_STATUS_DISCARDED) {
@@ -1132,7 +1162,7 @@ export class RealtimePortfolioRuntime {
         ) {
           const item = readyActiveEvents[cursor];
           cursor += 1;
-          this.processedIdempotencyKeys.add(item.idempotencyKey);
+          this.recordProcessedBarKey(item.idempotencyKey, item.effectiveMs);
           activeCount += 1;
           this.activeHydrationEventCount += 1;
           if (item.status !== REALTIME_BAR_STATUS_DISCARDED) {
@@ -1158,11 +1188,15 @@ export class RealtimePortfolioRuntime {
       }
 
       for (const deferredEv of deferredTailEvents) {
-        this.processedIdempotencyKeys.add(deferredEv.idempotencyKey);
+        this.recordProcessedBarKey(
+          deferredEv.idempotencyKey,
+          deferredEv.effectiveMs,
+        );
         this.bufferClassifiedEvent(deferredEv);
       }
 
       this.hydrated = true;
+      this.pruneCommittedIdempotencyKeys();
 
       return Object.freeze({
         prewarmEventCount: prewarmCount,
@@ -1236,7 +1270,10 @@ export class RealtimePortfolioRuntime {
     }
 
     const derivedEvents = this.deriveEventsFromMinuteBar(validated, spec);
-    this.processedMinuteIdempotencyKeys.add(validated.idempotencyKey);
+    this.recordProcessedMinuteKey(
+      validated.idempotencyKey,
+      validated.effectiveMs,
+    );
     this.lastMinuteBarTimestampMsBySecurity.set(
       validated.securityCode,
       validated.barTimestampMs,
@@ -1330,7 +1367,10 @@ export class RealtimePortfolioRuntime {
       });
     }
 
-    this.processedIdempotencyKeys.add(classified.idempotencyKey);
+    this.recordProcessedBarKey(
+      classified.idempotencyKey,
+      classified.effectiveMs,
+    );
     this.ingestedCount += 1;
     this.bufferClassifiedEvent(classified);
 
@@ -1479,6 +1519,16 @@ export class RealtimePortfolioRuntime {
 
   getDailyNav(): readonly DailyNavPointLi[] {
     return this.engine.getDailyNavSeries();
+  }
+
+  getIdempotencyCacheStats(): {
+    readonly barKeyCount: number;
+    readonly minuteKeyCount: number;
+  } {
+    return {
+      barKeyCount: this.processedIdempotencyKeys.size,
+      minuteKeyCount: this.processedMinuteIdempotencyKeys.size,
+    };
   }
 
   private resolveExpectedTradableCodesForPeriod(
@@ -1697,21 +1747,109 @@ export class RealtimePortfolioRuntime {
   }
 
   private advanceWatermark(effectiveMs: number, tickPriority: number): void {
-    if (
-      this.lastCommittedEffectiveMs === null ||
-      effectiveMs > this.lastCommittedEffectiveMs
-    ) {
+    const prevMs = this.lastCommittedEffectiveMs;
+    if (prevMs === null || effectiveMs > prevMs) {
       this.lastCommittedEffectiveMs = effectiveMs;
       this.lastCommittedTickPriority = tickPriority;
+      if (
+        prevMs !== null &&
+        getShanghaiDayIndex(effectiveMs) > getShanghaiDayIndex(prevMs)
+      ) {
+        this.pruneCommittedIdempotencyKeys();
+      }
       return;
     }
     if (
-      effectiveMs === this.lastCommittedEffectiveMs &&
+      effectiveMs === prevMs &&
       (this.lastCommittedTickPriority === null ||
         tickPriority > this.lastCommittedTickPriority)
     ) {
       this.lastCommittedTickPriority = tickPriority;
     }
+  }
+
+  private recordProcessedBarKey(key: string, effectiveMs: number): void {
+    this.processedIdempotencyKeys.set(key, effectiveMs);
+    if (this.processedIdempotencyKeys.size > MAX_IDEMPOTENCY_KEY_CACHE_SIZE) {
+      this.pruneCommittedIdempotencyKeys();
+      this.enforceCapacityCapOnMap(this.processedIdempotencyKeys);
+    }
+  }
+
+  private recordProcessedMinuteKey(key: string, effectiveMs: number): void {
+    this.processedMinuteIdempotencyKeys.set(key, effectiveMs);
+    if (
+      this.processedMinuteIdempotencyKeys.size > MAX_IDEMPOTENCY_KEY_CACHE_SIZE
+    ) {
+      this.pruneCommittedIdempotencyKeys();
+      this.enforceCapacityCapOnMap(this.processedMinuteIdempotencyKeys);
+    }
+  }
+
+  private computeSafePruningWatermarkMs(): number | null {
+    const watermark =
+      this.lastCommittedEffectiveMs ?? this.lastPrewarmEffectiveMs;
+    if (watermark === null) {
+      return null;
+    }
+    let safeWatermark = watermark;
+    for (const pendingMs of this.pendingByEffectiveMs.keys()) {
+      if (pendingMs < safeWatermark) {
+        safeWatermark = pendingMs;
+      }
+    }
+    return safeWatermark;
+  }
+
+  private pruneMapBelowDayWatermark(
+    cache: Map<string, number>,
+    safeWatermarkMs: number,
+    watermarkDayIndex: number,
+  ): void {
+    for (const [key, entryEffectiveMs] of cache) {
+      if (
+        entryEffectiveMs < safeWatermarkMs &&
+        getShanghaiDayIndex(entryEffectiveMs) < watermarkDayIndex
+      ) {
+        cache.delete(key);
+      }
+    }
+  }
+
+  private enforceCapacityCapOnMap(cache: Map<string, number>): void {
+    if (cache.size <= MAX_IDEMPOTENCY_KEY_CACHE_SIZE) {
+      return;
+    }
+    const safeWatermarkMs = this.computeSafePruningWatermarkMs();
+    if (safeWatermarkMs === null) {
+      return;
+    }
+    for (const [key, entryEffectiveMs] of cache) {
+      if (cache.size <= MAX_IDEMPOTENCY_KEY_CACHE_SIZE) {
+        break;
+      }
+      if (entryEffectiveMs < safeWatermarkMs) {
+        cache.delete(key);
+      }
+    }
+  }
+
+  private pruneCommittedIdempotencyKeys(): void {
+    const safeWatermarkMs = this.computeSafePruningWatermarkMs();
+    if (safeWatermarkMs === null) {
+      return;
+    }
+    const watermarkDayIndex = getShanghaiDayIndex(safeWatermarkMs);
+    this.pruneMapBelowDayWatermark(
+      this.processedIdempotencyKeys,
+      safeWatermarkMs,
+      watermarkDayIndex,
+    );
+    this.pruneMapBelowDayWatermark(
+      this.processedMinuteIdempotencyKeys,
+      safeWatermarkMs,
+      watermarkDayIndex,
+    );
   }
 
   private appendClassifiedEventToSlot(

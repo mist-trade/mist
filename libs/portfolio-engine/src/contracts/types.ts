@@ -396,6 +396,7 @@ export interface PositionExitEvaluationInput {
   readonly slice: PanelSlice;
   readonly position: StrategyPositionView;
   readonly prevState?: PositionExitState;
+  readonly isT0Security?: boolean;
 }
 
 export interface PositionExitEvaluationResult {

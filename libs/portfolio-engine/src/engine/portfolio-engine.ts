@@ -19,6 +19,7 @@ import type {
 } from '../broker/broker.types';
 import { MultiAssetBroker } from '../broker/multi-asset-broker';
 import {
+  assertValidSecurityCode,
   assertValidStrategyId,
   decodeStrategySecurityKey,
   encodeStrategySecurityKey,
@@ -168,6 +169,7 @@ export class PortfolioEngine {
   private currentTradingDay: string | null = null;
   private lastSettledTradingDay: string | null = null;
   private readonly intradayTickCodesOnCurrentDay = new Set<SecurityCode>();
+  private readonly t0SecurityCodes: ReadonlySet<SecurityCode>;
   private pendingNextBarBatch: PendingNextBarBatch | null = null;
   private skippedTickCount = 0;
 
@@ -231,6 +233,23 @@ export class PortfolioEngine {
         'PortfolioEngine requires either ledger or ledgerOptions',
       );
     }
+
+    const t0Codes = new Set<SecurityCode>();
+    if (options.t0SecurityCodes !== undefined) {
+      if (
+        !Array.isArray(options.t0SecurityCodes) &&
+        !(options.t0SecurityCodes instanceof Set)
+      ) {
+        throw new InvalidPortfolioEngineConfigError(
+          't0SecurityCodes must be an array or Set of securityCode strings',
+        );
+      }
+      for (const code of options.t0SecurityCodes) {
+        assertValidSecurityCode(code);
+        t0Codes.add(code);
+      }
+    }
+    this.t0SecurityCodes = t0Codes;
 
     this.lockoutRegistry =
       options.lockoutRegistry ?? new InMemoryRiskLockoutRegistry();
@@ -693,12 +712,16 @@ export class PortfolioEngine {
       for (const securityCode of heldCodes) {
         const key = { strategyId: cfg.strategyId, securityCode };
         const positionView = this.ledger.getStrategyPositionView(key);
+        const isT0Security =
+          this.ledger.isT0Security(securityCode) ||
+          this.t0SecurityCodes.has(securityCode);
         const exitResult = applyPositionExits({
           slice: frozenSlice,
           position: positionView,
           plugins: cfg.exitPlugins,
           exitStateStore: this.exitStateStore,
           lockoutRegistry: this.lockoutRegistry,
+          ...(isT0Security ? { isT0Security: true } : {}),
         });
 
         if (exitResult.overrideIntent !== undefined) {
