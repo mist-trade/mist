@@ -21,6 +21,8 @@ import {
   type EntryAnchorEnvelope,
   type OrderRequest,
   type PanelSlice,
+  type PlanBuyOrdersInput,
+  type PlanSellOrdersInput,
   type PortfolioLedgerSnapshot,
   type SecurityCode,
   type StrategyId,
@@ -1015,4 +1017,217 @@ export function estimateBuyFillPriceLi(
     return refPriceLi;
   }
   return applySlippageLi(refPriceLi, ORDER_SIDES.BUY, slippageRatio);
+}
+
+/**
+ * 统一汇总两阶段调仓的卖出/减仓指令（含 T+1 可卖约束与 `assumePostDayCloseUnlocked` 透传）。
+ */
+export function planConsolidatedSellOrders(params: {
+  readonly input: PlanSellOrdersInput;
+  readonly lotSize: number;
+  readonly allowFractionalShares: boolean;
+  readonly weightBase: EquityWeightBase;
+  readonly rebalanceToleranceWeight?: number;
+  readonly rebalanceToleranceRelativeRatio?: number;
+  readonly rebalanceToleranceLi?: Li;
+}): readonly OrderRequest[] {
+  const {
+    input,
+    lotSize,
+    allowFractionalShares,
+    weightBase,
+    rebalanceToleranceWeight = 0,
+    rebalanceToleranceRelativeRatio,
+    rebalanceToleranceLi = 0n,
+  } = params;
+  const decisions = consolidateIntentsByKey(
+    input.slice,
+    input.finalIntents,
+    input.ledger,
+  );
+
+  const sellOrders: OrderRequest[] = [];
+  for (const decision of decisions) {
+    const order = buildSellOrderFromDecision({
+      decision,
+      slice: input.slice,
+      ledger: input.ledger,
+      lotSize,
+      allowFractionalShares,
+      weightBase,
+      rebalanceToleranceWeight,
+      rebalanceToleranceRelativeRatio,
+      rebalanceToleranceLi,
+      allowWeightTrim: true,
+      assumePostDayCloseUnlocked: input.assumePostDayCloseUnlocked,
+    });
+    if (order !== null) {
+      sellOrders.push(order);
+    }
+  }
+
+  sellOrders.sort(compareOrderRequestsDeterministic);
+  return Object.freeze(sellOrders);
+}
+
+/**
+ * 统一按资金桶生成并分配两阶段买单：公共执行标尺解析、整手取整、费率估算与桶内现金分配，
+ * 仅由调用方注入单标的净买入预算计算 `resolveRawBudgetLi`。
+ */
+export function planBucketedBuyOrders(params: {
+  readonly input: PlanBuyOrdersInput;
+  readonly cashShortfallPolicy: CashShortfallPolicy;
+  readonly lotSize: number;
+  readonly allowFractionalShares: boolean;
+  readonly cashBufferRatio: number;
+  readonly slippageRatio: number;
+  readonly feeEnabled: boolean;
+  readonly feeConfig?: FeeConfigLi;
+  readonly weightBase: EquityWeightBase;
+  readonly resolveRawBudgetLi: (ctx: {
+    readonly decision: ConsolidatedIntentDecision;
+    readonly currentShares: number;
+    readonly refPriceLi: Li;
+    readonly equityBaseLi: Li;
+    readonly targetWeight: number;
+    readonly targetValueLi: Li;
+    readonly currentValueLi: Li;
+  }) => Li | null;
+}): readonly OrderRequest[] {
+  const {
+    input,
+    cashShortfallPolicy,
+    lotSize,
+    allowFractionalShares,
+    cashBufferRatio,
+    slippageRatio,
+    feeEnabled,
+    feeConfig,
+    weightBase,
+    resolveRawBudgetLi,
+  } = params;
+  const decisions = consolidateIntentsByKey(
+    input.slice,
+    input.finalIntents,
+    input.ledgerAfterSells,
+  );
+
+  const candidatesByBucket = new Map<StrategyId, BuySizingCandidate[]>();
+  const availableCashByBucket = new Map<StrategyId, Li>();
+
+  for (const decision of decisions) {
+    if (decision.kind !== 'POSITIVE') {
+      continue;
+    }
+    const targetWeight = decision.targetWeight ?? 0;
+    if (targetWeight <= REBALANCER_WEIGHT_EPSILON) {
+      continue;
+    }
+
+    const refPriceLi = resolveMarkPriceLi(
+      decision.securityCode,
+      input.slice,
+      input.ledgerAfterSells,
+    );
+    if (refPriceLi <= 0n) {
+      continue;
+    }
+
+    const equityBaseLi = resolveEquityBaseLi(
+      decision.strategyId,
+      input.slice,
+      input.ledgerAfterSells,
+      weightBase,
+    );
+    if (equityBaseLi <= 0n) {
+      continue;
+    }
+
+    const logical = input.ledgerAfterSells.logicalPositions.get(
+      decision.encodedKey,
+    );
+    const currentShares =
+      logical && logical.lifecycleState === 'OPENED' ? logical.shares : 0;
+    const targetValueLi = applyRatioLi(equityBaseLi, targetWeight);
+    const currentValueLi = refPriceLi * BigInt(currentShares);
+
+    const rawBudgetLi = resolveRawBudgetLi({
+      decision,
+      currentShares,
+      refPriceLi,
+      equityBaseLi,
+      targetWeight,
+      targetValueLi,
+      currentValueLi,
+    });
+    if (rawBudgetLi === null || rawBudgetLi <= 0n) {
+      continue;
+    }
+
+    const fillPriceLi = estimateBuyFillPriceLi(refPriceLi, slippageRatio);
+    const desiredShares = floorSharesToLot(
+      Number(rawBudgetLi / fillPriceLi),
+      lotSize,
+      allowFractionalShares,
+    );
+    if (desiredShares <= 0) {
+      continue;
+    }
+
+    const requiredCostLi = computeBuyOrderTotalCostLi({
+      shares: desiredShares,
+      fillPriceLi,
+      securityCode: decision.securityCode,
+      feeEnabled,
+      feeConfig,
+    });
+
+    const { bucketKey, availableCashLi } = resolveCashBucketKeyForSnapshot(
+      decision.strategyId,
+      input.ledgerAfterSells,
+    );
+    availableCashByBucket.set(bucketKey, availableCashLi);
+
+    const list = candidatesByBucket.get(bucketKey) ?? [];
+    list.push({
+      strategyId: decision.strategyId,
+      securityCode: decision.securityCode,
+      cashBucketKey: bucketKey,
+      desiredShares,
+      fillPriceLi,
+      requiredCostLi,
+      priorityScore: decision.priorityScore,
+      entryAnchors: decision.entryAnchors,
+      reason: decision.reason,
+    });
+    candidatesByBucket.set(bucketKey, list);
+  }
+
+  const allOrders: OrderRequest[] = [];
+  const sortedBuckets = [...candidatesByBucket.keys()].sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+
+  for (const bucketKey of sortedBuckets) {
+    const rawCashLi = availableCashByBucket.get(bucketKey) ?? 0n;
+    const usableCashLi =
+      cashBufferRatio < 1
+        ? applyRatioLi(rawCashLi, cashBufferRatio)
+        : rawCashLi;
+    const bucketOrders = allocateBuyCandidatesWithinRealCash({
+      candidates: candidatesByBucket.get(bucketKey)!,
+      usableCashLi,
+      policy: cashShortfallPolicy,
+      feeOptions: {
+        lotSize,
+        allowFractionalShares,
+        feeEnabled,
+        feeConfig,
+      },
+    });
+    allOrders.push(...bucketOrders);
+  }
+
+  allOrders.sort(compareOrderRequestsDeterministic);
+  return Object.freeze(allOrders);
 }

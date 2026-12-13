@@ -1,78 +1,9 @@
 import { Injectable } from '@nestjs/common';
+import { BaseRealtimeStore } from '../../../realtime/realtime-state.store';
 
-export type QmtRealtimeRejectReason =
-  | 'decodeError'
-  | 'contractMismatch'
-  | 'validationError'
-  | 'symbolNotAuthorized'
-  | 'converterError'
-  | 'controlResponseRejected';
+export type QmtRealtimeRejectReason = Parameters<
+  BaseRealtimeStore['recordReject']
+>[0];
 
 @Injectable()
-export class QmtRealtimeStore {
-  private readonly rejectCounts = new Map<QmtRealtimeRejectReason, number>();
-  private connectedValue = false;
-  private transportReadyValue = false;
-  private lastAcceptedAtValue: number | null = null;
-  private lastCapturedAtValue: string | null = null;
-  private lastRejectValue: {
-    reason: QmtRealtimeRejectReason;
-    providerSymbol: string | null;
-    errorCode: string;
-    at: number;
-  } | null = null;
-  private lastErrorValue: { code: string; message: string; at: number } | null =
-    null;
-
-  markConnected(): void {
-    this.connectedValue = true;
-    this.transportReadyValue = true;
-  }
-
-  markDisconnected(): void {
-    this.connectedValue = false;
-    this.transportReadyValue = false;
-  }
-
-  recordAccepted(capturedAt: string): void {
-    this.lastAcceptedAtValue = Date.now();
-    this.lastCapturedAtValue = capturedAt;
-  }
-
-  recordReject(
-    reason: QmtRealtimeRejectReason,
-    providerSymbol: string | null,
-    errorCode: string,
-  ): void {
-    this.rejectCounts.set(reason, (this.rejectCounts.get(reason) ?? 0) + 1);
-    this.lastRejectValue = {
-      reason,
-      providerSymbol,
-      errorCode,
-      at: Date.now(),
-    };
-  }
-
-  setError(code: string, message: string): void {
-    this.lastErrorValue = { code, message, at: Date.now() };
-  }
-
-  clearError(): void {
-    this.lastErrorValue = null;
-  }
-
-  status() {
-    return {
-      mode: 'builtin' as const,
-      schemaVersion: 2 as const,
-      quality: 'latest-state' as const,
-      connected: this.connectedValue,
-      transportReady: this.transportReadyValue,
-      lastAcceptedAt: this.lastAcceptedAtValue,
-      lastCapturedAt: this.lastCapturedAtValue,
-      rejectCounts: Object.fromEntries(this.rejectCounts),
-      lastReject: this.lastRejectValue ? { ...this.lastRejectValue } : null,
-      lastError: this.lastErrorValue ? { ...this.lastErrorValue } : null,
-    };
-  }
-}
+export class QmtRealtimeStore extends BaseRealtimeStore {}

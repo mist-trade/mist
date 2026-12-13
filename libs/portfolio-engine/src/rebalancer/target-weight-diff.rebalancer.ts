@@ -1,31 +1,21 @@
-import { applyRatioLi, type FeeConfigLi, type Li } from '@app/strategy';
+import type { FeeConfigLi, Li } from '@app/strategy';
 import type {
   CashShortfallPolicy,
   OrderRequest,
   PlanBuyOrdersInput,
   PlanSellOrdersInput,
   PortfolioRebalancer,
-  StrategyId,
 } from '../contracts/types';
 import { InvalidRebalancerConfigError } from '../portfolio-engine.errors';
 import {
   DEFAULT_REBALANCER_LOT_SIZE,
   REBALANCER_WEIGHT_EPSILON,
-  allocateBuyCandidatesWithinRealCash,
   assertValidCashShortfallPolicy,
   assertValidLotSize,
   assertValidRatioInRange,
-  buildSellOrderFromDecision,
-  compareOrderRequestsDeterministic,
-  computeBuyOrderTotalCostLi,
-  consolidateIntentsByKey,
-  estimateBuyFillPriceLi,
-  floorSharesToLot,
-  resolveCashBucketKeyForSnapshot,
+  planBucketedBuyOrders,
+  planConsolidatedSellOrders,
   resolveEffectiveRebalanceToleranceWeight,
-  resolveEquityBaseLi,
-  resolveMarkPriceLi,
-  type BuySizingCandidate,
   type EquityWeightBase,
 } from './rebalancer-shared';
 
@@ -131,183 +121,68 @@ export class TargetWeightDiffRebalancer implements PortfolioRebalancer {
   }
 
   planSellOrders(input: PlanSellOrdersInput): readonly OrderRequest[] {
-    const decisions = consolidateIntentsByKey(
-      input.slice,
-      input.finalIntents,
-      input.ledger,
-    );
-
-    const sellOrders: OrderRequest[] = [];
-    for (const decision of decisions) {
-      const order = buildSellOrderFromDecision({
-        decision,
-        slice: input.slice,
-        ledger: input.ledger,
-        lotSize: this.lotSize,
-        allowFractionalShares: this.allowFractionalShares,
-        weightBase: this.weightBase,
-        rebalanceToleranceWeight: this.rebalanceToleranceWeight,
-        rebalanceToleranceRelativeRatio: this.rebalanceToleranceRelativeRatio,
-        rebalanceToleranceLi: this.rebalanceToleranceLi,
-        allowWeightTrim: true,
-        assumePostDayCloseUnlocked: input.assumePostDayCloseUnlocked,
-      });
-      if (order !== null) {
-        sellOrders.push(order);
-      }
-    }
-
-    sellOrders.sort(compareOrderRequestsDeterministic);
-    return Object.freeze(sellOrders);
+    return planConsolidatedSellOrders({
+      input,
+      lotSize: this.lotSize,
+      allowFractionalShares: this.allowFractionalShares,
+      weightBase: this.weightBase,
+      rebalanceToleranceWeight: this.rebalanceToleranceWeight,
+      rebalanceToleranceRelativeRatio: this.rebalanceToleranceRelativeRatio,
+      rebalanceToleranceLi: this.rebalanceToleranceLi,
+    });
   }
 
   planBuyOrders(input: PlanBuyOrdersInput): readonly OrderRequest[] {
-    const decisions = consolidateIntentsByKey(
-      input.slice,
-      input.finalIntents,
-      input.ledgerAfterSells,
-    );
-
-    const candidatesByBucket = new Map<StrategyId, BuySizingCandidate[]>();
-    const availableCashByBucket = new Map<StrategyId, Li>();
-
-    for (const decision of decisions) {
-      if (decision.kind !== 'POSITIVE') {
-        continue;
-      }
-      const targetWeight = decision.targetWeight ?? 0;
-      if (targetWeight <= REBALANCER_WEIGHT_EPSILON) {
-        continue;
-      }
-
-      const refPriceLi = resolveMarkPriceLi(
-        decision.securityCode,
-        input.slice,
-        input.ledgerAfterSells,
-      );
-      if (refPriceLi <= 0n) {
-        continue;
-      }
-
-      const equityBaseLi = resolveEquityBaseLi(
-        decision.strategyId,
-        input.slice,
-        input.ledgerAfterSells,
-        this.weightBase,
-      );
-      if (equityBaseLi <= 0n) {
-        continue;
-      }
-
-      const logical = input.ledgerAfterSells.logicalPositions.get(
-        decision.encodedKey,
-      );
-      const currentShares =
-        logical && logical.lifecycleState === 'OPENED' ? logical.shares : 0;
-      const currentValueLi = refPriceLi * BigInt(currentShares);
-      const targetValueLi = applyRatioLi(equityBaseLi, targetWeight);
-
-      if (targetValueLi <= currentValueLi) {
-        continue;
-      }
-
-      const diffValueLi = targetValueLi - currentValueLi;
-      const bypassTolerance =
-        this.bypassToleranceOnEntry && currentShares === 0 && targetWeight > 0;
-
-      if (!bypassTolerance) {
-        const currentWeight = Number(currentValueLi) / Number(equityBaseLi);
-        const effectiveToleranceWeight =
-          resolveEffectiveRebalanceToleranceWeight({
-            absTol: this.rebalanceToleranceWeight,
-            relativeRatio: this.rebalanceToleranceRelativeRatio,
-            targetWeight,
-            currentShares,
-          });
-        if (
-          effectiveToleranceWeight > 0 &&
-          targetWeight - currentWeight <=
-            effectiveToleranceWeight + REBALANCER_WEIGHT_EPSILON
-        ) {
-          continue;
+    return planBucketedBuyOrders({
+      input,
+      cashShortfallPolicy: this.cashShortfallPolicy,
+      lotSize: this.lotSize,
+      allowFractionalShares: this.allowFractionalShares,
+      cashBufferRatio: this.cashBufferRatio,
+      slippageRatio: this.slippageRatio,
+      feeEnabled: this.feeEnabled,
+      feeConfig: this.feeConfig,
+      weightBase: this.weightBase,
+      resolveRawBudgetLi: ({
+        currentShares,
+        equityBaseLi,
+        targetWeight,
+        targetValueLi,
+        currentValueLi,
+      }) => {
+        if (targetValueLi <= currentValueLi) {
+          return null;
         }
-
-        if (
-          this.rebalanceToleranceLi > 0n &&
-          diffValueLi <= this.rebalanceToleranceLi
-        ) {
-          continue;
+        const diffValueLi = targetValueLi - currentValueLi;
+        const bypassTolerance =
+          this.bypassToleranceOnEntry &&
+          currentShares === 0 &&
+          targetWeight > 0;
+        if (!bypassTolerance) {
+          const currentWeight = Number(currentValueLi) / Number(equityBaseLi);
+          const effectiveToleranceWeight =
+            resolveEffectiveRebalanceToleranceWeight({
+              absTol: this.rebalanceToleranceWeight,
+              relativeRatio: this.rebalanceToleranceRelativeRatio,
+              targetWeight,
+              currentShares,
+            });
+          if (
+            effectiveToleranceWeight > 0 &&
+            targetWeight - currentWeight <=
+              effectiveToleranceWeight + REBALANCER_WEIGHT_EPSILON
+          ) {
+            return null;
+          }
+          if (
+            this.rebalanceToleranceLi > 0n &&
+            diffValueLi <= this.rebalanceToleranceLi
+          ) {
+            return null;
+          }
         }
-      }
-
-      const fillPriceLi = estimateBuyFillPriceLi(
-        refPriceLi,
-        this.slippageRatio,
-      );
-      const desiredShares = floorSharesToLot(
-        Number(diffValueLi / fillPriceLi),
-        this.lotSize,
-        this.allowFractionalShares,
-      );
-      if (desiredShares <= 0) {
-        continue;
-      }
-
-      const requiredCostLi = computeBuyOrderTotalCostLi({
-        shares: desiredShares,
-        fillPriceLi,
-        securityCode: decision.securityCode,
-        feeEnabled: this.feeEnabled,
-        feeConfig: this.feeConfig,
-      });
-
-      const { bucketKey, availableCashLi } = resolveCashBucketKeyForSnapshot(
-        decision.strategyId,
-        input.ledgerAfterSells,
-      );
-      availableCashByBucket.set(bucketKey, availableCashLi);
-
-      const list = candidatesByBucket.get(bucketKey) ?? [];
-      list.push({
-        strategyId: decision.strategyId,
-        securityCode: decision.securityCode,
-        cashBucketKey: bucketKey,
-        desiredShares,
-        fillPriceLi,
-        requiredCostLi,
-        priorityScore: decision.priorityScore,
-        entryAnchors: decision.entryAnchors,
-        reason: decision.reason,
-      });
-      candidatesByBucket.set(bucketKey, list);
-    }
-
-    const allOrders: OrderRequest[] = [];
-    const sortedBuckets = [...candidatesByBucket.keys()].sort((a, b) =>
-      a < b ? -1 : a > b ? 1 : 0,
-    );
-
-    for (const bucketKey of sortedBuckets) {
-      const rawCashLi = availableCashByBucket.get(bucketKey) ?? 0n;
-      const usableCashLi =
-        this.cashBufferRatio < 1
-          ? applyRatioLi(rawCashLi, this.cashBufferRatio)
-          : rawCashLi;
-      const bucketOrders = allocateBuyCandidatesWithinRealCash({
-        candidates: candidatesByBucket.get(bucketKey)!,
-        usableCashLi,
-        policy: this.cashShortfallPolicy,
-        feeOptions: {
-          lotSize: this.lotSize,
-          allowFractionalShares: this.allowFractionalShares,
-          feeEnabled: this.feeEnabled,
-          feeConfig: this.feeConfig,
-        },
-      });
-      allOrders.push(...bucketOrders);
-    }
-
-    allOrders.sort(compareOrderRequestsDeterministic);
-    return Object.freeze(allOrders);
+        return diffValueLi;
+      },
+    });
   }
 }
