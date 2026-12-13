@@ -358,6 +358,12 @@ export const signalEnvSchema = commonEnvSchema.append({
     .description(
       'Bounded grace period in ms before forcing flushUpTo on incomplete cross-section (0=explicit flush only)',
     ),
+  REALTIME_PORTFOLIO_T0_SECURITY_CODES: Joi.string()
+    .allow('')
+    .default('')
+    .description(
+      'Comma-separated A-share T+0 ETF security codes (e.g. 518880.SH,159985.SZ,511990.SH)',
+    ),
 });
 
 /**

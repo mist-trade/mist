@@ -96,6 +96,7 @@ import {
   CONFIG_KEY_FLUSH_GRACE_MS,
   CONFIG_KEY_SEED_CAPITAL_YUAN,
   CONFIG_KEY_STRATEGY_MODE,
+  CONFIG_KEY_T0_SECURITY_CODES,
   DAILY_PERIOD,
   DECISION_STATUS_EMITTED,
   DEFAULT_BROKER_EXECUTION_MODE,
@@ -158,6 +159,7 @@ const SUPPORTED_PERIOD_SET: ReadonlySet<number> = new Set<number>(
 const LEDGER_CASH_POOL_SHARED = 'SHARED_POOL' as const;
 const AUDIT_LOG_CODE_SHADOW_STEP = 'portfolio_shadow_step';
 const AUDIT_LOG_CODE_LIVE_STEP = 'portfolio_live_step';
+const A_SHARE_QUALIFIED_CODE_PATTERN = /^\d{6}\.(?:SH|SZ|BJ)$/;
 
 interface RegisteredStrategyMetadata {
   readonly strategyId: StrategyId;
@@ -191,6 +193,7 @@ export class RealtimePortfolioHostService
   readonly mode: RealtimeStrategyMode;
   private readonly seedCapitalYuan: number;
   private readonly flushGraceMs: number;
+  private readonly t0SecurityCodes: readonly SecurityCode[];
   private readonly clock: SignalClock;
 
   private readonly identityMap = new SecurityIdentityMap();
@@ -254,6 +257,9 @@ export class RealtimePortfolioHostService
     this.flushGraceMs = parseNonNegativeInteger(
       this.config.get<number | string>(CONFIG_KEY_FLUSH_GRACE_MS),
       DEFAULT_REALTIME_PORTFOLIO_FLUSH_GRACE_MS,
+    );
+    this.t0SecurityCodes = parseT0SecurityCodes(
+      this.config.get<string>(CONFIG_KEY_T0_SECURITY_CODES),
     );
     this.clock = clock ?? SYSTEM_SIGNAL_CLOCK;
   }
@@ -680,15 +686,21 @@ export class RealtimePortfolioHostService
       feeEnabled: true,
       securityMetadata,
     });
+    const t0Opt =
+      this.t0SecurityCodes.length > 0
+        ? { t0SecurityCodes: this.t0SecurityCodes }
+        : {};
     const ledger = new PortfolioLedger({
       cashPoolMode: LEDGER_CASH_POOL_SHARED,
       initialCashLi: yuanToLi(this.seedCapitalYuan),
       strategyIds,
+      ...t0Opt,
     });
 
     this.runtime = new RealtimePortfolioRuntime({
       strategies: strategyConfigs,
       ledger,
+      ...t0Opt,
       contextEvaluators,
       lockoutRegistry,
       arbiter,
@@ -2051,4 +2063,33 @@ function parseNonNegativeInteger(
   }
   const num = typeof raw === 'number' ? raw : Number(raw);
   return Number.isSafeInteger(num) && num >= 0 ? num : fallback;
+}
+
+function parseT0SecurityCodes(raw: unknown): readonly SecurityCode[] {
+  if (raw === undefined || raw === null || raw === '') {
+    return Object.freeze([]);
+  }
+  if (typeof raw !== 'string') {
+    throw new Error(
+      `Invalid ${CONFIG_KEY_T0_SECURITY_CODES}: expected comma-separated string`,
+    );
+  }
+  const codes: SecurityCode[] = [];
+  const seen = new Set<SecurityCode>();
+  for (const token of raw.split(',')) {
+    const normalized = token.trim().toUpperCase();
+    if (!normalized) {
+      continue;
+    }
+    if (!A_SHARE_QUALIFIED_CODE_PATTERN.test(normalized)) {
+      throw new Error(
+        `Invalid ${CONFIG_KEY_T0_SECURITY_CODES} entry '${token.trim()}': expected XXXXXX.SH, XXXXXX.SZ, or XXXXXX.BJ`,
+      );
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      codes.push(normalized);
+    }
+  }
+  return Object.freeze(codes);
 }

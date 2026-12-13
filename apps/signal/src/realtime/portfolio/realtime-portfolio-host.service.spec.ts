@@ -429,6 +429,7 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       expect(value.REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN).toBe(1_000_000);
       expect(value.REALTIME_PORTFOLIO_HYDRATION_LOOKBACK_DAYS).toBe(30);
       expect(value.REALTIME_PORTFOLIO_FLUSH_GRACE_MS).toBe(3_000);
+      expect(value.REALTIME_PORTFOLIO_T0_SECURITY_CODES).toBe('');
 
       expect(resolveRealtimeStrategyMode(undefined)).toBe('off');
       expect(resolveRealtimeStrategyMode('SHADOW')).toBe('shadow');
@@ -436,6 +437,107 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       expect(() => resolveRealtimeStrategyMode('invalid')).toThrow(
         'Unsupported REALTIME_STRATEGY_MODE',
       );
+    });
+
+    it('parses comma-separated REALTIME_PORTFOLIO_T0_SECURITY_CODES, defaults to empty, and fails fast on invalid codes', async () => {
+      const health = new HealthStateService();
+      const mutex = new SignalRuntimeMutex();
+      const securityRepo = makeMockSecurityRepo([
+        { id: 101, code: '518880.SH', name: 'GoldETF' },
+        { id: 102, code: '600000.SH', name: 'BankA' },
+      ]);
+
+      // 1. 合法逗号分隔（含空白与小写）标准化并透传至 RealtimePortfolioRuntime 与 PortfolioLedger
+      const configuredHost = new RealtimePortfolioHostService(
+        new ConfigService({
+          REALTIME_STRATEGY_MODE: 'shadow',
+          REALTIME_PORTFOLIO_T0_SECURITY_CODES:
+            ' 518880.sh , 159985.SZ , , 511990.sh , 518880.SH ',
+        }),
+        mutex,
+        health,
+        securityRepo as never,
+      );
+      const runtime = await configuredHost.assembleFromRegistry(
+        makeRegistrySnapshot([
+          makeRuleDefinition({
+            definitionId: 90,
+            versionId: 1,
+            universe: [
+              { id: 101, code: '518880.SH' },
+              { id: 102, code: '600000.SH' },
+            ],
+            periods: [Period.FIVE_MIN],
+            closeGt: 10,
+          }),
+        ]),
+      );
+      expect(runtime).not.toBeNull();
+      const ledger = (
+        runtime as unknown as {
+          engine: {
+            ledger: { isT0Security(code: string): boolean };
+          };
+        }
+      ).engine.ledger;
+      expect(ledger.isT0Security('518880.SH')).toBe(true);
+      expect(ledger.isT0Security('159985.SZ')).toBe(true);
+      expect(ledger.isT0Security('511990.SH')).toBe(true);
+      expect(ledger.isT0Security('600000.SH')).toBe(false);
+
+      // 2. 未配置时默认空集，既有标的均按 T+1 处理
+      const defaultHost = new RealtimePortfolioHostService(
+        new ConfigService({ REALTIME_STRATEGY_MODE: 'shadow' }),
+        mutex,
+        health,
+        securityRepo as never,
+      );
+      const defaultRuntime = await defaultHost.assembleFromRegistry(
+        makeRegistrySnapshot([
+          makeRuleDefinition({
+            definitionId: 92,
+            versionId: 1,
+            universe: [{ id: 101, code: '518880.SH' }],
+            periods: [Period.FIVE_MIN],
+            closeGt: 10,
+          }),
+        ]),
+      );
+      const defaultLedger = (
+        defaultRuntime as unknown as {
+          engine: {
+            ledger: { isT0Security(code: string): boolean };
+          };
+        }
+      ).engine.ledger;
+      expect(defaultLedger.isT0Security('518880.SH')).toBe(false);
+
+      // 3. 缺后缀纯 6 位代码或非法格式启动期 fail-fast 拒绝
+      expect(
+        () =>
+          new RealtimePortfolioHostService(
+            new ConfigService({
+              REALTIME_STRATEGY_MODE: 'shadow',
+              REALTIME_PORTFOLIO_T0_SECURITY_CODES: '518880',
+            }),
+            mutex,
+            health,
+            securityRepo as never,
+          ),
+      ).toThrow('Invalid REALTIME_PORTFOLIO_T0_SECURITY_CODES');
+
+      expect(
+        () =>
+          new RealtimePortfolioHostService(
+            new ConfigService({
+              REALTIME_STRATEGY_MODE: 'shadow',
+              REALTIME_PORTFOLIO_T0_SECURITY_CODES: '518880.SH,SH159985',
+            }),
+            mutex,
+            health,
+            securityRepo as never,
+          ),
+      ).toThrow('Invalid REALTIME_PORTFOLIO_T0_SECURITY_CODES');
     });
   });
 
