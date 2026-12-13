@@ -17,28 +17,18 @@ import {
 import { InvalidArbiterConfigError } from '../portfolio-engine.errors';
 
 const RATIO_EPSILON = 1e-12;
-const RATIO_SCALE = 1_000_000_000_000;
-const RATIO_SCALE_BI = 1_000_000_000_000n;
+const SCALE = 1_000_000_000_000;
+const SCALE_BI = 1_000_000_000_000n;
 
-function toScaledUnits(ratio: number): bigint {
-  if (ratio <= 0) {
-    return 0n;
-  }
-  if (ratio >= 1) {
-    return RATIO_SCALE_BI;
-  }
-  return BigInt(Math.round(ratio * RATIO_SCALE));
-}
-
-function fromScaledUnits(units: bigint): number {
-  if (units <= 0n) {
-    return 0;
-  }
-  if (units >= RATIO_SCALE_BI) {
-    return 1;
-  }
-  return Number(units) / RATIO_SCALE;
-}
+const toUnits = (r: number): bigint =>
+  r <= 0 ? 0n : r >= 1 ? SCALE_BI : BigInt(Math.round(r * SCALE));
+const toRatio = (u: bigint): number =>
+  u <= 0n ? 0 : u >= SCALE_BI ? 1 : Number(u) / SCALE;
+const liRatio = (val: Li, total: Li): number =>
+  total > 0n ? Math.min(1, Math.max(0, Number(val) / Number(total))) : 0;
+const fail = (msg: string): never => {
+  throw new InvalidArbiterConfigError(msg);
+};
 
 export interface StrategyArbiterRule {
   readonly strategyId: StrategyId;
@@ -56,16 +46,13 @@ export interface StrategyArbiterRule {
     blackboard: ReadonlyTickBlackboard,
     slice: PanelSlice,
   ) => number;
-  /**
-   * 活跃（有正开仓意图或现有持仓）时是否独占并阻塞更低优先级策略。
-   * 默认：当有效上限 `>= 1.0` 时为 `true`，部分配额（`< 1.0`）时仅扣减其占用额度。
-   */
+  /** 活跃时是否独占并阻塞更低优先级策略；默认有效上限 `>= 1.0` 时为 `true`。 */
   readonly exclusiveOnActive?: boolean;
 }
 
 export interface PriorityStrategyBudgetArbiterOptions {
   readonly rules: readonly StrategyArbiterRule[];
-  /** 跨策略抢占模式：默认 `FREEZE_NEW_ONLY`；可选 `PREEMPT_LIQUIDATE` 供消融对比。 */
+  /** 跨策略抢占模式：默认 `FREEZE_NEW_ONLY`；可选 `PREEMPT_LIQUIDATE`。 */
   readonly preemptionMode?: PreemptionMode;
   /** 组合总预算比例上限 `[0, 1]`，默认 `1.0`。 */
   readonly totalBudgetRatio?: number;
@@ -76,207 +63,165 @@ interface NormalizedRule extends StrategyArbiterRule {
   readonly resolvedPriority: number;
 }
 
-interface StrategyExposureStats {
-  readonly hasActiveHoldings: boolean;
-  readonly heldRatio: number;
-  readonly lockedRatio: number;
-  readonly heldRatioBySecurity: ReadonlyMap<SecurityCode, number>;
+interface ExposureStats {
+  readonly active: boolean;
+  readonly held: number;
+  readonly locked: number;
+  readonly heldBySec: ReadonlyMap<SecurityCode, number>;
   readonly lockedMinWeights: ReadonlyMap<SecurityCode, number>;
 }
 
-function clampRatio(value: number, label: string): number {
-  if (!Number.isFinite(value) || value < 0 || value > 1) {
-    throw new InvalidArbiterConfigError(
-      `${label} must be a finite ratio in [0, 1], got ${String(value)}`,
-    );
-  }
-  return value;
+interface ActiveCandidate {
+  readonly rule: NormalizedRule;
+  readonly stats: ExposureStats;
+  readonly capUnits: bigint;
+  readonly demandUnits: bigint;
+  readonly isExclusive: boolean;
+  allocUnits: bigint;
 }
 
-function resolveMarkPriceLi(
-  securityCode: SecurityCode,
+function clampRatio(v: number, label: string): number {
+  if (!Number.isFinite(v) || v < 0 || v > 1) {
+    fail(`${label} must be a finite ratio in [0, 1], got ${String(v)}`);
+  }
+  return v;
+}
+
+function markPriceLi(
+  code: SecurityCode,
   slice: PanelSlice,
   ledger: PortfolioLedgerSnapshot,
 ): Li {
-  const bar = slice.barsBySecurity.get(securityCode);
-  if (bar !== undefined && Number.isFinite(bar.close) && bar.close > 0) {
+  const bar = slice.barsBySecurity.get(code);
+  if (bar && Number.isFinite(bar.close) && bar.close > 0)
     return yuanToLi(bar.close);
-  }
-  const phys = ledger.physicalPositions.get(securityCode);
-  if (phys !== undefined && phys.lastPriceLi > 0n) {
-    return phys.lastPriceLi;
-  }
-  return 0n;
+  const lp = ledger.physicalPositions.get(code)?.lastPriceLi ?? 0n;
+  return lp > 0n ? lp : 0n;
 }
 
-function computeTotalPortfolioEquityLi(
-  slice: PanelSlice,
-  ledger: PortfolioLedgerSnapshot,
-): Li {
-  let equityLi = ledger.totalPhysicalCashLi;
+function totalEquityLi(slice: PanelSlice, ledger: PortfolioLedgerSnapshot): Li {
+  let eq = ledger.totalPhysicalCashLi;
   for (const [code, phys] of ledger.physicalPositions) {
-    if (phys.totalShares <= 0) {
-      continue;
+    if (phys.totalShares > 0) {
+      eq += markPriceLi(code, slice, ledger) * BigInt(phys.totalShares);
     }
-    const priceLi = resolveMarkPriceLi(code, slice, ledger);
-    equityLi += priceLi * BigInt(phys.totalShares);
   }
-  return equityLi;
+  return eq;
 }
 
-function computeStrategyExposureStats(
+function computeExposure(
   strategyId: StrategyId,
   slice: PanelSlice,
   ledger: PortfolioLedgerSnapshot,
-  totalEquityLi: Li,
-): StrategyExposureStats {
-  let hasActiveHoldings = false;
-  let heldValueLi = 0n;
-  let lockedValueLi = 0n;
-  const heldRatioBySecurity = new Map<SecurityCode, number>();
+  eqLi: Li,
+): ExposureStats {
+  let active = false;
+  let heldLi = 0n;
+  let lockedLi = 0n;
+  const heldBySec = new Map<SecurityCode, number>();
   const lockedMinWeights = new Map<SecurityCode, number>();
 
-  for (const logical of ledger.logicalPositions.values()) {
-    if (
-      logical.strategyId !== strategyId ||
-      logical.lifecycleState !== 'OPENED' ||
-      logical.shares <= 0
-    ) {
-      continue;
-    }
+  for (const pos of ledger.logicalPositions.values()) {
+    const skip =
+      pos.strategyId !== strategyId ||
+      pos.lifecycleState !== 'OPENED' ||
+      pos.shares <= 0;
+    if (skip) continue;
+    active = true;
+    const px = markPriceLi(pos.securityCode, slice, ledger);
+    const posLi = px * BigInt(pos.shares);
+    heldLi += posLi;
+    const w = liRatio(posLi, eqLi);
+    if (w > 0) heldBySec.set(pos.securityCode, w);
 
-    hasActiveHoldings = true;
-    const priceLi = resolveMarkPriceLi(logical.securityCode, slice, ledger);
-    const posValueLi = priceLi * BigInt(logical.shares);
-    heldValueLi += posValueLi;
-    if (totalEquityLi > 0n && posValueLi > 0n) {
-      heldRatioBySecurity.set(
-        logical.securityCode,
-        Math.min(1, Number(posValueLi) / Number(totalEquityLi)),
-      );
-    }
-
-    const bar = slice.barsBySecurity.get(logical.securityCode);
-    const phys = ledger.physicalPositions.get(logical.securityCode);
-    const isSuspended = bar?.isSuspended === true;
-
-    let lockedShares: number;
-    if (isSuspended) {
-      lockedShares = logical.shares;
-    } else {
-      const logicalNonFrozen = Math.max(
-        0,
-        logical.shares - logical.virtualT1FrozenShares,
-      );
-      const physicalSellable = phys?.sellableShares ?? 0;
-      const effectiveSellable = Math.min(logicalNonFrozen, physicalSellable);
-      lockedShares = Math.max(0, logical.shares - effectiveSellable);
-    }
-
-    if (lockedShares > 0) {
-      const secLockedLi = priceLi * BigInt(lockedShares);
-      lockedValueLi += secLockedLi;
-      if (totalEquityLi > 0n) {
-        const minWeight = Math.min(
-          1,
-          Number(secLockedLi) / Number(totalEquityLi),
-        );
-        if (minWeight > 0) {
-          lockedMinWeights.set(logical.securityCode, minWeight);
-        }
-      }
+    const bar = slice.barsBySecurity.get(pos.securityCode);
+    const phys = ledger.physicalPositions.get(pos.securityCode);
+    const nonFrozen = Math.max(0, pos.shares - pos.virtualT1FrozenShares);
+    const sellable = bar?.isSuspended
+      ? 0
+      : Math.min(nonFrozen, phys?.sellableShares ?? 0);
+    const locked = Math.max(0, pos.shares - sellable);
+    if (locked > 0) {
+      const secLockedLi = px * BigInt(locked);
+      lockedLi += secLockedLi;
+      const minW = liRatio(secLockedLi, eqLi);
+      if (minW > 0) lockedMinWeights.set(pos.securityCode, minW);
     }
   }
-
-  const heldRatio =
-    totalEquityLi > 0n
-      ? Math.min(1, Math.max(0, Number(heldValueLi) / Number(totalEquityLi)))
-      : 0;
-  const lockedRatio =
-    totalEquityLi > 0n
-      ? Math.min(1, Math.max(0, Number(lockedValueLi) / Number(totalEquityLi)))
-      : 0;
-
   return {
-    hasActiveHoldings,
-    heldRatio,
-    lockedRatio,
-    heldRatioBySecurity,
+    active,
+    held: liRatio(heldLi, eqLi),
+    locked: liRatio(lockedLi, eqLi),
+    heldBySec,
     lockedMinWeights,
   };
 }
 
-function computeActiveDemandUnits(
+function analyzeIntents(
   intents: readonly TargetIntent[] | undefined,
-  stats: StrategyExposureStats,
+  stats: ExposureStats,
   capUnits: bigint,
-): bigint {
-  if (capUnits <= 0n) {
-    return 0n;
-  }
+): { readonly triggering: boolean; readonly demandUnits: bigint } {
+  let triggering = false;
+  let hasEvent = false;
+  let alphaSum = 0;
+  const codes = new Set<SecurityCode>();
 
-  let hasPositiveAlpha = false;
-  let hasEventMode = false;
-  let alphaDemandRatio = 0;
-  const intentCodes = new Set<SecurityCode>();
-
-  if (intents && intents.length > 0) {
-    for (const intent of intents) {
-      if (
-        intent.source === 'ALPHA' &&
-        !intent.urgentRiskCut &&
-        intent.targetWeight !== undefined &&
-        Number.isFinite(intent.targetWeight) &&
-        intent.targetWeight > 0
-      ) {
-        hasPositiveAlpha = true;
-        if (intent.mode === 'EVENT') {
-          hasEventMode = true;
-        }
-        intentCodes.add(intent.securityCode);
-        alphaDemandRatio += intent.targetWeight;
-      }
+  for (const it of intents ?? []) {
+    const w = it.targetWeight;
+    if (
+      it.source === 'ALPHA' &&
+      !it.urgentRiskCut &&
+      w !== undefined &&
+      Number.isFinite(w) &&
+      w > 0
+    ) {
+      triggering = true;
+      if (it.mode === 'EVENT') hasEvent = true;
+      codes.add(it.securityCode);
+      alphaSum += w;
     }
   }
+  if (capUnits <= 0n) return { triggering, demandUnits: 0n };
 
-  let desiredExposureRatio: number;
-  if (!hasPositiveAlpha) {
-    desiredExposureRatio = stats.heldRatio;
-  } else if (hasEventMode) {
-    let retainedHeldRatio = 0;
-    for (const [code, ratio] of stats.heldRatioBySecurity) {
-      if (!intentCodes.has(code)) {
-        retainedHeldRatio += ratio;
-      }
+  let retained = 0;
+  if (hasEvent) {
+    for (const [c, r] of stats.heldBySec) {
+      if (!codes.has(c)) retained += r;
     }
-    desiredExposureRatio = Math.min(
-      1,
-      Math.max(stats.lockedRatio, retainedHeldRatio + alphaDemandRatio),
-    );
-  } else {
-    desiredExposureRatio = Math.min(
-      1,
-      Math.max(stats.lockedRatio, alphaDemandRatio),
-    );
   }
-
-  const demandUnits = toScaledUnits(desiredExposureRatio);
-  return demandUnits < capUnits ? demandUnits : capUnits;
+  const desired = triggering
+    ? Math.min(1, Math.max(stats.locked, retained + alphaSum))
+    : stats.held;
+  const dU = toUnits(desired);
+  return { triggering, demandUnits: dU < capUnits ? dU : capUnits };
 }
 
-function hasPositiveAlphaIntent(
-  intents: readonly TargetIntent[] | undefined,
-): boolean {
-  if (!intents || intents.length === 0) {
-    return false;
+/** 确定性水桶再分配：均分可用预算并将因需求不足或触达单策略上限产生的余量按配置序回填。 */
+function distributeWaterFilling(
+  group: readonly ActiveCandidate[],
+  availableUnits: bigint,
+): void {
+  let avail = availableUnits;
+  while (avail > 0n) {
+    const needers = group.filter((c) => c.demandUnits > c.allocUnits);
+    if (needers.length === 0) break;
+    const share = avail / BigInt(needers.length);
+    if (share === 0n) {
+      for (const c of needers) {
+        if (avail <= 0n) break;
+        c.allocUnits += 1n;
+        avail -= 1n;
+      }
+      break;
+    }
+    for (const c of needers) {
+      const gap = c.demandUnits - c.allocUnits;
+      const add = gap < share ? gap : share;
+      c.allocUnits += add;
+      avail -= add;
+    }
   }
-  return intents.some(
-    (intent) =>
-      intent.source === 'ALPHA' &&
-      !intent.urgentRiskCut &&
-      intent.targetWeight !== undefined &&
-      intent.targetWeight > 0,
-  );
 }
 
 /**
@@ -288,19 +233,13 @@ export function computeStrategyLockedMinWeights(
   ledger: PortfolioLedgerSnapshot,
 ): ReadonlyMap<SecurityCode, number> {
   assertValidStrategyId(strategyId);
-  const totalEquityLi = computeTotalPortfolioEquityLi(slice, ledger);
-  return computeStrategyExposureStats(strategyId, slice, ledger, totalEquityLi)
-    .lockedMinWeights;
+  const eqLi = totalEquityLi(slice, ledger);
+  return computeExposure(strategyId, slice, ledger, eqLi).lockedMinWeights;
 }
 
 /**
  * `[3A]` 跨策略资金仲裁器默认优先级实现：
- *
- * - 依配置的策略优先级链（如 `宽基大底 CTA > 行业量价点火 CTA > 行业纯截面轮动`）、
- *   `[0]` 体制黑板 predicate 与各策略当前活跃信号/持仓生成 `StrategyBudgetDirective`；
- * - 默认 `FREEZE_NEW_ONLY`：高优策略触发或持仓占满配额时，仅置低优策略 `allowNewEntries = false`，
- *   保留其老持仓交由 `[4]` 自然离场；
- * - 支持切换 `PREEMPT_LIQUIDATE`（置 `forceLiquidateNonLocked = true`），且下界严格受不可卖冻结底仓约束。
+ * 依优先级链、`[0]` 体制黑板与持仓/正意图生成 `StrategyBudgetDirective`，非独占层采用 `bigint` 水桶再分配。
  */
 export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
   readonly preemptionMode: PreemptionMode;
@@ -309,409 +248,195 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
   private readonly knownStrategies = new Set<StrategyId>();
 
   constructor(options: PriorityStrategyBudgetArbiterOptions) {
-    if (!options || typeof options !== 'object') {
-      throw new InvalidArbiterConfigError(
-        'PriorityStrategyBudgetArbiter options must be an object',
-      );
-    }
+    if (!options || typeof options !== 'object')
+      fail('PriorityStrategyBudgetArbiter options must be an object');
     if (!Array.isArray(options.rules) || options.rules.length === 0) {
-      throw new InvalidArbiterConfigError(
-        'PriorityStrategyBudgetArbiter requires at least one strategy rule',
-      );
+      fail('PriorityStrategyBudgetArbiter requires at least one strategy rule');
     }
-
     const mode = options.preemptionMode ?? DEFAULT_PREEMPTION_MODE;
-    if (mode !== 'FREEZE_NEW_ONLY' && mode !== 'PREEMPT_LIQUIDATE') {
-      throw new InvalidArbiterConfigError(
-        `Invalid preemptionMode: ${String(mode)}`,
-      );
-    }
+    if (mode !== 'FREEZE_NEW_ONLY' && mode !== 'PREEMPT_LIQUIDATE')
+      fail(`Invalid preemptionMode: ${String(mode)}`);
     this.preemptionMode = mode;
-
     this.totalBudgetRatio = clampRatio(
       options.totalBudgetRatio ?? 1.0,
       'totalBudgetRatio',
     );
 
-    const normalized: NormalizedRule[] = [];
-    for (let i = 0; i < options.rules.length; i += 1) {
-      const rule = options.rules[i];
-      if (!rule || typeof rule !== 'object') {
-        throw new InvalidArbiterConfigError(
-          `rules[${i}] must be a non-null object`,
-        );
-      }
+    const normalized = options.rules.map((rule, i) => {
+      if (!rule || typeof rule !== 'object')
+        fail(`rules[${i}] must be a non-null object`);
       assertValidStrategyId(rule.strategyId);
-      if (this.knownStrategies.has(rule.strategyId)) {
-        throw new InvalidArbiterConfigError(
-          `Duplicate strategyId in arbiter rules: ${rule.strategyId}`,
-        );
-      }
+      if (this.knownStrategies.has(rule.strategyId))
+        fail(`Duplicate strategyId in arbiter rules: ${rule.strategyId}`);
       this.knownStrategies.add(rule.strategyId);
-
-      if (rule.maxBudgetRatio !== undefined) {
+      if (rule.maxBudgetRatio !== undefined)
         clampRatio(rule.maxBudgetRatio, `rules[${i}].maxBudgetRatio`);
-      }
       if (rule.priority !== undefined && !Number.isFinite(rule.priority)) {
-        throw new InvalidArbiterConfigError(
+        fail(
           `rules[${i}].priority must be finite, got ${String(rule.priority)}`,
         );
       }
-
-      normalized.push({
+      return {
         ...rule,
         orderIndex: i,
-        resolvedPriority:
-          rule.priority !== undefined
-            ? rule.priority
-            : options.rules.length - i,
-      });
-    }
-
-    normalized.sort((a, b) => {
-      if (b.resolvedPriority !== a.resolvedPriority) {
-        return b.resolvedPriority - a.resolvedPriority;
-      }
-      return a.orderIndex - b.orderIndex;
+        resolvedPriority: rule.priority ?? options.rules.length - i,
+      };
     });
 
+    normalized.sort(
+      (a, b) =>
+        b.resolvedPriority - a.resolvedPriority || a.orderIndex - b.orderIndex,
+    );
     this.orderedRules = Object.freeze(normalized);
   }
 
   arbitrate(
     input: StrategyBudgetArbiterInput,
   ): ReadonlyMap<StrategyId, StrategyBudgetDirective> {
-    if (!input || typeof input !== 'object') {
-      throw new InvalidArbiterConfigError(
-        'StrategyBudgetArbiterInput must be a non-null object',
-      );
-    }
-    if (!input.slice || !input.slice.blackboard) {
-      throw new InvalidArbiterConfigError(
-        'StrategyBudgetArbiterInput.slice must contain a valid blackboard',
-      );
-    }
-    if (!input.ledger) {
-      throw new InvalidArbiterConfigError(
-        'StrategyBudgetArbiterInput.ledger is required',
-      );
-    }
-    for (const code of input.slice.barsBySecurity.keys()) {
+    if (!input || typeof input !== 'object')
+      fail('StrategyBudgetArbiterInput must be a non-null object');
+    if (!input.slice || !input.slice.blackboard)
+      fail('StrategyBudgetArbiterInput.slice must contain a valid blackboard');
+    if (!input.ledger) fail('StrategyBudgetArbiterInput.ledger is required');
+    const { slice, ledger, alphaIntentsByStrategy } = input;
+    for (const code of slice.barsBySecurity.keys())
       assertValidSecurityCode(code);
-    }
 
-    const totalEquityLi = computeTotalPortfolioEquityLi(
-      input.slice,
-      input.ledger,
-    );
-
+    const eqLi = totalEquityLi(slice, ledger);
     const directives = new Map<StrategyId, StrategyBudgetDirective>();
-    let remainingUnits = toScaledUnits(this.totalBudgetRatio);
+    let remUnits = toUnits(this.totalBudgetRatio);
     let preemptedBy: StrategyId | null = null;
 
-    const freezePreemptedRule = (
-      rule: NormalizedRule,
-      stats: StrategyExposureStats,
+    const emit = (
+      strategyId: StrategyId,
+      maxBudgetRatio: number,
+      allowNewEntries: boolean,
+      reason: string,
+      forceLiquidateNonLocked = false,
     ): void => {
-      const preemptReason =
-        preemptedBy !== null
-          ? `preempted_by:${preemptedBy}`
-          : 'quota_exhausted';
-
-      if (this.preemptionMode === 'PREEMPT_LIQUIDATE') {
-        directives.set(
-          rule.strategyId,
-          Object.freeze({
-            strategyId: rule.strategyId,
-            maxBudgetRatio: stats.lockedRatio,
-            allowNewEntries: false,
-            forceLiquidateNonLocked: true,
-            preemptionMode: this.preemptionMode,
-            reason: `${preemptReason}:preempt_liquidate`,
-          }),
-        );
-        const lockedUnits = toScaledUnits(stats.lockedRatio);
-        if (lockedUnits > 0n) {
-          remainingUnits =
-            remainingUnits > lockedUnits ? remainingUnits - lockedUnits : 0n;
-        }
-      } else {
-        directives.set(
-          rule.strategyId,
-          Object.freeze({
-            strategyId: rule.strategyId,
-            maxBudgetRatio: stats.heldRatio,
-            allowNewEntries: false,
-            forceLiquidateNonLocked: false,
-            preemptionMode: this.preemptionMode,
-            reason: `${preemptReason}:freeze_new_only`,
-          }),
-        );
-        const heldUnits = toScaledUnits(stats.heldRatio);
-        if (heldUnits > 0n) {
-          remainingUnits =
-            remainingUnits > heldUnits ? remainingUnits - heldUnits : 0n;
-        }
-      }
+      const preemptionMode = this.preemptionMode;
+      const d = {
+        strategyId,
+        maxBudgetRatio,
+        allowNewEntries,
+        forceLiquidateNonLocked,
+        preemptionMode,
+        reason,
+      };
+      directives.set(strategyId, Object.freeze(d));
+    };
+    const grant = (id: StrategyId, u: bigint, lck: number, rsn: string) =>
+      emit(id, Math.max(toRatio(u), lck), u > 0n, rsn);
+    const deduct = (u: bigint): void => {
+      remUnits = remUnits > u ? remUnits - u : 0n;
+    };
+    const freeze = (rule: NormalizedRule, stats: ExposureStats): void => {
+      const base = preemptedBy
+        ? `preempted_by:${preemptedBy}`
+        : 'quota_exhausted';
+      const liq = this.preemptionMode === 'PREEMPT_LIQUIDATE';
+      const r = liq ? stats.locked : stats.held;
+      const reason = `${base}:${liq ? 'preempt_liquidate' : 'freeze_new_only'}`;
+      emit(rule.strategyId, r, false, reason, liq);
+      deduct(toUnits(r));
     };
 
-    interface ActiveTierCandidate {
-      readonly rule: NormalizedRule;
-      readonly stats: StrategyExposureStats;
-      readonly capUnits: bigint;
-      readonly demandUnits: bigint;
-      readonly isExclusive: boolean;
-      allocUnits: bigint;
-    }
+    const rules = this.orderedRules;
+    let idx = 0;
+    while (idx < rules.length) {
+      const tierPrio = rules[idx].resolvedPriority;
+      const tierEntryRem = remUnits;
+      const active: ActiveCandidate[] = [];
 
-    let ruleIdx = 0;
-    while (ruleIdx < this.orderedRules.length) {
-      const tierPriority = this.orderedRules[ruleIdx].resolvedPriority;
-      const tierRules: NormalizedRule[] = [];
-      while (
-        ruleIdx < this.orderedRules.length &&
-        this.orderedRules[ruleIdx].resolvedPriority === tierPriority
-      ) {
-        tierRules.push(this.orderedRules[ruleIdx]);
-        ruleIdx += 1;
-      }
-
-      const activeCandidates: ActiveTierCandidate[] = [];
-      const tierEntryRemainingUnits = remainingUnits;
-
-      for (const rule of tierRules) {
-        const intents = input.alphaIntentsByStrategy.get(rule.strategyId);
-        const stats = computeStrategyExposureStats(
-          rule.strategyId,
-          input.slice,
-          input.ledger,
-          totalEquityLi,
-        );
-        const isTriggering = hasPositiveAlphaIntent(intents);
-        const isActive = isTriggering || stats.hasActiveHoldings;
-
-        if (preemptedBy !== null || remainingUnits <= 0n) {
-          freezePreemptedRule(rule, stats);
+      while (idx < rules.length && rules[idx].resolvedPriority === tierPrio) {
+        const rule = rules[idx++];
+        const sid = rule.strategyId;
+        const intents = alphaIntentsByStrategy.get(sid);
+        const stats = computeExposure(sid, slice, ledger, eqLi);
+        if (preemptedBy !== null || remUnits <= 0n) {
+          freeze(rule, stats);
           continue;
         }
-
-        const regimePassed = rule.regimePredicate
-          ? rule.regimePredicate(input.slice.blackboard, input.slice)
+        const ok = rule.regimePredicate
+          ? rule.regimePredicate(slice.blackboard, slice)
           : true;
-        const desiredRatio = clampRatio(
-          rule.resolveBudgetRatio
-            ? rule.resolveBudgetRatio(input.slice.blackboard, input.slice)
-            : (rule.maxBudgetRatio ?? 1.0),
-          `rule(${rule.strategyId}).budgetRatio`,
-        );
-        const capUnits = toScaledUnits(desiredRatio);
+        const raw = rule.resolveBudgetRatio
+          ? rule.resolveBudgetRatio(slice.blackboard, slice)
+          : (rule.maxBudgetRatio ?? 1.0);
+        const desired = clampRatio(raw, `rule(${sid}).budgetRatio`);
+        const capUnits = toUnits(desired);
 
-        if (!regimePassed || capUnits <= 0n) {
-          const freezeRatio = Math.min(
-            1,
-            Math.max(stats.heldRatio, stats.lockedRatio),
-          );
-          directives.set(
-            rule.strategyId,
-            Object.freeze({
-              strategyId: rule.strategyId,
-              maxBudgetRatio: freezeRatio,
-              allowNewEntries: false,
-              forceLiquidateNonLocked: false,
-              preemptionMode: this.preemptionMode,
-              reason: !regimePassed ? 'regime_blocked' : 'zero_budget_ratio',
-            }),
-          );
-          const heldUnits = toScaledUnits(stats.heldRatio);
-          if (heldUnits > 0n) {
-            remainingUnits =
-              remainingUnits > heldUnits ? remainingUnits - heldUnits : 0n;
-          }
+        if (!ok || capUnits <= 0n) {
+          const r = Math.min(1, Math.max(stats.held, stats.locked));
+          const rsn = ok ? 'zero_budget_ratio' : 'regime_blocked';
+          emit(sid, r, false, rsn);
+          deduct(toUnits(stats.held));
           continue;
         }
-
-        if (!isActive) {
-          const idleGrantedUnits =
-            capUnits < tierEntryRemainingUnits
-              ? capUnits
-              : tierEntryRemainingUnits;
-          const effectiveMaxBudget = Math.max(
-            fromScaledUnits(idleGrantedUnits),
-            stats.lockedRatio,
-          );
-          directives.set(
-            rule.strategyId,
-            Object.freeze({
-              strategyId: rule.strategyId,
-              maxBudgetRatio: effectiveMaxBudget,
-              allowNewEntries: idleGrantedUnits > 0n,
-              forceLiquidateNonLocked: false,
-              preemptionMode: this.preemptionMode,
-              reason: 'idle_ready',
-            }),
-          );
+        const dem = analyzeIntents(intents, stats, capUnits);
+        if (!dem.triggering && !stats.active) {
+          const idleU = capUnits < tierEntryRem ? capUnits : tierEntryRem;
+          grant(sid, idleU, stats.locked, 'idle_ready');
           continue;
         }
-
-        const isExclusive =
-          rule.exclusiveOnActive ?? desiredRatio >= 1.0 - RATIO_EPSILON;
-        const demandUnits = isExclusive
-          ? capUnits
-          : computeActiveDemandUnits(intents, stats, capUnits);
-
-        activeCandidates.push({
+        const excl = rule.exclusiveOnActive ?? desired >= 1.0 - RATIO_EPSILON;
+        const demandUnits = excl ? capUnits : dem.demandUnits;
+        active.push({
           rule,
           stats,
           capUnits,
           demandUnits,
-          isExclusive,
+          isExclusive: excl,
           allocUnits: 0n,
         });
       }
 
-      if (activeCandidates.length === 0) {
-        continue;
-      }
-
-      // 分段处理：遇到独占策略前的非独占子组采用确定性两遍水桶再分配，独占策略随后接管剩余配额并阻塞后续
       let cursor = 0;
-      while (cursor < activeCandidates.length) {
-        if (preemptedBy !== null || remainingUnits <= 0n) {
-          freezePreemptedRule(
-            activeCandidates[cursor].rule,
-            activeCandidates[cursor].stats,
-          );
+      while (cursor < active.length) {
+        const cur = active[cursor];
+        if (preemptedBy !== null || remUnits <= 0n) {
+          freeze(cur.rule, cur.stats);
           cursor += 1;
           continue;
         }
-
-        const current = activeCandidates[cursor];
-        if (current.isExclusive) {
-          const grantedUnits =
-            current.capUnits < remainingUnits
-              ? current.capUnits
-              : remainingUnits;
-          const effectiveMaxBudget = Math.max(
-            fromScaledUnits(grantedUnits),
-            current.stats.lockedRatio,
-          );
-          directives.set(
-            current.rule.strategyId,
-            Object.freeze({
-              strategyId: current.rule.strategyId,
-              maxBudgetRatio: effectiveMaxBudget,
-              allowNewEntries: grantedUnits > 0n,
-              forceLiquidateNonLocked: false,
-              preemptionMode: this.preemptionMode,
-              reason: 'active_granted',
-            }),
-          );
-          remainingUnits = 0n;
-          preemptedBy = current.rule.strategyId;
+        if (cur.isExclusive) {
+          const gU = cur.capUnits < remUnits ? cur.capUnits : remUnits;
+          grant(cur.rule.strategyId, gU, cur.stats.locked, 'active_granted');
+          remUnits = 0n;
+          preemptedBy = cur.rule.strategyId;
           cursor += 1;
           continue;
         }
+        const group: ActiveCandidate[] = [];
+        while (cursor < active.length && !active[cursor].isExclusive)
+          group.push(active[cursor++]);
+        distributeWaterFilling(group, remUnits);
 
-        // 收集连续非独占活跃策略子组
-        const group: ActiveTierCandidate[] = [];
-        while (
-          cursor < activeCandidates.length &&
-          !activeCandidates[cursor].isExclusive
-        ) {
-          group.push(activeCandidates[cursor]);
-          cursor += 1;
+        let allocSum = 0n;
+        let heldSum = 0n;
+        for (const it of group) {
+          allocSum += it.allocUnits;
+          heldSum += toUnits(it.stats.held);
+          if (it.allocUnits <= 0n) freeze(it.rule, it.stats);
+          else
+            grant(
+              it.rule.strategyId,
+              it.allocUnits,
+              it.stats.locked,
+              'active_granted',
+            );
         }
-
-        // Pass 1：等额初始配额上限（受单策略实际需求与单策略 capUnits 约束）
-        let available = remainingUnits;
-        const initialShare = available / BigInt(group.length);
-        for (const item of group) {
-          const alloc =
-            item.demandUnits < initialShare ? item.demandUnits : initialShare;
-          item.allocUnits = alloc;
-          available -= alloc;
-        }
-
-        // Pass 2：水桶再分配剩余可用预算给未满足的策略（严格保持确定性配置序，零浮点漂移）
-        while (available > 0n) {
-          const needers = group.filter(
-            (item) => item.demandUnits > item.allocUnits,
-          );
-          if (needers.length === 0) {
-            break;
-          }
-          const share = available / BigInt(needers.length);
-          if (share === 0n) {
-            for (const item of needers) {
-              if (available <= 0n) {
-                break;
-              }
-              item.allocUnits += 1n;
-              available -= 1n;
-            }
-            break;
-          }
-          for (const item of needers) {
-            const gap = item.demandUnits - item.allocUnits;
-            const add = gap < share ? gap : share;
-            item.allocUnits += add;
-            available -= add;
-          }
-        }
-
-        let totalHeldUnits = 0n;
-        let totalAllocUnits = 0n;
-        for (const item of group) {
-          totalAllocUnits += item.allocUnits;
-          totalHeldUnits += toScaledUnits(item.stats.heldRatio);
-          if (item.allocUnits <= 0n) {
-            freezePreemptedRule(item.rule, item.stats);
-            continue;
-          }
-          const effectiveMaxBudget = Math.max(
-            fromScaledUnits(item.allocUnits),
-            item.stats.lockedRatio,
-          );
-          directives.set(
-            item.rule.strategyId,
-            Object.freeze({
-              strategyId: item.rule.strategyId,
-              maxBudgetRatio: effectiveMaxBudget,
-              allowNewEntries: true,
-              forceLiquidateNonLocked: false,
-              preemptionMode: this.preemptionMode,
-              reason: 'active_granted',
-            }),
-          );
-        }
-
-        const consumedUnits =
-          totalAllocUnits > totalHeldUnits ? totalAllocUnits : totalHeldUnits;
-        remainingUnits =
-          remainingUnits > consumedUnits ? remainingUnits - consumedUnits : 0n;
-        if (remainingUnits <= 0n && cursor < activeCandidates.length) {
+        deduct(allocSum > heldSum ? allocSum : heldSum);
+        if (remUnits <= 0n && cursor < active.length)
           preemptedBy = group[group.length - 1].rule.strategyId;
-        }
       }
     }
 
-    for (const strategyId of input.alphaIntentsByStrategy.keys()) {
-      assertValidStrategyId(strategyId);
-      if (!this.knownStrategies.has(strategyId)) {
-        directives.set(
-          strategyId,
-          Object.freeze({
-            strategyId,
-            maxBudgetRatio: 0,
-            allowNewEntries: false,
-            forceLiquidateNonLocked: false,
-            preemptionMode: this.preemptionMode,
-            reason: 'unregistered_strategy',
-          }),
-        );
-      }
+    for (const id of alphaIntentsByStrategy.keys()) {
+      assertValidStrategyId(id);
+      if (!this.knownStrategies.has(id))
+        emit(id, 0, false, 'unregistered_strategy');
     }
-
     return directives;
   }
 }
