@@ -1,0 +1,11 @@
+{
+  "path": ["apps", "libs"],
+  "ignore": [
+    "**/*.spec.ts",
+    "**/*.d.ts",
+    "**/dist/**",
+    "**/__fixtures__/**"
+  ],
+  "minTokens": 70,
+  "threshold": 1.5
+}

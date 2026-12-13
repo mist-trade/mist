@@ -1,7 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import type { VisualCommand } from '@app/visual-command';
 
-export class VisualCommandVo {
+class VisualCommandVo {
   @ApiProperty({ description: '指令唯一ID' })
   id: string;
 

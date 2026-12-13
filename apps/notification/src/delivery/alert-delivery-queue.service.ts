@@ -15,8 +15,6 @@ import {
   alertDeliverySweepFanoutJobId,
   decodeAlertDeliveryChannelJobV2,
   decodeAlertDeliveryFanoutJobV2,
-  type AlertDeliveryChannelJobV2,
-  type AlertDeliveryFanoutJobV2,
   type AlertDeliveryGroupDescriptor,
 } from '@app/contracts';
 import type { AlertDeliveryChannel } from '@app/contracts';
@@ -198,5 +196,3 @@ export class AlertDeliveryQueueService implements OnModuleDestroy {
     await this.queue.close();
   }
 }
-
-export type { AlertDeliveryChannelJobV2, AlertDeliveryFanoutJobV2 };

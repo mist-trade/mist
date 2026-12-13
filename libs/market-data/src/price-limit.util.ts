@@ -6,7 +6,7 @@ import {
 } from '@app/shared-data';
 import type { StrategyBar } from './strategy-bar';
 
-export { ETF_SECURITY_PATTERN, extractSixDigitCode, isEtfSecurity };
+export { ETF_SECURITY_PATTERN, isEtfSecurity };
 
 export interface PriceLimits {
   readonly limitUp: number;

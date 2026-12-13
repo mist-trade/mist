@@ -18,9 +18,9 @@ export const DEFAULT_REALTIME_PORTFOLIO_FLUSH_GRACE_MS = 3_000;
 
 export const MINUTE_PERIOD = 1;
 export const FIVE_MIN_PERIOD = 5;
-export const FIFTEEN_MIN_PERIOD = 15;
+const FIFTEEN_MIN_PERIOD = 15;
 export const THIRTY_MIN_PERIOD = 30;
-export const SIXTY_MIN_PERIOD = 60;
+const SIXTY_MIN_PERIOD = 60;
 export const DAILY_PERIOD = 1440;
 
 export const BARS_PER_TRADING_DAY_BY_PERIOD: Readonly<Record<number, number>> =
@@ -44,14 +44,12 @@ export const PORTFOLIO_STRATEGY_ID_PREFIX = 'def-';
 export const PORTFOLIO_STRATEGY_ID_VERSION_SEP = '-v';
 export const PORTFOLIO_STRATEGY_ID_PERIOD_SEP = '-p';
 export const PORTFOLIO_PLAN_SCOPE_SEP = ':';
-export const PORTFOLIO_STREAM_KEY_SEP = ':';
 
 export const STRATEGY_BAR_TYPE_COMPLETE = 'complete' as const;
 export const STRATEGY_BAR_TYPE_INCOMPLETE = 'incomplete' as const;
 export const REALTIME_BAR_STATUS_CLOSED = 'closed' as const;
 export const REALTIME_BAR_STATUS_DISCARDED = 'discarded' as const;
 export const TRIGGER_OUTCOME_SEALED = 'sealed' as const;
-export const TRIGGER_OUTCOME_DISCARDED = 'discarded' as const;
 export const DEFAULT_REALTIME_SOURCE: StrategyRealtimeSource = 'tdx';
 export const REALTIME_SOURCE_TDX: StrategyRealtimeSource = 'tdx';
 export const REALTIME_SOURCE_QMT: StrategyRealtimeSource = 'qmt';
@@ -63,8 +61,6 @@ export const INTENT_SOURCE_RISK_EXIT = 'RISK_EXIT' as const;
 export const ACTION_BUY = 'BUY' as const;
 export const ACTION_SELL = 'SELL' as const;
 export const DECISION_STATUS_EMITTED = 'SIGNAL_EMITTED' as const;
-export const FALLBACK_ENTRY_SIGNAL_TYPE = 'PORTFOLIO_ENTRY';
-export const FALLBACK_EXIT_SIGNAL_TYPE = 'PORTFOLIO_EXIT';
 export const FALLBACK_RISK_EXIT_KIND = 'risk_exit';
 export const FALLBACK_RISK_EXIT_REASON = 'RISK_EXIT';
 export const DEFERRED_SELL_KEY_SEP = '::';

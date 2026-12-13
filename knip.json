@@ -1,0 +1,80 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "apps/*/src/main.ts",
+    "apps/mist/src/realtime/hil/realtime-subscription-hil.ts",
+    "webpack.config.js",
+    "**/*.spec.ts",
+    "test/**/*.ts"
+  ],
+  "project": [
+    "apps/**/*.ts",
+    "libs/**/*.ts",
+    "test/**/*.ts"
+  ],
+  "ignoreDependencies": [
+    "@nestjs/axios",
+    "@nestjs/mapped-types",
+    "@opentelemetry/auto-instrumentations-node",
+    "@opentelemetry/exporter-metrics-otlp-http",
+    "@opentelemetry/exporter-trace-otlp-http",
+    "@opentelemetry/resources",
+    "@opentelemetry/sdk-node",
+    "@opentelemetry/semantic-conventions",
+    "body-parser",
+    "cron",
+    "@opentelemetry/context-async-hooks",
+    "@opentelemetry/core",
+    "source-map-support",
+    "ts-loader"
+  ],
+  "ignoreFiles": [
+    "apps/mist/src/observability/metrics.ts",
+    "apps/notification/src/observability/metrics.ts"
+  ],
+  "ignoreExportsUsedInFile": true,
+  "ignoreIssues": {
+    "apps/mist/src/sources/tdx/realtime/realtime.client.ts": [
+      "exports"
+    ],
+    "apps/mist/src/sources/qmt/realtime/realtime.store.ts": [
+      "types"
+    ],
+    "apps/mist/src/sources/tdx/realtime/realtime.store.ts": [
+      "types"
+    ],
+    "apps/signal/src/realtime/portfolio/realtime-portfolio-host.types.ts": [
+      "types"
+    ],
+    "libs/config/src/validation.schema.ts": [
+      "exports"
+    ],
+    "libs/portfolio-engine/src/engine/golden.ts": [
+      "exports"
+    ],
+    "libs/portfolio-engine/src/engine/panel-slice.constants.ts": [
+      "exports"
+    ],
+    "libs/strategy/src/research/sector-ignition/sector-ignition.constants.ts": [
+      "exports"
+    ],
+    "libs/strategy/src/factor/plugins/price-defense-exit.plugin.ts": [
+      "types"
+    ],
+    "libs/timezone/src/time-duration.constants.ts": [
+      "exports"
+    ],
+    "libs/constants/src/errors.ts": [
+      "types"
+    ],
+    "libs/shared-data/src/entities/collector-sync-event.entity.ts": [
+      "enumMembers"
+    ],
+    "libs/chancore/src/internal/channel-lifecycle.ts": [
+      "duplicates"
+    ],
+    "libs/chancore/src/internal/bi.ts": [
+      "exports"
+    ]
+  }
+}

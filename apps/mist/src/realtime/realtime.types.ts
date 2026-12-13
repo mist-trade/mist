@@ -33,7 +33,3 @@ export interface CanonicalRealtimeSnapshot {
   };
   native: Readonly<Record<string, unknown>>;
 }
-
-export const REALTIME_NATIVE_CONTRACT = {
-  schemaVersion: 2,
-} as const;
