@@ -173,7 +173,8 @@ describe('BacktestRunExecutor', () => {
   });
 
   it('hydrates the initial window segment bidirectionally before streaming bars', async () => {
-    const startDate = new Date('2026-08-04T01:42:00.000Z');
+    // 12 根预热 1m Bar（01:30Z..01:41Z，最末一根在 01:42:00Z 闭合可用）需严格早于 startDate（01:43:00Z）。
+    const startDate = new Date('2026-08-04T01:43:00.000Z');
     const fixture = executor();
     fixture.current.period = Period.ONE_MIN;
     fixture.current.startDate = startDate;
@@ -196,7 +197,7 @@ describe('BacktestRunExecutor', () => {
       ),
     );
     hydrated[0] = { ...hydrated[0], open: Number.NaN };
-    const streaming = strategyBar('2026-08-04T01:42:00.000Z');
+    const streaming = strategyBar('2026-08-04T01:43:00.000Z');
     fixture.dependencies.marketData.loadReplayWindow.mockResolvedValue({
       bars: hydrated,
     });

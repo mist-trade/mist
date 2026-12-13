@@ -1817,6 +1817,227 @@ describe('PortfolioEngine [0] -> [7] end-to-end integration', () => {
       expect(res.fills[1].shares).toBe(res.fills[0].shares);
     });
 
+    it('routes missing-bar pending SELL for subscribed 5m strategy into deferredSells while keeping unsubscribed daily BUY in remaining', async () => {
+      const day1Open5m = new Date('2026-06-01T01:35:00.000Z'); // 09:35+08
+      const day1Close1d = new Date('2026-06-01T07:00:00.000Z'); // 15:00+08
+      const day2Sell5m = new Date('2026-06-02T01:35:00.000Z'); // 09:35+08
+      const day2Missing5m = new Date('2026-06-02T01:40:00.000Z'); // 09:40+08
+      const day2Close1d = new Date('2026-06-02T07:00:00.000Z'); // 15:00+08
+      const day3Resume5m = new Date('2026-06-03T01:35:00.000Z'); // 09:35+08
+
+      const code5m = '600000.SH';
+      const activePeer5m = '000002.SZ';
+      const dailyCode = '000001.SZ';
+
+      const plugin5m: FactorPlugin = {
+        id: 'plugin.5m.susp',
+        name: '5m Susp',
+        category: 'TACTICAL',
+        description: 'Day1 buy, Day2 09:35 sell',
+        version: '1.0.0',
+        evaluate: async (ctx) => {
+          if (ctx.timestamp.getTime() === day1Open5m.getTime()) {
+            return {
+              action: 'BUY',
+              reason: 'buy_5m',
+              evidence: { entryAnchors: anchor(10_000n, 'plugin.5m.susp') },
+            };
+          }
+          if (ctx.timestamp.getTime() === day2Sell5m.getTime()) {
+            return { action: 'SELL', reason: 'sell_5m' };
+          }
+          return { action: 'NEUTRAL', reason: 'idle' };
+        },
+      };
+
+      const plugin1d: FactorPlugin = {
+        id: 'plugin.1d.hold',
+        name: '1d Hold',
+        category: 'TACTICAL',
+        description: 'Day1 close buy',
+        version: '1.0.0',
+        evaluate: async (ctx) => {
+          if (ctx.timestamp.getTime() === day1Close1d.getTime()) {
+            return {
+              action: 'BUY',
+              reason: 'buy_1d',
+              evidence: { entryAnchors: anchor(20_000n, 'plugin.1d.hold') },
+            };
+          }
+          return { action: 'NEUTRAL', reason: 'idle' };
+        },
+      };
+
+      const engine = new PortfolioEngine({
+        ledgerOptions: {
+          cashPoolMode: 'ISOLATED',
+          initialCashByStrategyLi: {
+            'strat-5m': 1_000_000_000n,
+            'strat-1d': 1_000_000_000n,
+          },
+        },
+        executionMode: 'next_bar_open',
+        rebalancer: new AllInSingleAssetSizer({
+          bufferRatio: 0.95,
+          lotSize: 100,
+        }),
+        broker: new MultiAssetBroker({
+          executionMode: 'next_bar_open',
+          feeEnabled: false,
+          lotSize: 100,
+        }),
+        strategies: [
+          {
+            strategyId: 'strat-5m',
+            arbiterRule: { maxBudgetRatio: 0.5 },
+            schedule: {
+              strategyId: 'strat-5m',
+              decisionTicks: ['BAR_CLOSE_5M'],
+              exitTicks: ['BAR_CLOSE_5M'],
+            },
+            universeCodes: [code5m],
+            timeSeriesPlugins: [{ plugin: plugin5m }],
+            optimizer: new PassThroughEventOptimizer({
+              pluginPriority: ['plugin.5m.susp'],
+            }),
+          },
+          {
+            strategyId: 'strat-1d',
+            arbiterRule: { maxBudgetRatio: 0.5 },
+            schedule: {
+              strategyId: 'strat-1d',
+              decisionTicks: ['MARKET_CLOSE_1500'],
+              exitTicks: ['MARKET_CLOSE_1500'],
+            },
+            universeCodes: [dailyCode],
+            timeSeriesPlugins: [{ plugin: plugin1d }],
+            optimizer: new PassThroughEventOptimizer({
+              pluginPriority: ['plugin.1d.hold'],
+            }),
+          },
+        ],
+      });
+
+      // Day 1 09:35 5m -> strat-5m emits BUY; Day 1 09:40 5m -> fills 5m BUY;
+      // Day 1 15:00 1440 -> strat-1d emits BUY (queued for next MARKET_CLOSE_1500).
+      await engine.step(
+        makeSlice({
+          effectiveTime: day1Open5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              code5m,
+              { open: 10, high: 10, low: 10, close: 10 },
+              day1Open5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      await engine.step(
+        makeSlice({
+          effectiveTime: new Date('2026-06-01T01:40:00.000Z'),
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              code5m,
+              { open: 10, high: 10, low: 10, close: 10 },
+              new Date('2026-06-01T01:40:00.000Z'),
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      await engine.step(
+        makeSlice({
+          effectiveTime: day1Close1d,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              dailyCode,
+              { open: 20, high: 20, low: 20, close: 20 },
+              day1Close1d,
+            ),
+          ],
+        }),
+      );
+
+      // Day 2 09:35 5m -> strat-5m emits SELL; strat-1d pending BUY still waits in remaining
+      const sellTriggerStep = await engine.step(
+        makeSlice({
+          effectiveTime: day2Sell5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              code5m,
+              { open: 9.5, high: 9.5, low: 9.4, close: 9.4 },
+              day2Sell5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      expect(sellTriggerStep.rejections).toHaveLength(0);
+
+      // Day 2 09:40 5m -> code5m is suspended (no bar); only unrelated 5m peer arrives.
+      // 5m SELL MUST enter broker -> deferredSells (MISSING_BAR); daily BUY MUST stay remaining!
+      const missingStep = await engine.step(
+        makeSlice({
+          effectiveTime: day2Missing5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              activePeer5m,
+              { open: 5, high: 5, low: 5, close: 5 },
+              day2Missing5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      expect(missingStep.deferredSells).toHaveLength(1);
+      expect(missingStep.deferredSells[0].order.securityCode).toBe(code5m);
+      expect(missingStep.deferredSells[0].reason).toBe('MISSING_BAR');
+      expect(missingStep.rejections).toHaveLength(0);
+
+      // Day 2 15:00 1440 -> daily BUY still fills (not killed during 5m slices)
+      const day2CloseStep = await engine.step(
+        makeSlice({
+          effectiveTime: day2Close1d,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              dailyCode,
+              { open: 20.5, high: 20.5, low: 20.5, close: 20.5 },
+              day2Close1d,
+            ),
+          ],
+        }),
+      );
+      expect(day2CloseStep.buyFills).toHaveLength(1);
+      expect(day2CloseStep.buyFills[0].securityCode).toBe(dailyCode);
+      expect(day2CloseStep.rejections).toHaveLength(0);
+
+      // Day 3 09:35 5m -> code5m resumes; deferred SELL auto-fills
+      const resumeStep = await engine.step(
+        makeSlice({
+          effectiveTime: day3Resume5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              code5m,
+              { open: 9.2, high: 9.3, low: 9.2, close: 9.3 },
+              day3Resume5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      expect(resumeStep.sellFills).toHaveLength(1);
+      expect(resumeStep.sellFills[0].securityCode).toBe(code5m);
+      expect(resumeStep.deferredSells).toHaveLength(0);
+    });
+
     it('P0-12: supersedes pending presized BUY on SELL override (no ghost buy) and deduplicates repeated BUY intents', async () => {
       const day1Close5m = new Date('2026-06-01T07:00:00.000Z'); // 15:00+08
       const day1Close1d = new Date('2026-06-01T07:00:00.000Z'); // same-day 15:00

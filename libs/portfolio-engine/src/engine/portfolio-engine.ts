@@ -1484,6 +1484,7 @@ export class PortfolioEngine {
     const isExecutable = (
       encodedKey: string,
       securityCode: SecurityCode,
+      strategyId: StrategyId,
     ): boolean => {
       if (slice.tickKind === 'MARKET_CLOSE_1500') {
         if (this.intradayTickCodesOnCurrentDay.has(securityCode)) {
@@ -1493,7 +1494,14 @@ export class PortfolioEngine {
           pending.signalTimeByKey.get(encodedKey) ?? pending.signalTime;
         return formatShanghaiTradingDay(sigTime) !== tradingDay;
       }
-      return slice.barsBySecurity.has(securityCode);
+      if (slice.barsBySecurity.has(securityCode)) {
+        return true;
+      }
+      return (
+        this.strategyById
+          .get(strategyId)
+          ?.schedule.decisionTicks.includes(slice.tickKind) ?? false
+      );
     };
 
     const execIntents: TargetIntent[] = [];
@@ -1503,7 +1511,7 @@ export class PortfolioEngine {
         strategyId: intent.strategyId,
         securityCode: intent.securityCode,
       });
-      if (isExecutable(key, intent.securityCode)) {
+      if (isExecutable(key, intent.securityCode, intent.strategyId)) {
         execIntents.push(intent);
       } else {
         remIntents.push(intent);
@@ -1517,7 +1525,7 @@ export class PortfolioEngine {
         strategyId: order.strategyId,
         securityCode: order.securityCode,
       });
-      if (isExecutable(key, order.securityCode)) {
+      if (isExecutable(key, order.securityCode, order.strategyId)) {
         execSells.push(order);
       } else {
         remSells.push(order);
@@ -1531,7 +1539,7 @@ export class PortfolioEngine {
         strategyId: order.strategyId,
         securityCode: order.securityCode,
       });
-      if (isExecutable(key, order.securityCode)) {
+      if (isExecutable(key, order.securityCode, order.strategyId)) {
         execBuys.push(order);
       } else {
         remBuys.push(order);
@@ -1541,8 +1549,8 @@ export class PortfolioEngine {
     const execBuyKeys = new Set<string>();
     const remBuyKeys = new Set<string>();
     for (const key of pending.presizedBuyKeys) {
-      const { securityCode } = decodeStrategySecurityKey(key);
-      if (isExecutable(key, securityCode)) {
+      const { strategyId, securityCode } = decodeStrategySecurityKey(key);
+      if (isExecutable(key, securityCode, strategyId)) {
         execBuyKeys.add(key);
       } else {
         remBuyKeys.add(key);
@@ -1552,8 +1560,8 @@ export class PortfolioEngine {
     const execSignalTimes = new Map<string, Date>();
     const remSignalTimes = new Map<string, Date>();
     for (const [key, time] of pending.signalTimeByKey) {
-      const { securityCode } = decodeStrategySecurityKey(key);
-      if (isExecutable(key, securityCode)) {
+      const { strategyId, securityCode } = decodeStrategySecurityKey(key);
+      if (isExecutable(key, securityCode, strategyId)) {
         execSignalTimes.set(key, time);
       } else {
         remSignalTimes.set(key, time);
