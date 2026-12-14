@@ -1,6 +1,9 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { SecurityType } from '@app/shared-data';
-import { REALTIME_SUBSCRIPTION_SOURCES } from '../realtime-subscription.constants';
+import {
+  REALTIME_ACTIVE_CAPACITY_LIMIT,
+  REALTIME_SUBSCRIPTION_SOURCES,
+} from '../realtime-subscription.constants';
 import type { RealtimeSubscriptionSource } from '../realtime-subscription.constants';
 
 export const REALTIME_SECURITY_STATUSES = [
@@ -101,8 +104,8 @@ export class RealtimeSourceCapacityVo {
   @ApiProperty({ minimum: 0 })
   activeAssignmentCount!: number;
 
-  @ApiProperty({ enum: [5] })
-  limit!: 5;
+  @ApiProperty({ enum: [REALTIME_ACTIVE_CAPACITY_LIMIT] })
+  limit!: typeof REALTIME_ACTIVE_CAPACITY_LIMIT;
 }
 
 export class RealtimeSubscriptionPageVo {

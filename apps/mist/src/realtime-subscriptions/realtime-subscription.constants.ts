@@ -8,7 +8,7 @@ export const REALTIME_SUBSCRIPTION_SOURCES = [
 export type RealtimeSubscriptionSource =
   (typeof REALTIME_SUBSCRIPTION_SOURCES)[number];
 
-export const REALTIME_ACTIVE_CAPACITY_LIMIT = 5;
+export const REALTIME_ACTIVE_CAPACITY_LIMIT = 20;
 
 /** runtime_configs key for the automatic-reconciliation switch. */
 export const RUNTIME_CONFIG_AUTO_RECONCILE =

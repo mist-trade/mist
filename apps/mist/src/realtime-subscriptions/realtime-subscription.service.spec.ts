@@ -360,7 +360,7 @@ describe('RealtimeSubscriptionService', () => {
 
   it('rejects active initialization at the source capacity boundary', async () => {
     const lockBuilder = chain({ getMany: jest.fn().mockResolvedValue([]) });
-    const countBuilder = chain({ getCount: jest.fn().mockResolvedValue(5) });
+    const countBuilder = chain({ getCount: jest.fn().mockResolvedValue(20) });
     const manager = {
       findOne: jest.fn().mockResolvedValue(null),
       getRepository: jest.fn((entity) => ({
@@ -390,7 +390,7 @@ describe('RealtimeSubscriptionService', () => {
 
     expect(result).toMatchObject({
       code: 'REALTIME_ACTIVE_CAPACITY_REACHED',
-      data: { source: DataSource.TDX, activeAssignmentCount: 5, limit: 5 },
+      data: { source: DataSource.TDX, activeAssignmentCount: 20, limit: 20 },
     });
     expect(manager.save).not.toHaveBeenCalled();
   });
@@ -426,8 +426,8 @@ describe('RealtimeSubscriptionService', () => {
       convergenceReason: 'transport_not_ready',
     });
     expect(result.sourceCapacities).toEqual([
-      { source: DataSource.TDX, activeAssignmentCount: 0, limit: 5 },
-      { source: DataSource.QMT, activeAssignmentCount: 5, limit: 5 },
+      { source: DataSource.TDX, activeAssignmentCount: 0, limit: 20 },
+      { source: DataSource.QMT, activeAssignmentCount: 5, limit: 20 },
     ]);
     expect(repository.find).toHaveBeenCalledWith(
       expect.objectContaining({ order: { id: 'ASC' }, take: 21 }),

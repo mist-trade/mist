@@ -776,7 +776,7 @@ describe('SecurityService', () => {
         innerJoin: jest.fn().mockReturnThis(),
         where: jest.fn().mockReturnThis(),
         andWhere: jest.fn().mockReturnThis(),
-        getCount: jest.fn().mockResolvedValue(5),
+        getCount: jest.fn().mockResolvedValue(20),
       };
       mockManager.getRepository.mockImplementation((entity) => ({
         createQueryBuilder: () =>
@@ -788,7 +788,7 @@ describe('SecurityService', () => {
       expect(result).toBeInstanceOf(HttpBusinessRejection);
       expect(result).toMatchObject({
         code: 'REALTIME_ACTIVE_CAPACITY_REACHED',
-        data: { source: DataSource.QMT, activeAssignmentCount: 5, limit: 5 },
+        data: { source: DataSource.QMT, activeAssignmentCount: 20, limit: 20 },
       });
       expect(lockBuilder.setLock).toHaveBeenCalledWith('pessimistic_write');
       expect(mockManager.update).not.toHaveBeenCalled();
