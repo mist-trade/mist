@@ -619,6 +619,85 @@ describe('ExternalFactorPluginLoader', () => {
       expect(
         ExternalFactorPluginLoader.createPositionExitPlugin(),
       ).toBeUndefined();
+      expect(
+        ExternalFactorPluginLoader.createPortfolioAssembly({
+          assemblyId: 'synthetic.disabled',
+          primitives: {},
+        }),
+      ).toBeNull();
+    });
+
+    it('discovers direct createPortfolioAssembly export and layered registry fallback', () => {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mist-plugin-assembly-'));
+      const directFile = path.join(tempDir, 'index.js');
+      fs.writeFileSync(
+        directFile,
+        `
+        exports.createPortfolioAssembly = (req) => {
+          if (req.assemblyId !== 'synthetic.direct.v1') return null;
+          return {
+            engineOptions: {
+              strategies: [{ strategyId: 'leg_a' }],
+              receivedPrimitives: Object.keys(req.primitives).sort(),
+              receivedOptions: req.options ?? null,
+            },
+            t0SecurityCodes: ['511010.SH'],
+            externalContextTargets: [
+              { securityCode: '000001.SH', period: 1440, windowBudget: 250 },
+            ],
+            tradableWindowBudgets: { 1440: 180, 5: 120 },
+          };
+        };
+        exports.createLayeredPluginRegistry = () => ({
+          createPortfolioAssembly(req) {
+            if (req.assemblyId !== 'synthetic.layered.v1') return null;
+            return {
+              engineOptions: {
+                strategies: [{ strategyId: 'leg_layered' }],
+                source: 'layered',
+              },
+            };
+          },
+        });
+      `,
+        'utf8',
+      );
+
+      ExternalFactorPluginLoader.setCustomPaths([tempDir]);
+
+      const directRes = ExternalFactorPluginLoader.createPortfolioAssembly({
+        assemblyId: 'synthetic.direct.v1',
+        options: { ratio: 0.4 },
+        primitives: { PortfolioLedger: class {}, MultiAssetBroker: class {} },
+      });
+      expect(directRes).not.toBeNull();
+      expect(directRes?.t0SecurityCodes).toEqual(['511010.SH']);
+      expect(directRes?.externalContextTargets).toEqual([
+        { securityCode: '000001.SH', period: 1440, windowBudget: 250 },
+      ]);
+      expect(directRes?.tradableWindowBudgets).toEqual({ 1440: 180, 5: 120 });
+      expect(directRes?.engineOptions).toEqual({
+        strategies: [{ strategyId: 'leg_a' }],
+        receivedPrimitives: ['MultiAssetBroker', 'PortfolioLedger'],
+        receivedOptions: { ratio: 0.4 },
+      });
+
+      const layeredRes = ExternalFactorPluginLoader.createPortfolioAssembly({
+        assemblyId: 'synthetic.layered.v1',
+        primitives: {},
+      });
+      expect(layeredRes).not.toBeNull();
+      expect(layeredRes?.engineOptions).toEqual({
+        strategies: [{ strategyId: 'leg_layered' }],
+        source: 'layered',
+      });
+
+      expect(
+        ExternalFactorPluginLoader.createPortfolioAssembly({
+          assemblyId: 'synthetic.unknown',
+          primitives: {},
+        }),
+      ).toBeNull();
     });
   });
 });

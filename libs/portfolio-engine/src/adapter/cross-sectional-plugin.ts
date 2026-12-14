@@ -27,6 +27,7 @@ export interface CrossSectionalPlugin {
   readonly name?: string;
   readonly version?: string;
   readonly description?: string;
+  readonly prewarmSlice?: (slice: PanelSlice) => void | Promise<void>;
   evaluate(
     input: CrossSectionalEvaluationInput,
   ): readonly TargetIntent[] | Promise<readonly TargetIntent[]>;

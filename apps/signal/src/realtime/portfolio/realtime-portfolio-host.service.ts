@@ -36,9 +36,11 @@ import {
 } from '@app/market-data';
 import {
   CompositePortfolioExitPlugin,
+  CrossSectionalWeightOptimizer,
   DecisionFlowAlphaPlugin,
   encodeEntryAnchorEnvelopeJson,
   encodeStrategySecurityKey,
+  InMemoryExitStateStore,
   InMemoryRiskLockoutRegistry,
   MultiAssetBroker,
   PassThroughEventOptimizer,
@@ -48,7 +50,9 @@ import {
   PriorityStrategyBudgetArbiter,
   RealtimePortfolioRuntime,
   seriesLookupKey,
+  SHARED_CASH_POOL_KEY,
   SlotCappedCtaOptimizer,
+  TargetWeightDiffRebalancer,
   type BrokerFillRecord,
   type BrokerRejectionRecord,
   type BrokerSecurityMetadata,
@@ -56,8 +60,15 @@ import {
   type DecisionFlowCapturedSignal,
   type EngineTickKind,
   type LogicalPositionState,
+  type OrderRequest,
+  type PlanSellOrdersInput,
+  type PortfolioEngineOptions,
   type PortfolioExitSignalEvent,
+  type PortfolioLedgerSnapshot,
+  type PortfolioRebalancer,
   type PortfolioStepResult,
+  type PositionExitEvaluationInput,
+  type PositionExitEvaluationResult,
   type PositionExitPlugin,
   type RealtimeExternalContextTarget,
   type RealtimeHydrationInput,
@@ -164,6 +175,16 @@ const LEDGER_CASH_POOL_SHARED = 'SHARED_POOL' as const;
 const AUDIT_LOG_CODE_SHADOW_STEP = 'portfolio_shadow_step';
 const AUDIT_LOG_CODE_LIVE_STEP = 'portfolio_live_step';
 const A_SHARE_QUALIFIED_CODE_PATTERN = /^\d{6}\.(?:SH|SZ|BJ)$/;
+const PORTFOLIO_ASSEMBLY_PRIMITIVES = Object.freeze({
+  PortfolioLedger,
+  MultiAssetBroker,
+  InMemoryRiskLockoutRegistry,
+  InMemoryExitStateStore,
+  PassThroughEventOptimizer,
+  CrossSectionalWeightOptimizer,
+  TargetWeightDiffRebalancer,
+  PriorityCappedAllocator,
+});
 
 interface RegisteredStrategyMetadata {
   readonly strategyId: StrategyId;
@@ -179,7 +200,29 @@ interface RegisteredStrategyMetadata {
 interface ExitPrewarmBinding {
   readonly strategyId: StrategyId;
   readonly universeCodeSet: ReadonlySet<SecurityCode>;
-  readonly plugin: CompositePortfolioExitPlugin;
+  readonly plugin: {
+    onPrewarmBar?(
+      strategyId: StrategyId,
+      securityCode: SecurityCode,
+      bar: unknown,
+      period: number,
+    ): void;
+  };
+}
+
+interface CapturedSellPlan {
+  readonly effectiveMs: number;
+  readonly rebalancer: PortfolioRebalancer;
+  readonly input: PlanSellOrdersInput;
+  readonly sellOrders: readonly OrderRequest[];
+}
+
+interface StepCaptureState {
+  readonly alphaSignals: DecisionFlowCapturedSignal[];
+  readonly exitSignals: PortfolioExitSignalEvent[];
+  readonly barCloseByKey: Map<string, number>;
+  readonly sellPlans: CapturedSellPlan[];
+  readonly directPlannedBuyKeys: Set<string>;
 }
 
 /**
@@ -214,9 +257,7 @@ export class RealtimePortfolioHostService
     Object.freeze([]);
   private lastSnapshotGeneration = 0;
 
-  private capturingStepEvents = false;
-  private stepAlphaSignals: DecisionFlowCapturedSignal[] = [];
-  private stepExitSignals: PortfolioExitSignalEvent[] = [];
+  private stepCapture: StepCaptureState | null = null;
 
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private destroyed = false;
@@ -333,6 +374,24 @@ export class RealtimePortfolioHostService
       return null;
     }
 
+    const portfolioAssemblyDefinitions = activeDefinitions.filter(
+      (def) => def.executionPlan.portfolioAssembly !== undefined,
+    );
+    if (portfolioAssemblyDefinitions.length > 0) {
+      if (
+        portfolioAssemblyDefinitions.length > 1 ||
+        activeDefinitions.length > 1
+      ) {
+        throw new Error(
+          `Portfolio assembly requires a single exclusive enabled strategy definition (found ${portfolioAssemblyDefinitions.length} portfolioAssembly definitions out of ${activeDefinitions.length} active definitions)`,
+        );
+      }
+      return this.assemblePortfolioAssemblyDefinition(
+        portfolioAssemblyDefinitions[0],
+        options,
+      );
+    }
+
     const securityMetadata =
       await this.hydrateSecurityIdentityMap(activeDefinitions);
 
@@ -346,85 +405,23 @@ export class RealtimePortfolioHostService
     });
 
     const tradableCodesSet = new Set<SecurityCode>();
-    const externalCodesSet = new Set<SecurityCode>();
-    const externalTargetBudgets = new Map<string, number>();
-    const externalTargetMeta = new Map<
-      string,
-      {
-        readonly securityCode: SecurityCode;
-        readonly period: number;
-        readonly sources: Set<StrategyMarketSource>;
-        readonly realtimeSources: Set<StrategyRealtimeSource>;
-      }
-    >();
-
     const decisionPeriodSet = new Set<number>();
     const exitSurveillancePeriodSet = new Set<number>();
     const contextPeriodSet = new Set<number>();
-    const windowBudgetByStream = new Map<string, number>();
-    const sourcesBySecurity = new Map<
-      SecurityCode,
-      Set<StrategyMarketSource>
-    >();
-    const realtimeSourcesBySecurity = new Map<
-      SecurityCode,
-      Set<StrategyRealtimeSource>
-    >();
+    const collector = createStreamMetaCollector();
+    const { recordBudget, recordSecuritySources, recordExternalTarget } =
+      collector;
 
     const strategyConfigs: RegisteredStrategyConfig[] = [];
     const exitPrewarmBindings: ExitPrewarmBinding[] = [];
-
-    const recordBudget = (
-      code: SecurityCode,
-      period: number,
-      budget: number,
-    ): void => {
-      const key = seriesLookupKey(code, period);
-      const normalized = Math.max(
-        DEFAULT_PORTFOLIO_WINDOW_BUDGET,
-        Math.trunc(budget),
-      );
-      const prev = windowBudgetByStream.get(key) ?? 0;
-      if (normalized > prev) {
-        windowBudgetByStream.set(key, normalized);
-      }
-    };
-
-    const recordSecuritySources = (
-      code: SecurityCode,
-      sources: readonly StrategyMarketSource[],
-    ): void => {
-      let allSet = sourcesBySecurity.get(code);
-      if (!allSet) {
-        allSet = new Set<StrategyMarketSource>();
-        sourcesBySecurity.set(code, allSet);
-      }
-      let rtSet = realtimeSourcesBySecurity.get(code);
-      if (!rtSet) {
-        rtSet = new Set<StrategyRealtimeSource>();
-        realtimeSourcesBySecurity.set(code, rtSet);
-      }
-      for (const src of sources) {
-        allSet.add(src);
-        if (src === REALTIME_SOURCE_TDX || src === REALTIME_SOURCE_QMT) {
-          rtSet.add(src);
-        }
-      }
-    };
 
     for (const definition of activeDefinitions) {
       const universeCodes = this.resolveDefinitionUniverseCodes(definition);
       if (universeCodes.length === 0) {
         continue;
       }
-
-      const defSources = definition.sources.map(
-        (s) => String(s) as StrategyMarketSource,
-      );
-      const defRealtimeSources = defSources.filter(
-        (s): s is StrategyRealtimeSource =>
-          s === REALTIME_SOURCE_TDX || s === REALTIME_SOURCE_QMT,
-      );
+      const { sources: defSources, realtimeSources: defRealtimeSources } =
+        resolveDefinitionSources(definition);
 
       const supportedPeriods = definition.periods
         .filter((period) => SUPPORTED_PERIOD_SET.has(period))
@@ -479,34 +476,12 @@ export class RealtimePortfolioHostService
             extReq.securityId,
             extReq.securityCode,
           );
-          externalCodesSet.add(extCode);
-          const targetKey = seriesLookupKey(extCode, extReq.period);
-          const prevBudget = externalTargetBudgets.get(targetKey) ?? 0;
-          const nextBudget = Math.max(
-            prevBudget,
-            DEFAULT_PORTFOLIO_WINDOW_BUDGET,
-            Math.trunc(extReq.minBars),
+          recordExternalTarget(
+            extCode,
+            extReq.period,
+            extReq.minBars,
+            defSources,
           );
-          externalTargetBudgets.set(targetKey, nextBudget);
-          recordBudget(extCode, extReq.period, nextBudget);
-
-          let meta = externalTargetMeta.get(targetKey);
-          if (!meta) {
-            meta = {
-              securityCode: extCode,
-              period: extReq.period,
-              sources: new Set<StrategyMarketSource>(),
-              realtimeSources: new Set<StrategyRealtimeSource>(),
-            };
-            externalTargetMeta.set(targetKey, meta);
-          }
-          for (const src of defSources) {
-            meta.sources.add(src);
-          }
-          for (const rtSrc of defRealtimeSources) {
-            meta.realtimeSources.add(rtSrc);
-          }
-          recordSecuritySources(extCode, defSources);
         }
 
         const alphaPlugin = new DecisionFlowAlphaPlugin({
@@ -521,9 +496,7 @@ export class RealtimePortfolioHostService
           ruleSnapshot: definition.ruleSnapshot,
           planScope: `${strategyId}${PORTFOLIO_PLAN_SCOPE_SEP}${period}`,
           onSignal: (signal) => {
-            if (this.capturingStepEvents) {
-              this.stepAlphaSignals.push(signal);
-            }
+            this.stepCapture?.alphaSignals.push(signal);
           },
         });
 
@@ -551,9 +524,7 @@ export class RealtimePortfolioHostService
           lockoutRule: defaultLockoutRule,
           evaluationPeriod: period,
           onExitSignal: (event) => {
-            if (this.capturingStepEvents) {
-              this.stepExitSignals.push(event);
-            }
+            this.stepCapture?.exitSignals.push(event);
           },
         });
 
@@ -563,9 +534,7 @@ export class RealtimePortfolioHostService
             externalPlugin: externalExitPlugin,
             ...(exitRules.length > 0 ? { priceLevelPlugin } : {}),
             onExitSignal: (event) => {
-              if (this.capturingStepEvents) {
-                this.stepExitSignals.push(event);
-              }
+              this.stepCapture?.exitSignals.push(event);
             },
           });
           exitPlugins.push(composite);
@@ -584,11 +553,6 @@ export class RealtimePortfolioHostService
           exitTicksSet.add(mapPeriodToPortfolioTickKind(survPeriod));
         }
 
-        const optimizer =
-          universeCodes.length > 1
-            ? new SlotCappedCtaOptimizer({ maxSlots: universeCodes.length })
-            : new PassThroughEventOptimizer();
-
         strategyConfigs.push({
           strategyId,
           schedule: {
@@ -598,7 +562,10 @@ export class RealtimePortfolioHostService
           },
           universeCodes,
           timeSeriesPlugins: [{ plugin: alphaPlugin }],
-          optimizer,
+          optimizer:
+            universeCodes.length > 1
+              ? new SlotCappedCtaOptimizer({ maxSlots: universeCodes.length })
+              : new PassThroughEventOptimizer(),
           exitPlugins,
           exitLockoutRule: defaultLockoutRule,
         });
@@ -610,10 +577,7 @@ export class RealtimePortfolioHostService
           period,
           universeCodes,
           sources: defSources,
-          realtimeSources:
-            defRealtimeSources.length > 0
-              ? defRealtimeSources
-              : [DEFAULT_REALTIME_SOURCE],
+          realtimeSources: defRealtimeSources,
           ruleSnapshot: definition.ruleSnapshot,
         });
       }
@@ -634,111 +598,355 @@ export class RealtimePortfolioHostService
             securityCodes: tradableSecurityCodes,
           }) as readonly ContextBlackboardEvaluator[]);
 
-    if (contextEvaluators.length > 0 && !decisionPeriodSet.has(DAILY_PERIOD)) {
-      contextPeriodSet.add(DAILY_PERIOD);
-      for (const code of tradableSecurityCodes) {
-        recordBudget(code, DAILY_PERIOD, DEFAULT_PORTFOLIO_WINDOW_BUDGET);
+    const strategyIds = strategyConfigs.map((cfg) => cfg.strategyId);
+    return this.finalizeRuntimeAssembly({
+      strategies: strategyConfigs,
+      engineOptions: {
+        ledger: new PortfolioLedger({
+          cashPoolMode: LEDGER_CASH_POOL_SHARED,
+          initialCashLi: yuanToLi(this.seedCapitalYuan),
+          strategyIds,
+          ...(this.t0SecurityCodes.length
+            ? { t0SecurityCodes: this.t0SecurityCodes }
+            : {}),
+        }),
+        contextEvaluators,
+        lockoutRegistry: new InMemoryRiskLockoutRegistry(),
+        arbiter: new PriorityStrategyBudgetArbiter({
+          rules: strategyConfigs.map((cfg, idx) => ({
+            strategyId: cfg.strategyId,
+            priority: strategyConfigs.length - idx,
+            maxBudgetRatio: 1,
+          })),
+        }),
+        rebalancer: new PriorityCappedAllocator({
+          lotSize: TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE,
+          feeEnabled: true,
+          slippageRatio: DEFAULT_BROKER_SLIPPAGE_RATIO,
+        }),
+        broker: new MultiAssetBroker({
+          executionMode: DEFAULT_BROKER_EXECUTION_MODE,
+          slippageRatio: DEFAULT_BROKER_SLIPPAGE_RATIO,
+          lotSize: TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE,
+          feeEnabled: true,
+          securityMetadata,
+        }),
+        executionMode: DEFAULT_BROKER_EXECUTION_MODE,
+      },
+      t0SecurityCodes: this.t0SecurityCodes,
+      tradableCodesSet,
+      decisionPeriodSet,
+      exitSurveillancePeriodSet,
+      contextPeriodSet,
+      collector,
+      exitPrewarmBindings,
+    });
+  }
+
+  private async assemblePortfolioAssemblyDefinition(
+    definition: SignalRegistryDefinition,
+    options?: {
+      readonly contextEvaluatorsOverride?: readonly ContextBlackboardEvaluator[];
+    },
+  ): Promise<RealtimePortfolioRuntime> {
+    const { assemblyId, options: assemblyOptions } =
+      definition.executionPlan.portfolioAssembly!;
+    const securityMetadata = await this.hydrateSecurityIdentityMap([
+      definition,
+    ]);
+    const universeCodes = this.resolveDefinitionUniverseCodes(definition);
+    const initialCashLi = yuanToLi(this.seedCapitalYuan);
+
+    const assemblyResult = ExternalFactorPluginLoader.createPortfolioAssembly({
+      assemblyId,
+      ...(assemblyOptions !== undefined ? { options: assemblyOptions } : {}),
+      primitives: PORTFOLIO_ASSEMBLY_PRIMITIVES,
+      runtimeOptions: Object.freeze({
+        initialCashLi,
+        enableSkipTickFastPath: true,
+        batchFastMode: false,
+        securityMetadata,
+        t0SecurityCodes: this.t0SecurityCodes,
+        universeCodes,
+        executionMode: DEFAULT_BROKER_EXECUTION_MODE,
+        slippageRatio: DEFAULT_BROKER_SLIPPAGE_RATIO,
+        lotSize: TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE,
+        feeEnabled: true,
+      }),
+    });
+    if (!assemblyResult) {
+      throw new Error(
+        `External portfolio assembly '${assemblyId}' could not be resolved`,
+      );
+    }
+
+    const rawEngineOptions =
+      assemblyResult.engineOptions as Partial<PortfolioEngineOptions>;
+    const rawStrategies = rawEngineOptions.strategies;
+    if (!Array.isArray(rawStrategies) || rawStrategies.length === 0) {
+      throw new Error(
+        `External portfolio assembly '${assemblyId}' returned empty or invalid engineOptions.strategies`,
+      );
+    }
+    const strategies: readonly RegisteredStrategyConfig[] = rawStrategies;
+
+    const extraCodes = [
+      ...(assemblyResult.externalContextTargets ?? []).map(
+        (t) => t.securityCode,
+      ),
+      ...strategies.flatMap((cfg) => cfg.universeCodes ?? []),
+    ];
+    if (extraCodes.length > 0)
+      await this.hydrateSecurityIdentityMap([], extraCodes);
+
+    const { sources: defSources, realtimeSources: defRealtimeSources } =
+      resolveDefinitionSources(definition);
+    const tradableCodesSet = new Set<SecurityCode>(universeCodes);
+    const decisionPeriodSet = new Set<number>();
+    const exitSurveillancePeriodSet = new Set<number>();
+    const contextPeriodSet = new Set<number>();
+
+    const wrappedStrategies = strategies.map(
+      (cfg): RegisteredStrategyConfig => {
+        for (const code of cfg.universeCodes ?? []) tradableCodesSet.add(code);
+        const decPeriods = cfg.schedule.decisionTicks
+          .map(mapPortfolioTickKindToPeriod)
+          .filter((p): p is number => p !== null);
+        decPeriods.forEach((p) => decisionPeriodSet.add(p));
+        cfg.schedule.exitTicks
+          .map(mapPortfolioTickKindToPeriod)
+          .filter((p): p is number => p !== null)
+          .forEach((p) => exitSurveillancePeriodSet.add(p));
+        this.strategyMetaById.set(cfg.strategyId, {
+          strategyId: cfg.strategyId,
+          definitionId: definition.definitionId,
+          versionId: definition.versionId,
+          period: decPeriods.length
+            ? Math.max(...decPeriods)
+            : (definition.periods.find((p) => SUPPORTED_PERIOD_SET.has(p)) ??
+              DAILY_PERIOD),
+          universeCodes: cfg.universeCodes?.length
+            ? Object.freeze([...cfg.universeCodes])
+            : universeCodes,
+          sources: defSources,
+          realtimeSources: defRealtimeSources,
+          ruleSnapshot: definition.ruleSnapshot,
+        });
+        return cfg.exitPlugins?.length
+          ? {
+              ...cfg,
+              exitPlugins: cfg.exitPlugins.map((p) =>
+                this.wrapExitPluginForSignalCapture(p),
+              ),
+            }
+          : cfg;
+      },
+    );
+
+    if (tradableCodesSet.size === 0) {
+      throw new Error(
+        `External portfolio assembly '${assemblyId}' has empty tradable security universe`,
+      );
+    }
+    (definition.executionPlan.surveillancePeriods ?? [])
+      .filter(
+        (p) => Number.isSafeInteger(p) && p > 0 && SUPPORTED_PERIOD_SET.has(p),
+      )
+      .forEach((p) => exitSurveillancePeriodSet.add(p));
+    if (decisionPeriodSet.size === 0) {
+      definition.periods
+        .filter((p) => SUPPORTED_PERIOD_SET.has(p))
+        .forEach((p) => decisionPeriodSet.add(p));
+      if (decisionPeriodSet.size === 0) decisionPeriodSet.add(DAILY_PERIOD);
+    }
+
+    const contextEvaluators =
+      options?.contextEvaluatorsOverride ??
+      rawEngineOptions.contextEvaluators ??
+      [];
+    for (const rawPeriod of Object.keys(
+      assemblyResult.tradableWindowBudgets ?? {},
+    )) {
+      const p = Number(rawPeriod);
+      if (
+        Number.isSafeInteger(p) &&
+        p > 0 &&
+        SUPPORTED_PERIOD_SET.has(p) &&
+        !decisionPeriodSet.has(p) &&
+        !exitSurveillancePeriodSet.has(p)
+      ) {
+        contextPeriodSet.add(p);
       }
     }
 
-    const externalContextTargets: RealtimeExternalContextTarget[] = [];
-    for (const [targetKey, meta] of externalTargetMeta.entries()) {
-      externalContextTargets.push({
-        securityCode: meta.securityCode,
-        period: meta.period,
-        windowBudget:
-          externalTargetBudgets.get(targetKey) ??
-          DEFAULT_PORTFOLIO_WINDOW_BUDGET,
-      });
+    const collector = createStreamMetaCollector();
+    const allPeriods = new Set<number>([
+      ...decisionPeriodSet,
+      ...exitSurveillancePeriodSet,
+      ...contextPeriodSet,
+    ]);
+    for (const code of tradableCodesSet) {
+      collector.recordSecuritySources(code, defSources);
+      for (const period of allPeriods) {
+        const explicit = assemblyResult.tradableWindowBudgets?.[period];
+        const budget =
+          explicit !== undefined && Number.isFinite(explicit) && explicit >= 1
+            ? explicit
+            : decisionPeriodSet.has(period)
+              ? definition.executionPlan.requiredBarCount
+              : DEFAULT_PORTFOLIO_WINDOW_BUDGET;
+        collector.recordBudget(code, period, budget);
+      }
+    }
+    for (const t of assemblyResult.externalContextTargets ?? []) {
+      const code =
+        typeof t?.securityCode === 'string' ? t.securityCode.trim() : '';
+      if (code && Number.isSafeInteger(t.period) && t.period > 0) {
+        collector.recordExternalTarget(
+          code,
+          t.period,
+          t.windowBudget,
+          defSources,
+        );
+      }
     }
 
-    const contextSecurityCodes = [...externalCodesSet]
-      .filter((code) => !tradableCodesSet.has(code))
-      .sort();
+    return this.finalizeRuntimeAssembly({
+      strategies: wrappedStrategies,
+      engineOptions: {
+        ...rawEngineOptions,
+        ...(!rawEngineOptions.ledger && !rawEngineOptions.ledgerOptions
+          ? {
+              ledgerOptions: {
+                cashPoolMode: LEDGER_CASH_POOL_SHARED,
+                initialCashLi,
+                strategyIds: wrappedStrategies.map((c) => c.strategyId),
+              },
+            }
+          : {}),
+        contextEvaluators,
+      },
+      t0SecurityCodes: [
+        ...new Set([
+          ...this.t0SecurityCodes,
+          ...(assemblyResult.t0SecurityCodes ?? [])
+            .map((c) => c.trim())
+            .filter(Boolean),
+        ]),
+      ],
+      tradableCodesSet,
+      decisionPeriodSet,
+      exitSurveillancePeriodSet,
+      contextPeriodSet,
+      collector,
+      exitPrewarmBindings: (assemblyResult.exitPrewarmBindings ?? [])
+        .filter((b) => typeof b.plugin?.onPrewarmBar === 'function')
+        .map((b) => ({
+          strategyId: b.strategyId,
+          universeCodeSet: new Set<SecurityCode>(b.universeCodes),
+          plugin: b.plugin,
+        })),
+    });
+  }
 
-    const decisionPeriods = [...decisionPeriodSet].sort((a, b) => a - b);
-    const exitSurveillancePeriods = [...exitSurveillancePeriodSet]
-      .filter((period) => !decisionPeriodSet.has(period))
+  private finalizeRuntimeAssembly(params: {
+    readonly strategies: readonly RegisteredStrategyConfig[];
+    readonly engineOptions: Partial<PortfolioEngineOptions>;
+    readonly t0SecurityCodes: readonly SecurityCode[];
+    readonly tradableCodesSet: ReadonlySet<SecurityCode>;
+    readonly decisionPeriodSet: ReadonlySet<number>;
+    readonly exitSurveillancePeriodSet: ReadonlySet<number>;
+    readonly contextPeriodSet: Set<number>;
+    readonly collector: ReturnType<typeof createStreamMetaCollector>;
+    readonly exitPrewarmBindings: readonly ExitPrewarmBinding[];
+  }): RealtimePortfolioRuntime {
+    const tradableSecurityCodes = [...params.tradableCodesSet].sort();
+    const { engineOptions: eo, exitPrewarmBindings, collector } = params;
+    if (
+      eo.contextEvaluators?.length &&
+      !params.decisionPeriodSet.has(DAILY_PERIOD)
+    ) {
+      params.contextPeriodSet.add(DAILY_PERIOD);
+      for (const code of tradableSecurityCodes)
+        collector.recordBudget(
+          code,
+          DAILY_PERIOD,
+          DEFAULT_PORTFOLIO_WINDOW_BUDGET,
+        );
+    }
+    const contextSecurityCodes = collector.resolveContextSecurityCodes(
+      params.tradableCodesSet,
+    );
+    const externalContextTargets = collector.getExternalContextTargets();
+    const decisionPeriods = [...params.decisionPeriodSet].sort((a, b) => a - b);
+    const exitSurveillancePeriods = [...params.exitSurveillancePeriodSet]
+      .filter((p) => !params.decisionPeriodSet.has(p))
       .sort((a, b) => a - b);
-    const contextPeriods = [...contextPeriodSet]
+    const contextPeriods = [...params.contextPeriodSet]
       .filter(
-        (period) =>
-          !decisionPeriodSet.has(period) &&
-          !exitSurveillancePeriodSet.has(period),
+        (p) =>
+          !params.decisionPeriodSet.has(p) &&
+          !params.exitSurveillancePeriodSet.has(p),
       )
       .sort((a, b) => a - b);
 
-    const strategyIds = strategyConfigs.map((cfg) => cfg.strategyId);
-    const lockoutRegistry = new InMemoryRiskLockoutRegistry();
-    this.lockoutRegistry = lockoutRegistry;
-    const arbiter = new PriorityStrategyBudgetArbiter({
-      rules: strategyConfigs.map((cfg, idx) => ({
-        strategyId: cfg.strategyId,
-        priority: strategyConfigs.length - idx,
-        maxBudgetRatio: 1,
-      })),
-    });
-    const rebalancer = new PriorityCappedAllocator({
-      lotSize: TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE,
-      feeEnabled: true,
-      slippageRatio: DEFAULT_BROKER_SLIPPAGE_RATIO,
-    });
-    const broker = new MultiAssetBroker({
-      executionMode: DEFAULT_BROKER_EXECUTION_MODE,
-      slippageRatio: DEFAULT_BROKER_SLIPPAGE_RATIO,
-      lotSize: TRADING_LAYER_DEFAULTS.DEFAULT_LOT_SIZE,
-      feeEnabled: true,
-      securityMetadata,
-    });
-    const t0Opt =
-      this.t0SecurityCodes.length > 0
-        ? { t0SecurityCodes: this.t0SecurityCodes }
-        : {};
-    const ledger = new PortfolioLedger({
-      cashPoolMode: LEDGER_CASH_POOL_SHARED,
-      initialCashLi: yuanToLi(this.seedCapitalYuan),
-      strategyIds,
-      ...t0Opt,
-    });
-
+    this.lockoutRegistry =
+      eo.lockoutRegistry ?? new InMemoryRiskLockoutRegistry();
     this.runtime = new RealtimePortfolioRuntime({
-      strategies: strategyConfigs,
-      ledger,
-      ...t0Opt,
-      contextEvaluators,
-      lockoutRegistry,
-      arbiter,
-      rebalancer,
-      broker,
-      executionMode: DEFAULT_BROKER_EXECUTION_MODE,
+      strategies: params.strategies.map((cfg) =>
+        cfg.rebalancer
+          ? {
+              ...cfg,
+              rebalancer: this.wrapRebalancerForOrderCapture(cfg.rebalancer),
+            }
+          : cfg,
+      ),
+      ...(eo.ledger
+        ? { ledger: eo.ledger }
+        : eo.ledgerOptions
+          ? { ledgerOptions: eo.ledgerOptions }
+          : {}),
+      ...(params.t0SecurityCodes.length
+        ? { t0SecurityCodes: params.t0SecurityCodes }
+        : {}),
+      ...(eo.contextEvaluators?.length
+        ? { contextEvaluators: eo.contextEvaluators }
+        : {}),
+      lockoutRegistry: this.lockoutRegistry,
+      ...(eo.arbiter ? { arbiter: eo.arbiter } : {}),
+      ...(eo.arbiterOptions ? { arbiterOptions: eo.arbiterOptions } : {}),
+      ...(eo.exitStateStore ? { exitStateStore: eo.exitStateStore } : {}),
+      rebalancer: this.wrapRebalancerForOrderCapture(
+        eo.rebalancer ?? new TargetWeightDiffRebalancer(),
+      ),
+      ...(eo.broker
+        ? { broker: eo.broker }
+        : eo.brokerOptions
+          ? { brokerOptions: eo.brokerOptions }
+          : {}),
+      executionMode: eo.executionMode ?? DEFAULT_BROKER_EXECUTION_MODE,
       enableSkipTickFastPath: true,
       batchFastMode: false,
       tradableSecurityCodes,
-      ...(contextSecurityCodes.length > 0 ? { contextSecurityCodes } : {}),
-      ...(externalContextTargets.length > 0 ? { externalContextTargets } : {}),
+      ...(contextSecurityCodes.length ? { contextSecurityCodes } : {}),
+      ...(externalContextTargets.length ? { externalContextTargets } : {}),
       decisionPeriods,
-      ...(exitSurveillancePeriods.length > 0
-        ? { exitSurveillancePeriods }
-        : {}),
-      ...(contextPeriods.length > 0 ? { contextPeriods } : {}),
-      windowBudgetBySecurityAndPeriod: windowBudgetByStream,
-      onPrewarmBar:
-        exitPrewarmBindings.length > 0
-          ? (event) => {
-              for (const binding of exitPrewarmBindings) {
-                if (binding.universeCodeSet.has(event.securityCode)) {
-                  binding.plugin.onPrewarmBar(
-                    binding.strategyId,
-                    event.securityCode,
-                    event.bar,
-                    event.period,
-                  );
-                }
-              }
-            }
-          : undefined,
+      ...(exitSurveillancePeriods.length ? { exitSurveillancePeriods } : {}),
+      ...(contextPeriods.length ? { contextPeriods } : {}),
+      windowBudgetBySecurityAndPeriod: collector.windowBudgetByStream,
+      onPrewarmBar: exitPrewarmBindings.length
+        ? (ev) =>
+            exitPrewarmBindings.forEach((b) => {
+              if (b.universeCodeSet.has(ev.securityCode))
+                b.plugin.onPrewarmBar?.(
+                  b.strategyId,
+                  ev.securityCode,
+                  ev.bar,
+                  ev.period,
+                );
+            })
+        : undefined,
     });
-
     this.hydrationStreamSpecs = Object.freeze(
       this.buildHydrationStreamSpecs(
         tradableSecurityCodes,
@@ -746,14 +954,120 @@ export class RealtimePortfolioHostService
         exitSurveillancePeriods,
         contextPeriods,
         externalContextTargets,
-        windowBudgetByStream,
-        sourcesBySecurity,
-        realtimeSourcesBySecurity,
+        collector.windowBudgetByStream,
+        collector.sourcesBySecurity,
+        collector.realtimeSourcesBySecurity,
       ),
     );
-
     this.syncHealthState();
     return this.runtime;
+  }
+
+  private wrapRebalancerForOrderCapture(
+    rebalancer: PortfolioRebalancer,
+  ): PortfolioRebalancer {
+    return new Proxy(rebalancer, {
+      get: (target, prop, receiver) => {
+        if (prop === 'planSellOrders') {
+          return (input: PlanSellOrdersInput): readonly OrderRequest[] => {
+            const orders = target.planSellOrders(input);
+            const cap = this.stepCapture;
+            if (cap) {
+              const ms = input.slice.effectiveTime.getTime();
+              for (const [code, bar] of input.slice.barsBySecurity) {
+                if (Number.isFinite(bar.close) && bar.close > 0)
+                  cap.barCloseByKey.set(`${ms}:${code}`, bar.close);
+              }
+              if (
+                input.finalIntents.some((i) => i.effectiveTime.getTime() === ms)
+              ) {
+                cap.sellPlans.push({
+                  effectiveMs: ms,
+                  rebalancer: target,
+                  input,
+                  sellOrders: orders,
+                });
+              }
+            }
+            return orders;
+          };
+        }
+        if (prop === 'planBuyOrders') {
+          return (
+            input: Parameters<PortfolioRebalancer['planBuyOrders']>[0],
+          ): readonly OrderRequest[] => {
+            const orders = target.planBuyOrders(input);
+            const cap = this.stepCapture;
+            if (
+              cap &&
+              input.finalIntents.some(
+                (i) =>
+                  i.effectiveTime.getTime() ===
+                  input.slice.effectiveTime.getTime(),
+              )
+            ) {
+              const ms = input.slice.effectiveTime.getTime();
+              for (const o of orders)
+                cap.directPlannedBuyKeys.add(
+                  `${ms}:${o.strategyId}:${o.securityCode}`,
+                );
+            }
+            return orders;
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  }
+
+  private wrapExitPluginForSignalCapture(
+    plugin: PositionExitPlugin,
+  ): PositionExitPlugin {
+    const capture = (
+      input: PositionExitEvaluationInput,
+      res: PositionExitEvaluationResult | undefined,
+    ): void => {
+      const cap = this.stepCapture;
+      if (!cap || !res?.overrideIntent) return;
+      const bar = input.slice.barsBySecurity.get(input.position.securityCode);
+      const intent = res.overrideIntent;
+      const exitKind = intent.reason ?? FALLBACK_RISK_EXIT_KIND;
+      cap.exitSignals.push({
+        strategyId: intent.strategyId,
+        securityCode: intent.securityCode,
+        signalTime: bar?.timestamp ?? input.slice.effectiveTime,
+        effectiveTime: input.slice.effectiveTime,
+        triggerPrice:
+          bar && Number.isFinite(bar.close) && bar.close > 0 ? bar.close : 0,
+        originPluginId: intent.originPluginId ?? plugin.id,
+        ruleId: `${plugin.id}:${exitKind}`,
+        exitKind,
+        reason: intent.reason ?? FALLBACK_RISK_EXIT_REASON,
+        badgeText: `防守出场·${exitKind}`,
+      });
+    };
+    return {
+      id: plugin.id,
+      evaluateExit: (input) => {
+        const res = plugin.evaluateExit(input) as
+          | PositionExitEvaluationResult
+          | PromiseLike<PositionExitEvaluationResult>;
+        if (
+          res &&
+          typeof res === 'object' &&
+          'then' in res &&
+          typeof res.then === 'function'
+        ) {
+          return res.then((resolved) => {
+            capture(input, resolved);
+            return resolved;
+          }) as unknown as PositionExitEvaluationResult;
+        }
+        capture(input, res as PositionExitEvaluationResult | undefined);
+        return res as PositionExitEvaluationResult;
+      },
+    };
   }
 
   /**
@@ -776,8 +1090,8 @@ export class RealtimePortfolioHostService
       return null;
     }
 
-    const prevCapturing = this.capturingStepEvents;
-    this.capturingStepEvents = false;
+    const prevCapture = this.stepCapture;
+    this.stepCapture = null;
     try {
       const summary = await this.runtime.hydrate(input);
       this.priorDeferredSellKeys = new Set(
@@ -802,7 +1116,7 @@ export class RealtimePortfolioHostService
       this.syncHealthState();
       return summary;
     } finally {
-      this.capturingStepEvents = prevCapturing;
+      this.stepCapture = prevCapture;
     }
   }
 
@@ -877,24 +1191,15 @@ export class RealtimePortfolioHostService
     };
 
     const prevStats = this.runtime.getRuntimeStats();
-    this.stepAlphaSignals = [];
-    this.stepExitSignals = [];
-    this.capturingStepEvents = true;
-
+    const captured = createStepCaptureState();
+    this.stepCapture = captured;
     let ingestResult: Awaited<
       ReturnType<RealtimePortfolioRuntime['ingestMinuteBar']>
     >;
-    let capturedAlphas: readonly DecisionFlowCapturedSignal[];
-    let capturedExits: readonly PortfolioExitSignalEvent[];
-
     try {
       ingestResult = await this.runtime.ingestMinuteBar(minuteEvent);
-      capturedAlphas = Object.freeze([...this.stepAlphaSignals]);
-      capturedExits = Object.freeze([...this.stepExitSignals]);
     } finally {
-      this.capturingStepEvents = false;
-      this.stepAlphaSignals = [];
-      this.stepExitSignals = [];
+      this.stepCapture = null;
     }
 
     const afterStats = this.runtime.getRuntimeStats();
@@ -907,8 +1212,7 @@ export class RealtimePortfolioHostService
       this.mode === PORTFOLIO_MODE_ON
         ? this.mapStepsToCandidates(
             ingestResult.steps,
-            capturedAlphas,
-            capturedExits,
+            captured,
             input.trigger.source,
           )
         : Object.freeze([]);
@@ -925,8 +1229,8 @@ export class RealtimePortfolioHostService
       }),
       ingestStatus: ingestResult.status,
       steps: ingestResult.steps,
-      alphaSignals: capturedAlphas,
-      exitSignals: capturedExits,
+      alphaSignals: captured.alphaSignals,
+      exitSignals: captured.exitSignals,
       fills,
       rejections,
       candidates,
@@ -935,8 +1239,8 @@ export class RealtimePortfolioHostService
     if (this.mode === PORTFOLIO_MODE_SHADOW) {
       if (
         ingestResult.steps.length > 0 ||
-        capturedAlphas.length > 0 ||
-        capturedExits.length > 0
+        captured.alphaSignals.length > 0 ||
+        captured.exitSignals.length > 0
       ) {
         this.logPortfolioStepAudit(AUDIT_LOG_CODE_SHADOW_STEP, output);
       }
@@ -974,24 +1278,15 @@ export class RealtimePortfolioHostService
         return null;
       }
 
-      this.stepAlphaSignals = [];
-      this.stepExitSignals = [];
-      this.capturingStepEvents = true;
-
+      const captured = createStepCaptureState();
+      this.stepCapture = captured;
       let flushResult: Awaited<
         ReturnType<RealtimePortfolioRuntime['flushUpTo']>
       >;
-      let capturedAlphas: readonly DecisionFlowCapturedSignal[];
-      let capturedExits: readonly PortfolioExitSignalEvent[];
-
       try {
         flushResult = await this.runtime.flushUpTo(targetEffectiveMs);
-        capturedAlphas = Object.freeze([...this.stepAlphaSignals]);
-        capturedExits = Object.freeze([...this.stepExitSignals]);
       } finally {
-        this.capturingStepEvents = false;
-        this.stepAlphaSignals = [];
-        this.stepExitSignals = [];
+        this.stepCapture = null;
       }
 
       const afterStats = this.runtime.getRuntimeStats();
@@ -1011,12 +1306,7 @@ export class RealtimePortfolioHostService
       const rejections = collectStepRejections(flushResult.steps);
       const candidates =
         this.mode === PORTFOLIO_MODE_ON
-          ? this.mapStepsToCandidates(
-              flushResult.steps,
-              capturedAlphas,
-              capturedExits,
-              undefined,
-            )
+          ? this.mapStepsToCandidates(flushResult.steps, captured, undefined)
           : Object.freeze([]);
 
       const output: RealtimePortfolioFlushOutput = Object.freeze({
@@ -1024,8 +1314,8 @@ export class RealtimePortfolioHostService
         targetEffectiveMs,
         flushedBucketCount: flushResult.flushedBucketCount,
         steps: flushResult.steps,
-        alphaSignals: capturedAlphas,
-        exitSignals: capturedExits,
+        alphaSignals: captured.alphaSignals,
+        exitSignals: captured.exitSignals,
         fills,
         rejections,
         candidates,
@@ -1041,7 +1331,7 @@ export class RealtimePortfolioHostService
           intentCount: countStepIntents(flushResult.steps),
           fillCount: fills.length,
           rejectionCount: rejections.length,
-          exitEventCount: capturedExits.length,
+          exitEventCount: captured.exitSignals.length,
         },
         'forced cross-section flushUpTo executed after grace timeout',
       );
@@ -1189,27 +1479,31 @@ export class RealtimePortfolioHostService
 
   private async hydrateSecurityIdentityMap(
     definitions: readonly SignalRegistryDefinition[],
+    extraCodes: readonly SecurityCode[] = [],
   ): Promise<Record<SecurityCode, BrokerSecurityMetadata>> {
     const metadata: Record<SecurityCode, BrokerSecurityMetadata> = {};
     const allIds = new Set<number>();
     const allNormalizedCodes = new Set<string>();
 
     for (const def of definitions) {
-      for (const id of def.securityIds) {
-        allIds.add(id);
-      }
+      for (const id of def.securityIds) allIds.add(id);
       for (const code of def.targetUniverse) {
         allNormalizedCodes.add(normalizeSecurityCode(code));
       }
       for (const plan of collectDefinitionPlans(def)) {
         for (const req of plan.externalContextRequirements ?? []) {
-          if (req.securityId !== undefined) {
-            allIds.add(req.securityId);
-          }
+          if (req.securityId !== undefined) allIds.add(req.securityId);
           if (req.securityCode) {
             allNormalizedCodes.add(normalizeSecurityCode(req.securityCode));
           }
         }
+      }
+    }
+    for (const raw of extraCodes) {
+      const code = raw?.trim();
+      if (code && this.identityMap.findId(code) === undefined) {
+        allNormalizedCodes.add(code);
+        allNormalizedCodes.add(normalizeSecurityCode(code));
       }
     }
 
@@ -1267,6 +1561,21 @@ export class RealtimePortfolioHostService
             this.identityMap.register(reqId, req.securityCode);
           }
         }
+      }
+    }
+    for (const raw of extraCodes) {
+      const code = raw?.trim();
+      if (!code) continue;
+      const id =
+        this.identityMap.findId(code) ??
+        this.marketDataAdapter?.getIdentityMap().findId(code) ??
+        this.identityMap.findId(normalizeSecurityCode(code)) ??
+        this.marketDataAdapter
+          ?.getIdentityMap()
+          .findId(normalizeSecurityCode(code));
+      if (id !== undefined) {
+        this.identityMap.register(id, code);
+        this.marketDataAdapter?.getIdentityMap().register(id, code);
       }
     }
 
@@ -1413,14 +1722,73 @@ export class RealtimePortfolioHostService
     );
   }
 
+  private resolvePlannedWeightOrderSidesForStep(
+    step: PortfolioStepResult,
+    captured: StepCaptureState,
+  ): ReadonlyMap<string, PortfolioAlertSide> {
+    const ms = step.effectiveTime.getTime();
+    const sideByKey = new Map<string, PortfolioAlertSide>();
+    const addSide = (
+      o: Pick<OrderRequest, 'strategyId' | 'securityCode'>,
+      side: PortfolioAlertSide,
+    ) => {
+      const k = `${o.strategyId}:${o.securityCode}`;
+      if (side === PORTFOLIO_ALERT_SIDE_SELL || !sideByKey.has(k))
+        sideByKey.set(k, side);
+    };
+    const stepCaptures = captured.sellPlans.filter((c) => c.effectiveMs === ms);
+    const allSells = stepCaptures.flatMap((c) => c.sellOrders);
+    allSells.forEach((o) => addSide(o, PORTFOLIO_ALERT_SIDE_SELL));
+
+    const prefix = `${ms}:`;
+    for (const fullKey of captured.directPlannedBuyKeys) {
+      if (fullKey.startsWith(prefix)) {
+        const pairKey = fullKey.slice(prefix.length);
+        if (!sideByKey.has(pairKey))
+          sideByKey.set(pairKey, PORTFOLIO_ALERT_SIDE_BUY);
+      }
+    }
+
+    if (
+      this.runtime?.executionMode === 'next_bar_open' &&
+      stepCaptures.length > 0
+    ) {
+      const previewLedger = buildPreviewLedgerAfterSells(
+        stepCaptures[0].input.ledger,
+        stepCaptures[0].input.slice,
+        allSells,
+      );
+      for (const c of stepCaptures) {
+        const hasPendingBuyWeight = c.input.finalIntents.some(
+          (i) =>
+            i.mode === 'WEIGHT' &&
+            i.source !== INTENT_SOURCE_RISK_EXIT &&
+            !i.urgentRiskCut &&
+            i.effectiveTime.getTime() === ms &&
+            !sideByKey.has(`${i.strategyId}:${i.securityCode}`),
+        );
+        if (!hasPendingBuyWeight) continue;
+        c.rebalancer
+          .planBuyOrders({
+            slice: c.input.slice,
+            finalIntents: c.input.finalIntents,
+            ledgerAfterSells: previewLedger,
+          })
+          .forEach((o) => addSide(o, PORTFOLIO_ALERT_SIDE_BUY));
+      }
+    } else if (this.runtime?.executionMode === 'same_bar_close') {
+      step.sellOrders.forEach((o) => addSide(o, PORTFOLIO_ALERT_SIDE_SELL));
+      step.buyOrders.forEach((o) => addSide(o, PORTFOLIO_ALERT_SIDE_BUY));
+    }
+    return sideByKey;
+  }
+
   private mapStepsToCandidates(
     steps: readonly PortfolioStepResult[],
-    alphaSignals: readonly DecisionFlowCapturedSignal[],
-    exitSignals: readonly PortfolioExitSignalEvent[],
+    captured: StepCaptureState,
     triggerSource: StrategyRealtimeSource | undefined,
   ): readonly ShadowStrategyCandidate[] {
     const candidates: ShadowStrategyCandidate[] = [];
-
     for (const step of steps) {
       const ordinalByTuple = new Map<string, number>();
       const nextOrdinal = (tupleKey: string): number => {
@@ -1428,46 +1796,43 @@ export class RealtimePortfolioHostService
         ordinalByTuple.set(tupleKey, current + 1);
         return current;
       };
-
-      // 1. 先映射本步实际撮合成交（next_bar_open / 停牌或跌停顺延复牌成交）
       for (const fill of step.fills) {
-        const candidate = this.mapFillToCandidate(
+        const c = this.mapFillToCandidate(
           step,
           fill,
           triggerSource,
           nextOrdinal,
         );
-        if (candidate !== null) {
-          candidates.push(candidate);
-        }
+        if (c !== null) candidates.push(c);
       }
-
-      // 2. 再映射本步终态意图（风控止损出场 RISK_EXIT / 常规买卖意图 BUY_INTENT & SELL_INTENT）
+      const hasWeight = step.finalIntents.some(
+        (i) =>
+          i.mode === 'WEIGHT' &&
+          i.source !== INTENT_SOURCE_RISK_EXIT &&
+          !i.urgentRiskCut,
+      );
+      const plannedSides = hasWeight
+        ? this.resolvePlannedWeightOrderSidesForStep(step, captured)
+        : undefined;
       for (const intent of step.finalIntents) {
-        const candidate = this.mapIntentToCandidate(
+        const c = this.mapIntentToCandidate(
           step,
           intent,
-          alphaSignals,
-          exitSignals,
+          captured.alphaSignals,
+          captured.exitSignals,
+          captured.barCloseByKey,
+          plannedSides,
           triggerSource,
           nextOrdinal,
         );
-        if (candidate !== null) {
-          candidates.push(candidate);
-        }
+        if (c !== null) candidates.push(c);
       }
-
-      // 3. 同步本步结束后的顺延卖单集合，供后续步进识别 deferred 复牌/开板成交
       this.priorDeferredSellKeys = new Set(
-        step.deferredSells.map((deferred) =>
-          buildDeferredSellKey(
-            deferred.order.strategyId,
-            deferred.order.securityCode,
-          ),
+        step.deferredSells.map((d) =>
+          buildDeferredSellKey(d.order.strategyId, d.order.securityCode),
         ),
       );
     }
-
     return Object.freeze(candidates);
   }
 
@@ -1616,6 +1981,8 @@ export class RealtimePortfolioHostService
     intent: TargetIntent,
     alphaSignals: readonly DecisionFlowCapturedSignal[],
     exitSignals: readonly PortfolioExitSignalEvent[],
+    barCloseByKey: ReadonlyMap<string, number>,
+    plannedWeightSideByKey: ReadonlyMap<string, PortfolioAlertSide> | undefined,
     triggerSource: StrategyRealtimeSource | undefined,
     nextOrdinal: (tupleKey: string) => number,
   ): ShadowStrategyCandidate | null {
@@ -1645,12 +2012,23 @@ export class RealtimePortfolioHostService
     const isRiskExit =
       intent.source === INTENT_SOURCE_RISK_EXIT ||
       intent.urgentRiskCut === true;
-    const isSellIntent =
-      !isRiskExit &&
-      ((intent.targetWeight !== undefined && intent.targetWeight <= 0) ||
-        (intent.scaleCurrentPosition !== undefined &&
-          intent.scaleCurrentPosition < 1) ||
-        matchedAlpha?.signalKind === SIGNAL_KIND_EXIT);
+    let isSellIntent: boolean;
+    if (!isRiskExit && intent.mode === 'WEIGHT') {
+      const plannedSide = plannedWeightSideByKey?.get(
+        `${intent.strategyId}:${intent.securityCode}`,
+      );
+      if (plannedSide === undefined) {
+        return null;
+      }
+      isSellIntent = plannedSide === PORTFOLIO_ALERT_SIDE_SELL;
+    } else {
+      isSellIntent =
+        !isRiskExit &&
+        ((intent.targetWeight !== undefined && intent.targetWeight <= 0) ||
+          (intent.scaleCurrentPosition !== undefined &&
+            intent.scaleCurrentPosition < 1) ||
+          matchedAlpha?.signalKind === SIGNAL_KIND_EXIT);
+    }
     const isExit = isRiskExit || isSellIntent;
 
     const eventCategory: PortfolioAlertEventCategory = isRiskExit
@@ -1670,12 +2048,25 @@ export class RealtimePortfolioHostService
       matchedAlpha?.signalTime ??
       matchedExit?.signalTime ??
       resolveCanonicalSignalTime(period, step.effectiveTime, step.tradingDay);
+    const fallbackLastPriceLi = step.ledgerSnapshot.physicalPositions.get(
+      intent.securityCode,
+    )?.lastPriceLi;
     const triggerPrice =
-      matchedAlpha?.triggerPrice ??
-      matchedExit?.triggerPrice ??
-      (intent.entryAnchors?.signalAnchorPriceLi !== undefined
+      (matchedAlpha?.triggerPrice && matchedAlpha.triggerPrice > 0
+        ? matchedAlpha.triggerPrice
+        : undefined) ??
+      (matchedExit?.triggerPrice && matchedExit.triggerPrice > 0
+        ? matchedExit.triggerPrice
+        : undefined) ??
+      (intent.entryAnchors?.signalAnchorPriceLi !== undefined &&
+      intent.entryAnchors.signalAnchorPriceLi > 0n
         ? liToYuan(intent.entryAnchors.signalAnchorPriceLi)
-        : 0);
+        : undefined) ??
+      (fallbackLastPriceLi !== undefined && fallbackLastPriceLi > 0n
+        ? liToYuan(fallbackLastPriceLi)
+        : undefined) ??
+      barCloseByKey.get(`${stepEffectiveMs}:${intent.securityCode}`) ??
+      0;
     const signalKind = isExit
       ? SIGNAL_KIND_EXIT
       : (matchedAlpha?.signalKind ?? SIGNAL_KIND_ENTRY);
@@ -1898,6 +2289,173 @@ export class RealtimePortfolioHostService
   }
 }
 
+function createStepCaptureState(): StepCaptureState {
+  return {
+    alphaSignals: [],
+    exitSignals: [],
+    barCloseByKey: new Map(),
+    sellPlans: [],
+    directPlannedBuyKeys: new Set(),
+  };
+}
+
+function resolveDefinitionSources(definition: SignalRegistryDefinition) {
+  const sources = definition.sources.map(
+    (s) => String(s) as StrategyMarketSource,
+  );
+  const rt = sources.filter(
+    (s): s is StrategyRealtimeSource =>
+      s === REALTIME_SOURCE_TDX || s === REALTIME_SOURCE_QMT,
+  );
+  return {
+    sources,
+    realtimeSources: rt.length > 0 ? rt : [DEFAULT_REALTIME_SOURCE],
+  };
+}
+
+function createStreamMetaCollector() {
+  const windowBudgetByStream = new Map<string, number>();
+  const sourcesBySecurity = new Map<SecurityCode, Set<StrategyMarketSource>>();
+  const realtimeSourcesBySecurity = new Map<
+    SecurityCode,
+    Set<StrategyRealtimeSource>
+  >();
+  const externalCodes = new Set<SecurityCode>();
+  const externalTargets = new Map<string, RealtimeExternalContextTarget>();
+  const recordBudget = (
+    code: SecurityCode,
+    period: number,
+    budget: number,
+  ): void => {
+    const key = seriesLookupKey(code, period);
+    const norm = Math.max(DEFAULT_PORTFOLIO_WINDOW_BUDGET, Math.trunc(budget));
+    if (norm > (windowBudgetByStream.get(key) ?? 0))
+      windowBudgetByStream.set(key, norm);
+  };
+  const recordSecuritySources = (
+    code: SecurityCode,
+    sources: readonly StrategyMarketSource[],
+  ): void => {
+    const allSet =
+      sourcesBySecurity.get(code) ?? new Set<StrategyMarketSource>();
+    const rtSet =
+      realtimeSourcesBySecurity.get(code) ?? new Set<StrategyRealtimeSource>();
+    sourcesBySecurity.set(code, allSet);
+    realtimeSourcesBySecurity.set(code, rtSet);
+    for (const src of sources) {
+      allSet.add(src);
+      if (src === REALTIME_SOURCE_TDX || src === REALTIME_SOURCE_QMT)
+        rtSet.add(src);
+    }
+  };
+  return {
+    windowBudgetByStream,
+    sourcesBySecurity,
+    realtimeSourcesBySecurity,
+    recordBudget,
+    recordSecuritySources,
+    recordExternalTarget(
+      code: SecurityCode,
+      period: number,
+      minBars: number,
+      sources: readonly StrategyMarketSource[],
+    ): void {
+      externalCodes.add(code);
+      recordSecuritySources(code, sources);
+      const budget = Math.max(
+        DEFAULT_PORTFOLIO_WINDOW_BUDGET,
+        Number.isFinite(minBars) && minBars >= 1
+          ? Math.trunc(minBars)
+          : DEFAULT_PORTFOLIO_WINDOW_BUDGET,
+      );
+      recordBudget(code, period, budget);
+      const key = seriesLookupKey(code, period);
+      if ((externalTargets.get(key)?.windowBudget ?? 0) < budget)
+        externalTargets.set(key, {
+          securityCode: code,
+          period,
+          windowBudget: budget,
+        });
+    },
+    getExternalContextTargets: (): RealtimeExternalContextTarget[] => [
+      ...externalTargets.values(),
+    ],
+    resolveContextSecurityCodes: (
+      tradable: ReadonlySet<SecurityCode>,
+    ): SecurityCode[] =>
+      [...externalCodes].filter((c) => !tradable.has(c)).sort(),
+  };
+}
+
+function buildPreviewLedgerAfterSells(
+  base: PortfolioLedgerSnapshot,
+  slice: PlanSellOrdersInput['slice'],
+  sellOrders: readonly OrderRequest[],
+): PortfolioLedgerSnapshot {
+  if (sellOrders.length === 0) return base;
+  const availableCashByStrategyLi = new Map(base.availableCashByStrategyLi);
+  const logicalPositions = new Map(base.logicalPositions);
+  const physicalPositions = new Map(base.physicalPositions);
+  let totalPhysicalCashLi = base.totalPhysicalCashLi;
+
+  for (const o of sellOrders) {
+    const shares = Math.max(
+      0,
+      Math.trunc(
+        o.sizing.kind === 'EXACT_SHARES'
+          ? o.sizing.shares
+          : o.sizing.requestedQuantity,
+      ),
+    );
+    if (shares <= 0) continue;
+    const bar = slice.barsBySecurity.get(o.securityCode);
+    const phys = physicalPositions.get(o.securityCode);
+    const markLi =
+      bar && Number.isFinite(bar.close) && bar.close > 0
+        ? yuanToLi(bar.close)
+        : (phys?.lastPriceLi ?? 0n);
+    const proceedsLi = markLi * BigInt(shares);
+    totalPhysicalCashLi += proceedsLi;
+    const cashKey = availableCashByStrategyLi.has(o.strategyId)
+      ? o.strategyId
+      : availableCashByStrategyLi.has(SHARED_CASH_POOL_KEY)
+        ? SHARED_CASH_POOL_KEY
+        : null;
+    if (cashKey !== null)
+      availableCashByStrategyLi.set(
+        cashKey,
+        availableCashByStrategyLi.get(cashKey)! + proceedsLi,
+      );
+    const lk = encodeStrategySecurityKey({
+      strategyId: o.strategyId,
+      securityCode: o.securityCode,
+    });
+    const logical = logicalPositions.get(lk);
+    if (logical) {
+      const rem = Math.max(0, logical.shares - shares);
+      logicalPositions.set(lk, {
+        ...logical,
+        shares: rem,
+        lifecycleState: rem > 0 ? logical.lifecycleState : 'CLOSED',
+      });
+    }
+    if (phys) {
+      physicalPositions.set(o.securityCode, {
+        ...phys,
+        totalShares: Math.max(0, phys.totalShares - shares),
+        sellableShares: Math.max(0, phys.sellableShares - shares),
+      });
+    }
+  }
+  return {
+    effectiveTime: base.effectiveTime,
+    totalPhysicalCashLi,
+    availableCashByStrategyLi,
+    logicalPositions,
+    physicalPositions,
+  };
+}
+
 export function buildPortfolioStrategyId(
   definitionId: number,
   versionId: number,
@@ -1968,6 +2526,19 @@ function mapPeriodToPortfolioTickKind(period: number): EngineTickKind {
     case THIRTY_MIN_PERIOD:
     default:
       return TICK_KIND_BAR_CLOSE_30M;
+  }
+}
+
+function mapPortfolioTickKindToPeriod(tickKind: EngineTickKind): number | null {
+  switch (tickKind) {
+    case TICK_KIND_MARKET_CLOSE_1500:
+      return DAILY_PERIOD;
+    case TICK_KIND_BAR_CLOSE_5M:
+      return FIVE_MIN_PERIOD;
+    case TICK_KIND_BAR_CLOSE_30M:
+      return THIRTY_MIN_PERIOD;
+    default:
+      return null;
   }
 }
 

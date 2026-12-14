@@ -26,6 +26,11 @@ export interface StoredDefinitionCompileInput {
   readonly evaluationPeriod?: number;
 }
 
+export interface CompiledPortfolioAssemblySpec {
+  readonly assemblyId: string;
+  readonly options?: Readonly<Record<string, unknown>>;
+}
+
 export interface CompiledStoredDefinition {
   /** 统一决策流树（运行时唯一求值形态） */
   readonly flow: DecisionFlowNode;
@@ -41,6 +46,8 @@ export interface CompiledStoredDefinition {
   readonly sourceKind: StoredDefinitionSourceKind;
   /** 快照：rule_dsl 为归一化规则，其余为原 rule */
   readonly ruleSnapshot: Readonly<Record<string, unknown>>;
+  /** 外部通用组合装配声明（仅当 decision_flow 规则声明 portfolioAssemblyId 时存在） */
+  readonly portfolioAssembly?: CompiledPortfolioAssemblySpec;
 }
 
 export type StoredDefinitionCompileErrorCode =
@@ -61,6 +68,13 @@ export class StoredDefinitionCompileError extends Error {
 const CHAN_BSP_UNITS = new Set(['bi', 'duan']);
 const CHAN_BSP_DIRECTIONS = new Set(['buy', 'sell', 'both']);
 const DECISION_FLOW_DEFAULT_REQUIRED_BAR_COUNT = 50;
+const PORTFOLIO_ASSEMBLY_ID_MAX_LENGTH = 128;
+const PORTFOLIO_ASSEMBLY_MANAGED_FLOW: DecisionFlowNode = Object.freeze({
+  id: 'portfolio_assembly_managed',
+  type: 'TERMINAL',
+  action: 'ABORT',
+  reason: 'Managed by external portfolio assembly',
+});
 const ERROR_CODE_FLOW_INVALID: StoredDefinitionCompileErrorCode =
   'DECISION_FLOW_RULE_INVALID';
 const NODE_TYPE_GUARD = 'GUARD';
@@ -88,6 +102,13 @@ export function compileStoredDefinitionVersion(
 ): CompiledStoredDefinition {
   switch (input.kind) {
     case 'decision_flow': {
+      if (
+        input.rule &&
+        typeof input.rule === 'object' &&
+        'portfolioAssemblyId' in input.rule
+      ) {
+        return compilePortfolioAssemblyDecisionFlow(input.rule);
+      }
       // 创建链路（strategy-definition.service）以 { rootNode, requiredBarCount }
       // 包装存储；裸树形状（rule 即节点）兼容直存。
       const payload = input.rule as {
@@ -212,6 +233,74 @@ export function compileStoredDefinitionVersion(
 }
 
 const DEFAULT_REQUIRED_BAR_COUNT = 60;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function compilePortfolioAssemblyDecisionFlow(
+  rule: Record<string, unknown>,
+): CompiledStoredDefinition {
+  const rawAssemblyId = rule.portfolioAssemblyId;
+  if (
+    typeof rawAssemblyId !== 'string' ||
+    rawAssemblyId.length === 0 ||
+    rawAssemblyId.trim() !== rawAssemblyId ||
+    rawAssemblyId.length > PORTFOLIO_ASSEMBLY_ID_MAX_LENGTH
+  ) {
+    throw new StoredDefinitionCompileError(
+      ERROR_CODE_FLOW_INVALID,
+      `decision flow portfolioAssemblyId must be a trimmed non-empty string with length <= ${PORTFOLIO_ASSEMBLY_ID_MAX_LENGTH}`,
+    );
+  }
+
+  let normalizedOptions: Readonly<Record<string, unknown>> | undefined;
+  if (rule.options !== undefined) {
+    if (!isPlainRecord(rule.options)) {
+      throw new StoredDefinitionCompileError(
+        ERROR_CODE_FLOW_INVALID,
+        'decision flow portfolioAssembly options must be a plain object',
+      );
+    }
+    normalizedOptions = rule.options;
+  }
+
+  const rawSurveillance = rule.surveillancePeriods;
+  const surveillancePeriods: readonly number[] =
+    Array.isArray(rawSurveillance) &&
+    rawSurveillance.every(
+      (period): period is number =>
+        typeof period === 'number' &&
+        Number.isSafeInteger(period) &&
+        period > 0,
+    )
+      ? Object.freeze([...new Set(rawSurveillance)].sort((a, b) => a - b))
+      : Object.freeze([]);
+
+  const portfolioAssembly: CompiledPortfolioAssemblySpec = Object.freeze({
+    assemblyId: rawAssemblyId,
+    ...(normalizedOptions !== undefined ? { options: normalizedOptions } : {}),
+  });
+
+  return {
+    flow: PORTFOLIO_ASSEMBLY_MANAGED_FLOW,
+    requiredBarCount:
+      typeof rule.requiredBarCount === 'number'
+        ? rule.requiredBarCount
+        : DECISION_FLOW_DEFAULT_REQUIRED_BAR_COUNT,
+    contextRequirements: Object.freeze({}),
+    contextWindowBudgets: Object.freeze({}),
+    externalContextRequirements: Object.freeze([]),
+    surveillancePeriods,
+    sourceKind: 'decision_flow',
+    ruleSnapshot: rule,
+    portfolioAssembly,
+  };
+}
 
 function validateChanBspRule(
   rule: Record<string, unknown>,

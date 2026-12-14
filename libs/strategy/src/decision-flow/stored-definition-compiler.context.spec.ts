@@ -574,3 +574,93 @@ describe('stored definition compiler — fail-closed retired fields & node types
     expect(badErr.code).toBe('DECISION_FLOW_RULE_INVALID');
   });
 });
+
+describe('stored definition compiler — portfolioAssemblyId protocol', () => {
+  afterEach(() => {
+    factorPluginRegistry.clear();
+  });
+
+  function captureCompileError(
+    fn: () => unknown,
+  ): StoredDefinitionCompileError {
+    try {
+      fn();
+    } catch (error) {
+      expect(error).toBeInstanceOf(StoredDefinitionCompileError);
+      return error as StoredDefinitionCompileError;
+    }
+    throw new Error('expected StoredDefinitionCompileError to be thrown');
+  }
+
+  it('compiles a valid decision_flow rule with portfolioAssemblyId and optional fields', () => {
+    const rawRule = {
+      portfolioAssemblyId: 'synthetic.multi_leg.v1',
+      options: { maxLegs: 2, riskBudget: 0.5 },
+      requiredBarCount: 150,
+      surveillancePeriods: [15, 5, 5],
+    };
+    const compiled = compileStoredDefinitionVersion({
+      kind: 'decision_flow',
+      rule: rawRule,
+    });
+
+    expect(compiled.portfolioAssembly).toEqual({
+      assemblyId: 'synthetic.multi_leg.v1',
+      options: { maxLegs: 2, riskBudget: 0.5 },
+    });
+    expect(Object.isFrozen(compiled.portfolioAssembly)).toBe(true);
+    expect(compiled.flow).toEqual({
+      id: 'portfolio_assembly_managed',
+      type: 'TERMINAL',
+      action: 'ABORT',
+      reason: 'Managed by external portfolio assembly',
+    });
+    expect(compiled.requiredBarCount).toBe(150);
+    expect(compiled.surveillancePeriods).toEqual([5, 15]);
+    expect(compiled.contextRequirements).toEqual({});
+    expect(compiled.externalContextRequirements).toEqual([]);
+    expect(compiled.sourceKind).toBe('decision_flow');
+    expect(compiled.ruleSnapshot).toBe(rawRule);
+
+    const minimal = compileStoredDefinitionVersion({
+      kind: 'decision_flow',
+      rule: { portfolioAssemblyId: 'synthetic.minimal' },
+    });
+    expect(minimal.portfolioAssembly).toEqual({
+      assemblyId: 'synthetic.minimal',
+    });
+    expect(minimal.requiredBarCount).toBe(50);
+    expect(minimal.surveillancePeriods).toEqual([]);
+  });
+
+  it('rejects invalid portfolioAssemblyId or invalid options with DECISION_FLOW_RULE_INVALID', () => {
+    const invalidRules: Record<string, unknown>[] = [
+      { portfolioAssemblyId: '' },
+      { portfolioAssemblyId: '   ' },
+      { portfolioAssemblyId: ' leading_space' },
+      { portfolioAssemblyId: 'trailing_space ' },
+      { portfolioAssemblyId: 123 },
+      { portfolioAssemblyId: 'a'.repeat(129) },
+      { portfolioAssemblyId: 'valid.id', options: null },
+      { portfolioAssemblyId: 'valid.id', options: ['not', 'an', 'object'] },
+      { portfolioAssemblyId: 'valid.id', options: 'string_options' },
+    ];
+    for (const rule of invalidRules) {
+      const err = captureCompileError(() =>
+        compileStoredDefinitionVersion({ kind: 'decision_flow', rule }),
+      );
+      expect(err.code).toBe('DECISION_FLOW_RULE_INVALID');
+    }
+  });
+
+  it('keeps regular decision_flow rules unchanged without portfolioAssembly', () => {
+    factorPluginRegistry.register(pluginWith('plugin.regular', { 5: 30 }));
+    const compiled = compileStoredDefinitionVersion({
+      kind: 'decision_flow',
+      rule: guardNode('plugin.regular') as unknown as Record<string, unknown>,
+    });
+    expect(compiled.portfolioAssembly).toBeUndefined();
+    expect(compiled.flow.type).toBe('GUARD');
+    expect(compiled.contextRequirements).toEqual({ 5: 30 });
+  });
+});

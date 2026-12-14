@@ -4018,4 +4018,189 @@ describe('RealtimePortfolioRuntime', () => {
     expect(fills.filter((f) => f.side === 'SELL')).toHaveLength(1);
     expect(runtime.getAllRejections()).toHaveLength(0);
   });
+
+  it('prewarms CrossSectionalPlugin.prewarmSlice by (effectiveMs, tickKind) in order with 0 prewarm fills and seamless active evaluate', async () => {
+    const codeA = '510300.SH';
+    const codeB = '511010.SH';
+    const ctxCode = '000001.SH';
+
+    const prewarmCalls: Array<{
+      readonly effectiveMs: number;
+      readonly tickKind: string;
+      readonly codes: readonly string[];
+      readonly sliceFrozen: boolean;
+      readonly blackboardFrozen: boolean;
+      readonly ctxSeriesLen: number;
+    }> = [];
+    const evaluateCalls: Array<{
+      readonly effectiveMs: number;
+      readonly prewarmSeenCount: number;
+    }> = [];
+
+    const runtime = new RealtimePortfolioRuntime({
+      tradableSecurityCodes: [codeA, codeB],
+      externalContextTargets: [
+        { securityCode: ctxCode, period: 1440, windowBudget: 20 },
+      ],
+      decisionPeriods: [1440],
+      exitSurveillancePeriods: [5],
+      executionMode: 'next_bar_open',
+      rebalancer: new TargetWeightDiffRebalancer({
+        allowFractionalShares: true,
+        feeEnabled: false,
+      }),
+      brokerOptions: {
+        executionMode: 'next_bar_open',
+        feeEnabled: false,
+      },
+      ledgerOptions: {
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(100_000),
+      },
+      strategies: [
+        {
+          strategyId: 's_cs_prewarm',
+          schedule: {
+            strategyId: 's_cs_prewarm',
+            decisionTicks: ['MARKET_CLOSE_1500'],
+            exitTicks: ['BAR_CLOSE_5M'],
+          },
+          universeCodes: [codeA, codeB],
+          crossSectionalPlugin: {
+            id: 'plugin.test.cs_prewarm',
+            prewarmSlice: (slice) => {
+              const ctxSeries = slice.blackboard.get(
+                createContextKey<readonly ProjectedStrategyBar[]>(
+                  contextSeriesKey(ctxCode, 1440),
+                ),
+              );
+              prewarmCalls.push({
+                effectiveMs: slice.effectiveTime.getTime(),
+                tickKind: slice.tickKind,
+                codes: [...slice.barsBySecurity.keys()].sort(),
+                sliceFrozen: Object.isFrozen(slice),
+                blackboardFrozen:
+                  typeof (
+                    slice.blackboard as unknown as { isFrozen?: () => boolean }
+                  ).isFrozen === 'function'
+                    ? (
+                        slice.blackboard as unknown as {
+                          isFrozen: () => boolean;
+                        }
+                      ).isFrozen()
+                    : false,
+                ctxSeriesLen: ctxSeries?.length ?? 0,
+              });
+            },
+            evaluate: ({ slice }) => {
+              evaluateCalls.push({
+                effectiveMs: slice.effectiveTime.getTime(),
+                prewarmSeenCount: prewarmCalls.length,
+              });
+              if (prewarmCalls.length < 2) {
+                return [];
+              }
+              return [
+                {
+                  strategyId: 's_cs_prewarm',
+                  securityCode: codeA,
+                  effectiveTime: slice.effectiveTime,
+                  source: 'ALPHA',
+                  mode: 'WEIGHT',
+                  targetWeight: 0.5,
+                  priorityScore: 100,
+                },
+              ];
+            },
+          },
+          optimizer: new PassThroughEventOptimizer(),
+        },
+      ],
+    });
+
+    const d1DailyA = makeDailyBar(codeA, '2026-09-01', 4.0, 4.05);
+    const d1DailyB = makeDailyBar(codeB, '2026-09-01', 100.0, 100.1);
+    const d1Ctx = makeDailyBar(ctxCode, '2026-09-01', 3000, 3010);
+    const d1FiveMinA = makeIntradayBar(
+      codeA,
+      5,
+      '2026-09-01',
+      '14:55',
+      4.04,
+      4.05,
+    );
+
+    const d2DailyA = makeDailyBar(codeA, '2026-09-02', 4.05, 4.1);
+    const d2DailyB = makeDailyBar(codeB, '2026-09-02', 100.1, 100.2);
+    const d2Ctx = makeDailyBar(ctxCode, '2026-09-02', 3010, 3025);
+
+    const d3DailyA = makeDailyBar(codeA, '2026-09-03', 4.1, 4.15);
+    const d3DailyB = makeDailyBar(codeB, '2026-09-03', 100.2, 100.3);
+    const d3Ctx = makeDailyBar(ctxCode, '2026-09-03', 3025, 3030);
+
+    const d4DailyA = makeDailyBar(codeA, '2026-09-04', 4.2, 4.25);
+    const d4DailyB = makeDailyBar(codeB, '2026-09-04', 100.3, 100.4);
+    const d4Ctx = makeDailyBar(ctxCode, '2026-09-04', 3030, 3040);
+
+    const activeFromEffectiveMs = toEvent(d3DailyA).effectiveMs;
+
+    const summary = await runtime.hydrate({
+      activeFromEffectiveMs,
+      historicalEvents: [
+        toEvent(d1FiveMinA),
+        toEvent(d1Ctx),
+        toEvent(d1DailyA),
+        toEvent(d1DailyB, 'discarded'),
+        toEvent(d2Ctx),
+        toEvent(d2DailyA),
+        toEvent(d2DailyB),
+        toEvent(d3Ctx),
+        toEvent(d3DailyA),
+        toEvent(d3DailyB),
+      ],
+    });
+
+    expect(prewarmCalls).toEqual([
+      {
+        effectiveMs: toEvent(d1DailyA).effectiveMs,
+        tickKind: 'MARKET_CLOSE_1500',
+        codes: [codeA],
+        sliceFrozen: true,
+        blackboardFrozen: true,
+        ctxSeriesLen: 1,
+      },
+      {
+        effectiveMs: toEvent(d2DailyA).effectiveMs,
+        tickKind: 'MARKET_CLOSE_1500',
+        codes: [codeA, codeB],
+        sliceFrozen: true,
+        blackboardFrozen: true,
+        ctxSeriesLen: 2,
+      },
+    ]);
+    expect(evaluateCalls).toEqual([
+      {
+        effectiveMs: toEvent(d3DailyA).effectiveMs,
+        prewarmSeenCount: 2,
+      },
+    ]);
+    expect(summary.stepCount).toBe(1);
+    expect(summary.fillCount).toBe(0);
+    expect(summary.hasPendingNextBarBatch).toBe(true);
+
+    // Day 4 live bar (5m 15:00 terminal + daily 15:01) executes the pending next_bar_open buy order cleanly
+    await runtime.ingestBar(toEvent(d4Ctx));
+    await runtime.ingestBar(
+      toEvent(makeIntradayBar(codeA, 5, '2026-09-04', '15:00', 4.2, 4.25)),
+    );
+    await runtime.ingestBar(
+      toEvent(makeIntradayBar(codeB, 5, '2026-09-04', '15:00', 100.3, 100.4)),
+    );
+    await runtime.ingestBar(toEvent(d4DailyA));
+    const ingestD4B = await runtime.ingestBar(toEvent(d4DailyB));
+    expect(ingestD4B.status).toBe('committed');
+    expect(runtime.getAllFills().filter((f) => f.side === 'BUY')).toHaveLength(
+      1,
+    );
+  });
 });

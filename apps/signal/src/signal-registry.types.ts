@@ -1,6 +1,7 @@
 import type { StrategyRealtimeSource } from '@app/market-data';
 import type { DataSource, Period, StrategySignalKind } from '@app/shared-data';
 import type {
+  CompiledPortfolioAssemblySpec,
   DecisionFlowNode,
   ExternalContextRequirement,
   StoredDefinitionSourceKind,
@@ -22,6 +23,8 @@ export type SignalRegistryExecutionPlan = {
   /** 轻量监控周期集合（如 [5]） */
   readonly surveillancePeriods?: readonly number[];
   readonly sourceKind: StoredDefinitionSourceKind;
+  /** 外部通用组合装配声明（仅当 decision_flow 规则声明 portfolioAssemblyId 时存在） */
+  readonly portfolioAssembly?: CompiledPortfolioAssemblySpec;
 };
 
 export interface SignalRegistryDefinition {

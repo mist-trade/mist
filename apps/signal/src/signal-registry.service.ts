@@ -365,6 +365,9 @@ function compileRegistryDefinition(
     externalContextRequirements: compiled.externalContextRequirements,
     surveillancePeriods: compiled.surveillancePeriods,
     sourceKind: compiled.sourceKind,
+    ...(compiled.portfolioAssembly !== undefined
+      ? { portfolioAssembly: compiled.portfolioAssembly }
+      : {}),
   };
   let plansByPeriod: Record<number, SignalRegistryExecutionPlan> | undefined;
   if (supportedPeriods.length > 1) {
@@ -386,6 +389,9 @@ function compileRegistryDefinition(
           perPeriodCompiled.externalContextRequirements,
         surveillancePeriods: perPeriodCompiled.surveillancePeriods,
         sourceKind: perPeriodCompiled.sourceKind,
+        ...(perPeriodCompiled.portfolioAssembly !== undefined
+          ? { portfolioAssembly: perPeriodCompiled.portfolioAssembly }
+          : {}),
       });
     }
   }

@@ -51,6 +51,33 @@ export interface ExternalPortfolioExitPlugin {
   evaluateExit(input: unknown): unknown;
 }
 
+export interface ExternalPortfolioAssemblyRequest {
+  readonly assemblyId: string;
+  readonly options?: Readonly<Record<string, unknown>>;
+  readonly primitives: Readonly<Record<string, unknown>>;
+  readonly runtimeOptions?: Readonly<Record<string, unknown>>;
+}
+
+export interface ExternalPortfolioAssemblyExternalContextTarget {
+  readonly securityCode: string;
+  readonly period: number;
+  readonly windowBudget: number;
+}
+
+export interface ExternalPortfolioAssemblyExitPrewarmBinding {
+  readonly strategyId: string;
+  readonly universeCodes: readonly string[];
+  readonly plugin: ExternalPortfolioExitPlugin;
+}
+
+export interface ExternalPortfolioAssemblyResult {
+  readonly engineOptions: Readonly<Record<string, unknown>>;
+  readonly t0SecurityCodes?: readonly string[];
+  readonly externalContextTargets?: readonly ExternalPortfolioAssemblyExternalContextTarget[];
+  readonly tradableWindowBudgets?: Readonly<Record<number, number>>;
+  readonly exitPrewarmBindings?: readonly ExternalPortfolioAssemblyExitPrewarmBinding[];
+}
+
 /**
  * 纯结构化外部多层插件注册表契约（零反向依赖 `@app/portfolio-engine`）。
  */
@@ -64,6 +91,9 @@ export interface ExternalLayeredPluginRegistry {
   readonly createVirtualExitAdapter?: (
     options?: Readonly<Record<string, unknown>>,
   ) => ExternalPortfolioExitPlugin | null | undefined;
+  readonly createPortfolioAssembly?: (
+    request: ExternalPortfolioAssemblyRequest,
+  ) => ExternalPortfolioAssemblyResult | null | undefined;
 }
 
 const CANDIDATE_INDEX_FILES: readonly string[] = Object.freeze([
@@ -103,6 +133,8 @@ const POSITION_EXIT_PLUGIN_FACTORY_EXPORT_NAMES: readonly string[] =
   Object.freeze(['createPositionExitPlugin', 'createLegacyVirtualExitAdapter']);
 
 const LAYERED_REGISTRY_FACTORY_EXPORT_NAME = 'createLayeredPluginRegistry';
+
+const PORTFOLIO_ASSEMBLY_FACTORY_EXPORT_NAME = 'createPortfolioAssembly';
 
 const ALPHA_ENTRY_ANCHOR_WRAPPER_EXPORT_NAME =
   'wrapAlphaPluginWithEntryAnchors';
@@ -154,6 +186,53 @@ export function isExternalPortfolioExitPlugin(
   if (
     cand.onPrewarmBar !== undefined &&
     typeof cand.onPrewarmBar !== 'function'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 校验对象是否满足外部通用组合装配结果契约
+ */
+export function isExternalPortfolioAssemblyResult(
+  obj: unknown,
+): obj is ExternalPortfolioAssemblyResult {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return false;
+  }
+  const cand = obj as Record<string, unknown>;
+  if (
+    !cand.engineOptions ||
+    typeof cand.engineOptions !== 'object' ||
+    Array.isArray(cand.engineOptions)
+  ) {
+    return false;
+  }
+  if (
+    cand.t0SecurityCodes !== undefined &&
+    (!Array.isArray(cand.t0SecurityCodes) ||
+      !cand.t0SecurityCodes.every((code) => typeof code === 'string'))
+  ) {
+    return false;
+  }
+  if (
+    cand.externalContextTargets !== undefined &&
+    !Array.isArray(cand.externalContextTargets)
+  ) {
+    return false;
+  }
+  if (
+    cand.tradableWindowBudgets !== undefined &&
+    (cand.tradableWindowBudgets === null ||
+      typeof cand.tradableWindowBudgets !== 'object' ||
+      Array.isArray(cand.tradableWindowBudgets))
+  ) {
+    return false;
+  }
+  if (
+    cand.exitPrewarmBindings !== undefined &&
+    !Array.isArray(cand.exitPrewarmBindings)
   ) {
     return false;
   }
@@ -379,6 +458,47 @@ export class ExternalFactorPluginLoader {
     options?: ExternalPortfolioExitPluginOptions,
   ): ExternalPortfolioExitPlugin | undefined {
     return this.createPortfolioExitPlugin(options) ?? undefined;
+  }
+
+  /**
+   * 发现并创建外部通用组合装配结果（含完整 `engineOptions`、T+0 名单、外部上下文目标与预热绑定）。
+   * 依次探测顶层导出 `createPortfolioAssembly` 以及 `createLayeredPluginRegistry().createPortfolioAssembly`；
+   * 未发现或禁用时安全返回 `null`。
+   */
+  public static createPortfolioAssembly(
+    request: ExternalPortfolioAssemblyRequest,
+  ): ExternalPortfolioAssemblyResult | null {
+    if (this.disabled) {
+      return null;
+    }
+
+    const directFactory = this.findExportedFunction(
+      PORTFOLIO_ASSEMBLY_FACTORY_EXPORT_NAME,
+    );
+    if (directFactory) {
+      try {
+        const result = directFactory(request);
+        if (isExternalPortfolioAssemblyResult(result)) {
+          return result;
+        }
+      } catch {
+        // 容错降级至分层注册表探测
+      }
+    }
+
+    const layeredRegistry = this.tryCreateLayeredRegistry(request);
+    if (typeof layeredRegistry?.createPortfolioAssembly === 'function') {
+      try {
+        const result = layeredRegistry.createPortfolioAssembly(request);
+        if (isExternalPortfolioAssemblyResult(result)) {
+          return result;
+        }
+      } catch {
+        return null;
+      }
+    }
+
+    return null;
   }
 
   /**

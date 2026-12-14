@@ -1085,29 +1085,70 @@ export class RealtimePortfolioRuntime {
 
       let prewarmCount = 0;
       const prewarmedDecisionKeys = new Set<string>();
+      const crossSectionalPrewarmByTick =
+        this.buildCrossSectionalPrewarmStrategiesByTick();
 
-      for (const ev of prewarmEvents) {
-        this.recordProcessedBarKey(ev.idempotencyKey, ev.effectiveMs);
-        prewarmCount += 1;
-        this.prewarmEventCount += 1;
-        this.lastPrewarmEffectiveMs = ev.effectiveMs;
+      if (crossSectionalPrewarmByTick.size === 0) {
+        for (const ev of prewarmEvents) {
+          prewarmCount += 1;
+          await this.processPrewarmEvent(ev, prewarmedDecisionKeys);
+        }
+      } else {
+        let prewarmCursor = 0;
+        while (prewarmCursor < prewarmEvents.length) {
+          const head = prewarmEvents[prewarmCursor];
+          const groupEffectiveMs = head.effectiveMs;
+          const groupTickKind = head.isEngineTick ? head.tickKind : undefined;
+          const subscribedStrategies =
+            groupTickKind !== undefined
+              ? crossSectionalPrewarmByTick.get(groupTickKind)
+              : undefined;
+          const groupBars =
+            subscribedStrategies !== undefined
+              ? new Map<SecurityCode, StrategyBar>()
+              : null;
 
-        if (ev.status !== REALTIME_BAR_STATUS_DISCARDED) {
-          const pushed = this.windowStore.pushBarByKey(ev.lookupKey, ev.bar);
-          if (pushed) {
-            if (ev.isTradable && this.decisionPeriodSet.has(ev.period)) {
-              prewarmedDecisionKeys.add(ev.lookupKey);
-            }
+          while (
+            prewarmCursor < prewarmEvents.length &&
+            prewarmEvents[prewarmCursor].effectiveMs === groupEffectiveMs &&
+            (prewarmEvents[prewarmCursor].isEngineTick
+              ? prewarmEvents[prewarmCursor].tickKind
+              : undefined) === groupTickKind
+          ) {
+            const ev = prewarmEvents[prewarmCursor];
+            prewarmCursor += 1;
+            prewarmCount += 1;
+            await this.processPrewarmEvent(ev, prewarmedDecisionKeys);
             if (
-              ev.isTradable &&
-              (ev.period === DAILY_PERIOD_MINUTES ||
-                this.decisionPeriodSet.has(ev.period))
+              groupBars !== null &&
+              ev.status !== REALTIME_BAR_STATUS_DISCARDED
             ) {
-              this.observePrewarmBarOnBroker(ev);
+              groupBars.set(ev.securityCode, ev.bar);
             }
           }
-          if (this.onPrewarmBar !== undefined) {
-            await this.onPrewarmBar(ev.rawEvent);
+
+          if (
+            subscribedStrategies !== undefined &&
+            groupTickKind !== undefined &&
+            groupBars !== null &&
+            groupBars.size > 0
+          ) {
+            const rawSlice = assemblePanelSlice({
+              effectiveMs: groupEffectiveMs,
+              tickKind: groupTickKind,
+              barsBySecurity: groupBars,
+              windowStore: this.windowStore,
+            });
+            if (
+              rawSlice.blackboard instanceof TickBlackboard &&
+              !rawSlice.blackboard.isFrozen()
+            ) {
+              rawSlice.blackboard.freeze();
+            }
+            const frozenSlice = Object.freeze(rawSlice);
+            for (const cfg of subscribedStrategies) {
+              await cfg.crossSectionalPlugin!.prewarmSlice!(frozenSlice);
+            }
           }
         }
       }
@@ -2138,6 +2179,57 @@ export class RealtimePortfolioRuntime {
     this.committedBucketCount += 1;
     this.advanceWatermark(effectiveMs, tickPriority);
     return stepResult;
+  }
+
+  private buildCrossSectionalPrewarmStrategiesByTick(): ReadonlyMap<
+    EngineTickKind,
+    readonly RegisteredStrategyConfig[]
+  > {
+    const byTick = new Map<EngineTickKind, RegisteredStrategyConfig[]>();
+    for (const cfg of this.strategies) {
+      if (typeof cfg.crossSectionalPlugin?.prewarmSlice !== 'function') {
+        continue;
+      }
+      for (const tickKind of cfg.schedule.decisionTicks) {
+        let list = byTick.get(tickKind);
+        if (!list) {
+          list = [];
+          byTick.set(tickKind, list);
+        }
+        if (!list.includes(cfg)) {
+          list.push(cfg);
+        }
+      }
+    }
+    return byTick;
+  }
+
+  private async processPrewarmEvent(
+    ev: ClassifiedRealtimeBarEvent,
+    prewarmedDecisionKeys: Set<string>,
+  ): Promise<void> {
+    this.recordProcessedBarKey(ev.idempotencyKey, ev.effectiveMs);
+    this.prewarmEventCount += 1;
+    this.lastPrewarmEffectiveMs = ev.effectiveMs;
+
+    if (ev.status !== REALTIME_BAR_STATUS_DISCARDED) {
+      const pushed = this.windowStore.pushBarByKey(ev.lookupKey, ev.bar);
+      if (pushed) {
+        if (ev.isTradable && this.decisionPeriodSet.has(ev.period)) {
+          prewarmedDecisionKeys.add(ev.lookupKey);
+        }
+        if (
+          ev.isTradable &&
+          (ev.period === DAILY_PERIOD_MINUTES ||
+            this.decisionPeriodSet.has(ev.period))
+        ) {
+          this.observePrewarmBarOnBroker(ev);
+        }
+      }
+      if (this.onPrewarmBar !== undefined) {
+        await this.onPrewarmBar(ev.rawEvent);
+      }
+    }
   }
 
   private observePrewarmBarOnBroker(ev: ClassifiedRealtimeBarEvent): void {
