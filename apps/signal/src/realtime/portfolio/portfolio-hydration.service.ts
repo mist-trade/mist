@@ -4,6 +4,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import {
   closedCandleKey,
   decodeRealtimeClosedCandleRecordV1,
+  DEFAULT_PORTFOLIO_ID,
   type RealtimeClosedCandleRecordV1,
 } from '@app/contracts';
 import {
@@ -25,7 +26,11 @@ import {
   type RealtimeMinuteBarEvent,
   type SecurityCode,
 } from '@app/portfolio-engine';
-import { K, VirtualFillEventEntity } from '@app/shared-data';
+import {
+  K,
+  normalizeVirtualFillTradingDay,
+  VirtualFillEventEntity,
+} from '@app/shared-data';
 import {
   availabilityKey,
   CanonicalPolicyLoader,
@@ -86,6 +91,7 @@ const WHERE_K_FROM = 'k.timestamp >= :from';
 const WHERE_K_BEFORE = 'k.timestamp < :before';
 const WHERE_K_AFTER = 'k.timestamp > :after';
 const ORDER_K_TIMESTAMP = 'k.timestamp';
+const WHERE_VFE_PORTFOLIO_ID = 'vfe.portfolioId = :portfolioId';
 const WHERE_VFE_FROM_DAY = 'vfe.tradingDay >= :activeFromTradingDay';
 const WHERE_VFE_TO_DAY = 'vfe.tradingDay <= :currentTradingDay';
 const ORDER_VFE_TRADING_DAY = 'vfe.tradingDay';
@@ -261,7 +267,8 @@ export class PortfolioHydrationService {
   ): Promise<PortfolioFillReconciliationReport> {
     const dbFills = await this.virtualFillRepository
       .createQueryBuilder(HYDRATION_VFE_ALIAS)
-      .where(WHERE_VFE_FROM_DAY, { activeFromTradingDay })
+      .where(WHERE_VFE_PORTFOLIO_ID, { portfolioId: DEFAULT_PORTFOLIO_ID })
+      .andWhere(WHERE_VFE_FROM_DAY, { activeFromTradingDay })
       .andWhere(WHERE_VFE_TO_DAY, { currentTradingDay: currentTradingDayIso })
       .orderBy(ORDER_VFE_TRADING_DAY, SQL_ORDER_ASC)
       .addOrderBy(ORDER_VFE_ID, SQL_ORDER_ASC)
@@ -617,7 +624,9 @@ export function compareVirtualFillsAgainstRuntime(
       dbPriceLi !== null &&
       dbPriceLi === rtFill.priceLi &&
       dbNetAmountLi !== null &&
-      dbNetAmountLi === rtFill.netCashDeltaLi;
+      dbNetAmountLi === rtFill.netCashDeltaLi &&
+      // 存量行 strategy_id = '' 视为未归属，不参与跨策略比对；仅非空时拦截不一致。
+      (!dbFill.strategyId || dbFill.strategyId === rtFill.strategyId);
 
     if (isMatch) {
       matchedCount += 1;
@@ -648,23 +657,15 @@ function summarizeDbFill(
   return {
     id: fill.id,
     alertEventId: fill.alertEventId,
+    portfolioId: fill.portfolioId,
+    strategyId: fill.strategyId,
     securityCode: fill.securityCode,
     side: fill.side,
     quantity: fill.quantity,
     priceLi: priceLi !== null ? priceLi.toString() : fill.price,
     netAmountLi: fill.netAmount,
-    tradingDay: normalizeDbTradingDay(fill.tradingDay),
+    tradingDay: normalizeVirtualFillTradingDay(fill.tradingDay),
   };
-}
-
-/** 防御性归一化：真实 MySQL 经 transformer 返回 YYYY-MM-DD，mock/旧行可能是 Date 或 ISO 时间戳。 */
-function normalizeDbTradingDay(value: string | Date): string {
-  if (value instanceof Date) {
-    return formatShanghaiDateString(value);
-  }
-  return value.includes('T')
-    ? formatShanghaiDateString(new Date(value))
-    : value;
 }
 
 function summarizeRuntimeFill(

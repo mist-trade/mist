@@ -311,9 +311,10 @@ export class InMemoryAlertDatabase {
       ): Promise<T> => {
         const snapshotSignals = [...this.signals];
         const snapshotAlerts = [...this.alertEvents];
+        const snapshotVirtualFills = [...this.virtualFills];
         const savepoints = new Map<
           string,
-          { signalsLen: number; alertsLen: number }
+          { signalsLen: number; alertsLen: number; virtualFillsLen: number }
         >();
 
         const manager = {
@@ -324,6 +325,7 @@ export class InMemoryAlertDatabase {
               savepoints.set(name, {
                 signalsLen: this.signals.length,
                 alertsLen: this.alertEvents.length,
+                virtualFillsLen: this.virtualFills.length,
               });
             } else if (trimmed.startsWith('ROLLBACK TO SAVEPOINT ')) {
               const name = trimmed
@@ -333,6 +335,7 @@ export class InMemoryAlertDatabase {
               if (sp) {
                 this.signals.length = sp.signalsLen;
                 this.alertEvents.length = sp.alertsLen;
+                this.virtualFills.length = sp.virtualFillsLen;
               }
             } else if (trimmed.startsWith('RELEASE SAVEPOINT ')) {
               const name = trimmed.slice('RELEASE SAVEPOINT '.length).trim();
@@ -369,6 +372,19 @@ export class InMemoryAlertDatabase {
               this.alertEvents.push(alert);
               return entity;
             }
+            if (EntityClass === (VirtualFillEventEntity as unknown)) {
+              const vfe = entity as unknown as VirtualFillEventEntity;
+              if (
+                !this.virtualFills.some(
+                  (existing) => existing.alertEventId === vfe.alertEventId,
+                )
+              ) {
+                vfe.id = String(this.nextVirtualFillId++);
+                vfe.createdAt = this.clock.now();
+                this.virtualFills.push(vfe);
+              }
+              return entity;
+            }
             throw new Error(`Unsupported entity class in replay DB double`);
           },
         };
@@ -378,6 +394,7 @@ export class InMemoryAlertDatabase {
         } catch (error) {
           this.signals = snapshotSignals;
           this.alertEvents = snapshotAlerts;
+          this.virtualFills = snapshotVirtualFills;
           throw error;
         }
       },

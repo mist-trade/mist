@@ -97,6 +97,8 @@ export interface PortfolioFillReconciliationMismatch {
   readonly dbFill?: {
     readonly id: string;
     readonly alertEventId: string;
+    readonly portfolioId: string;
+    readonly strategyId: string;
     readonly securityCode: string;
     readonly side: 'BUY' | 'SELL';
     readonly quantity: number;

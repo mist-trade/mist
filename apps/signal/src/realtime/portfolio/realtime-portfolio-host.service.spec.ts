@@ -14,7 +14,10 @@ import {
   type RealtimeClosedCandleRecordV1,
 } from '@app/contracts';
 import type { StrategyBar } from '@app/market-data';
-import type { ContextBlackboardEvaluator } from '@app/portfolio-engine';
+import type {
+  BrokerFillRecord,
+  ContextBlackboardEvaluator,
+} from '@app/portfolio-engine';
 import {
   DataSource,
   K,
@@ -437,6 +440,105 @@ describe('PortfolioHydrationService reconciliation tradingDay normalization', ()
 
     expect(isoReport.mismatches[0].dbFill?.tradingDay).toBe('2026-12-09');
     expect(ymdReport.mismatches[0].dbFill?.tradingDay).toBe('2026-12-09');
+  });
+});
+
+describe('PortfolioHydrationService reconciliation portfolioId/strategyId (S3-B2)', () => {
+  function makeDbFill(strategyId: string): VirtualFillEventEntity {
+    const fill = new VirtualFillEventEntity();
+    fill.id = '1';
+    fill.alertEventId = '42';
+    fill.portfolioId = 'default';
+    fill.strategyId = strategyId;
+    fill.securityId = 9;
+    fill.securityCode = '000001.SZ';
+    fill.side = 'BUY';
+    fill.quantity = 100;
+    fill.price = '12.500';
+    fill.fees = '5000';
+    fill.netAmount = '-1255000';
+    fill.tradingDay = '2026-12-09';
+    fill.instruction = {};
+    return fill;
+  }
+
+  function makeRuntimeFill(strategyId: string): BrokerFillRecord {
+    return {
+      orderId: 'order-1',
+      strategyId,
+      securityCode: '000001.SZ',
+      side: 'BUY',
+      shares: 100,
+      priceLi: 12500n,
+      turnoverLi: 1250000n,
+      fees: {} as BrokerFillRecord['fees'],
+      netCashDeltaLi: -1255000n,
+      effectiveTime: new Date('2026-12-09T01:30:00.000Z'),
+    };
+  }
+
+  it('reconcileFills 查询固定带 portfolioId = default 过滤并保留 tradingDay 上下界', async () => {
+    const capturedParams: Array<Record<string, unknown>> = [];
+    const service = new PortfolioHydrationService(
+      new ConfigService({}),
+      {} as never,
+      {} as never,
+      makeMockVirtualFillRepo([], capturedParams) as never,
+      {} as never,
+    );
+
+    const report = await service.reconcileFills(
+      '2026-12-01',
+      '2026-12-09',
+      0,
+      [],
+    );
+
+    expect(report.mismatchCount).toBe(0);
+    expect(capturedParams).toHaveLength(1);
+    expect(capturedParams[0]).toMatchObject({
+      portfolioId: 'default',
+      activeFromTradingDay: '2026-12-01',
+      currentTradingDay: '2026-12-09',
+    });
+  });
+
+  it('兼容 strategy_id = 空串 的存量行，不误报跨策略不一致', () => {
+    const report = compareVirtualFillsAgainstRuntime(
+      '2026-12-01',
+      [makeDbFill('')],
+      [makeRuntimeFill('PF_77v3p5')],
+    );
+
+    expect(report.matchedCount).toBe(1);
+    expect(report.mismatchCount).toBe(0);
+  });
+
+  it('dbFill.strategyId 非空且与 runtime 不一致时拦截为 field_mismatch', () => {
+    const report = compareVirtualFillsAgainstRuntime(
+      '2026-12-01',
+      [makeDbFill('PF_OTHER')],
+      [makeRuntimeFill('PF_77v3p5')],
+    );
+
+    expect(report.matchedCount).toBe(0);
+    expect(report.mismatchCount).toBe(1);
+    expect(report.mismatches[0].reason).toBe('field_mismatch');
+    expect(report.mismatches[0].dbFill).toMatchObject({
+      portfolioId: 'default',
+      strategyId: 'PF_OTHER',
+    });
+  });
+
+  it('dbFill.strategyId 非空且与 runtime 一致时匹配', () => {
+    const report = compareVirtualFillsAgainstRuntime(
+      '2026-12-01',
+      [makeDbFill('PF_77v3p5')],
+      [makeRuntimeFill('PF_77v3p5')],
+    );
+
+    expect(report.matchedCount).toBe(1);
+    expect(report.mismatchCount).toBe(0);
   });
 });
 
@@ -1731,6 +1833,7 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       ]);
       expect(vfeFilterCalls).toEqual([
         {
+          portfolioId: 'default',
           activeFromTradingDay: '2025-03-07',
           currentTradingDay: '2025-03-11',
         },
@@ -1757,6 +1860,7 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
     function createInMemorySignalDb() {
       const signals: StrategySignal[] = [];
       const alerts: StrategyAlertEvent[] = [];
+      const virtualFills: VirtualFillEventEntity[] = [];
       let nextSignalId = 1;
       let nextAlertId = 1;
 
@@ -1781,9 +1885,14 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
         ): Promise<T> => {
           const snapSignals = [...signals];
           const snapAlerts = [...alerts];
+          const snapVirtualFills = [...virtualFills];
           const savepoints = new Map<
             string,
-            { readonly sLen: number; readonly aLen: number }
+            {
+              readonly sLen: number;
+              readonly aLen: number;
+              readonly vLen: number;
+            }
           >();
           const manager = {
             query: async (sql: string) => {
@@ -1792,6 +1901,7 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
                 savepoints.set(trimmed.slice('SAVEPOINT '.length), {
                   sLen: signals.length,
                   aLen: alerts.length,
+                  vLen: virtualFills.length,
                 });
               } else if (trimmed.startsWith('ROLLBACK TO SAVEPOINT ')) {
                 const sp = savepoints.get(
@@ -1800,6 +1910,7 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
                 if (sp) {
                   signals.length = sp.sLen;
                   alerts.length = sp.aLen;
+                  virtualFills.length = sp.vLen;
                 }
               } else if (trimmed.startsWith('RELEASE SAVEPOINT ')) {
                 savepoints.delete(trimmed.slice('RELEASE SAVEPOINT '.length));
@@ -1829,6 +1940,12 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
                 alerts.push(alert);
                 return entity;
               }
+              if (Cls === (VirtualFillEventEntity as unknown)) {
+                const vfe = entity as unknown as VirtualFillEventEntity;
+                vfe.id = String(virtualFills.length + 1);
+                virtualFills.push(vfe);
+                return entity;
+              }
               throw new Error('unsupported entity');
             },
           };
@@ -1839,12 +1956,14 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
             signals.push(...snapSignals);
             alerts.length = 0;
             alerts.push(...snapAlerts);
+            virtualFills.length = 0;
+            virtualFills.push(...snapVirtualFills);
             throw error;
           }
         },
       };
 
-      return { signals, alerts, dataSource };
+      return { signals, alerts, virtualFills, dataSource };
     }
 
     it('persists BUY_INTENT, BUY_FILL, RISK_EXIT, and SELL_FILL with PortfolioAlertPayloadV1 & deterministic dedupe_key and skips deliver.fanout on ER_DUP_ENTRY', async () => {
@@ -2038,10 +2157,18 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
 
       // Verify BUY_FILL & SELL_FILL carry exact integer-li fill amounts & account snapshots
       const buyFillPayload = decodedPayloads[1]!;
+      expect(buyFillPayload.portfolioId).toBe('default');
       expect(BigInt(buyFillPayload.fill!.netAmountLi)).toBeLessThan(0n);
       expect(buyFillPayload.accountSnapshot!.positionShares).toBe(
         buyFillPayload.fill!.quantity,
       );
+      // BUY_FILL 携带账本快照中的入场锚点，且经 decodePortfolioAlertPayloadV1 通过（上方断言）
+      expect(buyFillPayload.fill!.entryAnchors).toBeDefined();
+      expect(buyFillPayload.fill!.entryAnchors).toMatchObject({
+        schemaVersion: 1,
+        signalAnchorPriceLi: expect.any(String),
+        originPluginId: expect.any(String),
+      });
       const riskExitPayload = decodedPayloads[2]!;
       expect(riskExitPayload.riskExit?.urgentRiskCut).toBe(true);
       expect(riskExitPayload.riskExit?.lockoutReason).toBe(

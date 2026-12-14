@@ -323,22 +323,11 @@ function decodeFill(raw: unknown): PortfolioAlertFillPayloadV1 | null {
 
   let entryAnchors: Readonly<Record<string, unknown>> | undefined;
   if (raw.entryAnchors !== undefined) {
-    const candidate = raw.entryAnchors;
-    if (
-      typeof candidate !== 'object' ||
-      candidate === null ||
-      Array.isArray(candidate)
-    ) {
+    // isRecord 已排除 null/数组/原始值；isPlainJsonValue 内部校验原型链与递归值。
+    if (!isRecord(raw.entryAnchors) || !isPlainJsonValue(raw.entryAnchors)) {
       return null;
     }
-    const proto = Object.getPrototypeOf(candidate);
-    if (
-      (proto !== Object.prototype && proto !== null) ||
-      !isPlainJsonValue(candidate)
-    ) {
-      return null;
-    }
-    entryAnchors = candidate as Readonly<Record<string, unknown>>;
+    entryAnchors = raw.entryAnchors;
   }
 
   return Object.freeze({

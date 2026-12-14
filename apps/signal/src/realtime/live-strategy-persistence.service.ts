@@ -1,5 +1,11 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import {
+  DEFAULT_PORTFOLIO_ID,
+  PORTFOLIO_ALERT_CONTEXT_KEY,
+  decodePortfolioAlertPayloadV1,
+  isPortfolioFillCategory,
+} from '@app/contracts';
+import {
   DataSource as MarketDataSource,
   Period,
   StrategyAlertEvent,
@@ -7,11 +13,13 @@ import {
   StrategySignal,
   StrategySignalKind,
   StrategySignalSource,
+  VirtualFillEventEntity,
   isUniqueConstraintViolation,
 } from '@app/shared-data';
 import type { ShadowStrategyCandidate } from '@app/signal';
 import {
   groupSignals,
+  liToYuan,
   mapKernelSignalToPersistencePayload,
 } from '@app/strategy';
 import { DataSource as TypeOrmDataSource, type EntityManager } from 'typeorm';
@@ -162,6 +170,46 @@ export class LiveStrategyPersistenceService {
       deliveryResult: null,
     });
     const savedAlert = await manager.save(StrategyAlertEvent, alert);
+
+    // 仅 BUY_FILL / SELL_FILL 在同事务（或 persistBatch 的同一 SAVEPOINT）内追加虚拟成交账本。
+    // 非成交候选（意图/风控/legacy 无 portfolioAlert）写 0 条；写库失败不吞错，交由事务回滚。
+    const decoded = decodePortfolioAlertPayloadV1(
+      candidate.contextSnapshot?.[PORTFOLIO_ALERT_CONTEXT_KEY],
+    );
+    if (
+      decoded !== null &&
+      isPortfolioFillCategory(decoded.eventCategory) &&
+      decoded.fill !== undefined
+    ) {
+      const fill = decoded.fill;
+      const instruction: Record<string, unknown> = {
+        instructionId: `portfolio-fill-${savedAlert.id}`,
+        action: fill.side,
+        reason: fill.originReason ?? decoded.eventCategory,
+        strategyId: decoded.strategyId,
+        period: decoded.period,
+        fillTime: fill.fillTime,
+        ...(fill.entryAnchors !== undefined
+          ? { entryAnchors: fill.entryAnchors }
+          : {}),
+      };
+      const virtualFill = manager.create(VirtualFillEventEntity, {
+        alertEventId: String(savedAlert.id),
+        portfolioId: decoded.portfolioId ?? DEFAULT_PORTFOLIO_ID,
+        strategyId: decoded.strategyId,
+        securityId: candidate.securityId,
+        securityCode: decoded.securityCode,
+        side: fill.side,
+        quantity: fill.quantity,
+        price: liToYuan(BigInt(fill.priceLi)).toFixed(3),
+        fees: fill.feesLi,
+        netAmount: fill.netAmountLi,
+        tradingDay: decoded.tradingDay,
+        instruction,
+      });
+      await manager.save(VirtualFillEventEntity, virtualFill);
+    }
+
     return savedAlert.id;
   }
 

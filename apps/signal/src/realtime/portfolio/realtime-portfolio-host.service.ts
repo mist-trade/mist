@@ -9,6 +9,7 @@ import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import {
   buildPortfolioAlertDedupeKeyV1,
+  DEFAULT_PORTFOLIO_ID,
   PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
   PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
   PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
@@ -36,6 +37,8 @@ import {
 import {
   CompositePortfolioExitPlugin,
   DecisionFlowAlphaPlugin,
+  encodeEntryAnchorEnvelopeJson,
+  encodeStrategySecurityKey,
   InMemoryRiskLockoutRegistry,
   MultiAssetBroker,
   PassThroughEventOptimizer,
@@ -52,6 +55,7 @@ import {
   type ContextBlackboardEvaluator,
   type DecisionFlowCapturedSignal,
   type EngineTickKind,
+  type LogicalPositionState,
   type PortfolioExitSignalEvent,
   type PortfolioStepResult,
   type PositionExitPlugin,
@@ -1510,6 +1514,24 @@ export class RealtimePortfolioHostService
       step,
       fill.securityCode,
     );
+
+    // BUY_FILL 承载建仓锚点：从账本快照按 (strategyId, securityCode) 复合键取回，
+    // 复用 envelope 既有序列化函数将 Li = bigint 编码为纯 JSON 十进制字符串。
+    let entryAnchors: Readonly<Record<string, unknown>> | undefined;
+    if (isBuy) {
+      const logicalKey = encodeStrategySecurityKey({
+        strategyId: fill.strategyId,
+        securityCode: fill.securityCode,
+      });
+      const logicalPosition: LogicalPositionState | undefined =
+        step.ledgerSnapshot.logicalPositions.get(logicalKey);
+      if (logicalPosition?.entryAnchors !== undefined) {
+        entryAnchors = {
+          ...encodeEntryAnchorEnvelopeJson(logicalPosition.entryAnchors),
+        };
+      }
+    }
+
     const portfolioAlert: PortfolioAlertPayloadV1 = Object.freeze({
       contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
       eventCategory,
@@ -1519,6 +1541,7 @@ export class RealtimePortfolioHostService
       effectiveTime: fill.effectiveTime.toISOString(),
       tradingDay: step.tradingDay,
       strategyId: fill.strategyId,
+      portfolioId: DEFAULT_PORTFOLIO_ID,
       fill: Object.freeze({
         side,
         quantity: fill.shares,
@@ -1529,6 +1552,7 @@ export class RealtimePortfolioHostService
         fillTime: fill.effectiveTime.toISOString(),
         ...(wasDeferred ? { deferred: true } : {}),
         ...(fill.reason !== undefined ? { originReason: fill.reason } : {}),
+        ...(entryAnchors !== undefined ? { entryAnchors } : {}),
       }),
       accountSnapshot,
     });
@@ -1693,6 +1717,7 @@ export class RealtimePortfolioHostService
       effectiveTime: step.effectiveTime.toISOString(),
       tradingDay: step.tradingDay,
       strategyId: intent.strategyId,
+      portfolioId: DEFAULT_PORTFOLIO_ID,
       intent: Object.freeze({
         side,
         ...(intent.targetWeight !== undefined

@@ -1,5 +1,9 @@
 import { QueryFailedError } from 'typeorm';
-import { isUniqueConstraintViolation } from '@app/shared-data';
+import { PORTFOLIO_ALERT_CONTEXT_KEY } from '@app/contracts';
+import {
+  isUniqueConstraintViolation,
+  VirtualFillEventEntity,
+} from '@app/shared-data';
 import {
   LiveStrategyPersistenceService,
   liveStrategyAlertDedupeKey,
@@ -287,6 +291,279 @@ describe('LiveStrategyPersistenceService', () => {
         },
         { outcome: 'created', alertEventId: 83, candidate: candC },
       ]);
+    });
+  });
+
+  describe('portfolio virtual_fill_events conditional write (S3-B2)', () => {
+    type FillCategory = 'BUY_FILL' | 'SELL_FILL';
+
+    function portfolioAlert(
+      eventCategory: FillCategory | 'BUY_INTENT' | 'SELL_INTENT' | 'RISK_EXIT',
+      side: 'BUY' | 'SELL',
+      entryAnchors?: Readonly<Record<string, unknown>>,
+    ) {
+      const base = {
+        contractVersion: 1 as const,
+        eventCategory,
+        securityCode: '600000.SH',
+        period: 5,
+        tickKind: 'BAR_CLOSE_5M',
+        effectiveTime: '2026-08-04T06:44:00.000Z',
+        tradingDay: '2026-08-04',
+        strategyId: 'PF_77v3p5',
+        portfolioId: 'default',
+      };
+      if (eventCategory === 'BUY_FILL' || eventCategory === 'SELL_FILL') {
+        return {
+          ...base,
+          fill: {
+            side,
+            quantity: 100,
+            priceLi: '10200',
+            grossAmountLi: '1020000',
+            feesLi: '5000',
+            netAmountLi: '-1025000',
+            fillTime: '2026-08-04T06:45:00.000Z',
+            originReason: 'rule_buy_matched',
+            ...(entryAnchors !== undefined ? { entryAnchors } : {}),
+          },
+        };
+      }
+      if (eventCategory === 'RISK_EXIT') {
+        return {
+          ...base,
+          riskExit: {
+            exitKind: 'stop_loss',
+            reason: 'risk_cut',
+            urgentRiskCut: true,
+          },
+        };
+      }
+      return { ...base, intent: { side, reason: 'rule_buy_matched' } };
+    }
+
+    function portfolioCandidate(
+      eventCategory: Parameters<typeof portfolioAlert>[0],
+      side: 'BUY' | 'SELL',
+      entryAnchors?: Readonly<Record<string, unknown>>,
+    ) {
+      const base = candidate();
+      return {
+        ...base,
+        signalType: `PORTFOLIO_${eventCategory}`,
+        dedupeKey: `portfolio-v1:3:7:9:5:BAR_CLOSE_5M:${eventCategory}:${side}:1785825840000:0`,
+        contextSnapshot: {
+          ...base.contextSnapshot,
+          [PORTFOLIO_ALERT_CONTEXT_KEY]: portfolioAlert(
+            eventCategory,
+            side,
+            entryAnchors,
+          ),
+        },
+      };
+    }
+
+    function makeManager(save: jest.Mock) {
+      return {
+        query: jest.fn().mockResolvedValue(undefined),
+        create: jest.fn((_entity, value) => value),
+        save,
+      };
+    }
+
+    function vfeCreateValue(manager: {
+      create: jest.Mock;
+    }): Record<string, unknown> | undefined {
+      const call = manager.create.mock.calls.find(
+        ([entity]) => entity === VirtualFillEventEntity,
+      );
+      return call?.[1] as Record<string, unknown> | undefined;
+    }
+
+    function vfeSaveCount(manager: { save: jest.Mock }): number {
+      return manager.save.mock.calls.filter(
+        ([entity]) => entity === VirtualFillEventEntity,
+      ).length;
+    }
+
+    it('BUY_FILL (with entryAnchors) writes Signal + AlertEvent + VirtualFillEventEntity in one transaction', async () => {
+      const entryAnchors: Record<string, unknown> = {
+        schemaVersion: 1,
+        signalAnchorPriceLi: '10400',
+        originPluginId: 'plugin.exit.price-defense',
+      };
+      const manager = makeManager(
+        jest
+          .fn()
+          .mockResolvedValueOnce({ id: 77 })
+          .mockResolvedValueOnce({ id: 88 })
+          .mockResolvedValueOnce({ id: 99 }),
+      );
+      const dataSource = {
+        transaction: jest.fn((operation) => operation(manager)),
+      };
+      const service = new LiveStrategyPersistenceService(dataSource as never);
+
+      const result = await service.persist(
+        portfolioCandidate('BUY_FILL', 'BUY', entryAnchors),
+      );
+
+      expect(result).toMatchObject({ outcome: 'created', alertEventId: 88 });
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+      expect(manager.save).toHaveBeenCalledTimes(3);
+
+      const vfe = vfeCreateValue(manager)!;
+      expect(vfe).toMatchObject({
+        alertEventId: '88',
+        portfolioId: 'default',
+        strategyId: 'PF_77v3p5',
+        securityId: 9,
+        securityCode: '600000.SH',
+        side: 'BUY',
+        quantity: 100,
+        price: '10.200',
+        fees: '5000',
+        netAmount: '-1025000',
+        tradingDay: '2026-08-04',
+      });
+      expect(vfe.instruction).toMatchObject({
+        instructionId: 'portfolio-fill-88',
+        action: 'BUY',
+        reason: 'rule_buy_matched',
+        strategyId: 'PF_77v3p5',
+        period: 5,
+        fillTime: '2026-08-04T06:45:00.000Z',
+        entryAnchors,
+      });
+      expect(vfeSaveCount(manager)).toBe(1);
+    });
+
+    it('SELL_FILL persists correctly without entryAnchors in the audit instruction', async () => {
+      const manager = makeManager(
+        jest
+          .fn()
+          .mockResolvedValueOnce({ id: 77 })
+          .mockResolvedValueOnce({ id: 88 })
+          .mockResolvedValueOnce({ id: 99 }),
+      );
+      const dataSource = {
+        transaction: jest.fn((operation) => operation(manager)),
+      };
+      const service = new LiveStrategyPersistenceService(dataSource as never);
+
+      await service.persist(portfolioCandidate('SELL_FILL', 'SELL'));
+
+      const vfe = vfeCreateValue(manager)!;
+      expect(vfe).toMatchObject({ side: 'SELL', alertEventId: '88' });
+      expect(vfe.instruction).toMatchObject({
+        instructionId: 'portfolio-fill-88',
+        action: 'SELL',
+        reason: 'rule_buy_matched',
+      });
+      expect(vfe.instruction).not.toHaveProperty('entryAnchors');
+      expect(vfeSaveCount(manager)).toBe(1);
+    });
+
+    it('BUY_INTENT / RISK_EXIT / legacy candidates write zero VirtualFillEventEntity', async () => {
+      for (const eventCategory of ['BUY_INTENT', 'RISK_EXIT'] as const) {
+        const side = eventCategory === 'BUY_INTENT' ? 'BUY' : 'SELL';
+        const manager = makeManager(
+          jest
+            .fn()
+            .mockResolvedValueOnce({ id: 77 })
+            .mockResolvedValueOnce({ id: 88 }),
+        );
+        const dataSource = {
+          transaction: jest.fn((operation) => operation(manager)),
+        };
+        const service = new LiveStrategyPersistenceService(dataSource as never);
+
+        await service.persist(portfolioCandidate(eventCategory, side));
+
+        expect(manager.save).toHaveBeenCalledTimes(2);
+        expect(vfeCreateValue(manager)).toBeUndefined();
+        expect(vfeSaveCount(manager)).toBe(0);
+      }
+
+      const legacyManager = makeManager(
+        jest
+          .fn()
+          .mockResolvedValueOnce({ id: 77 })
+          .mockResolvedValueOnce({ id: 88 }),
+      );
+      const legacyDataSource = {
+        transaction: jest.fn((operation) => operation(legacyManager)),
+      };
+      const legacyService = new LiveStrategyPersistenceService(
+        legacyDataSource as never,
+      );
+      await legacyService.persist(candidate());
+      expect(vfeSaveCount(legacyManager)).toBe(0);
+    });
+
+    it('persistBatch rolls back the savepoint on AlertEvent duplicate without writing any VirtualFillEventEntity', async () => {
+      const candA = portfolioCandidate('BUY_FILL', 'BUY');
+      const candB = {
+        ...portfolioCandidate('SELL_FILL', 'SELL'),
+        definitionId: 4,
+      };
+      const dupErr = duplicateError(
+        "Duplicate entry 'x' for key 'strategy_alert_events.uq_strategy_alert_events_dedupe_key'",
+      );
+      const manager = makeManager(
+        jest
+          .fn()
+          // candA: Signal + Alert + VFE
+          .mockResolvedValueOnce({ id: 71 })
+          .mockResolvedValueOnce({ id: 81 })
+          .mockResolvedValueOnce({ id: 91 })
+          // candB: Signal ok, AlertEvent hits duplicate -> no VFE write
+          .mockResolvedValueOnce({ id: 72 })
+          .mockRejectedValueOnce(dupErr),
+      );
+      const dataSource = {
+        transaction: jest.fn((operation) => operation(manager)),
+      };
+      const service = new LiveStrategyPersistenceService(dataSource as never);
+
+      const results = await service.persistBatch([candA, candB]);
+
+      expect(results).toEqual([
+        { outcome: 'created', alertEventId: 81, candidate: candA },
+        {
+          outcome: 'duplicate_skipped',
+          alertEventId: null,
+          candidate: candB,
+        },
+      ]);
+      expect(
+        manager.query.mock.calls.some(([sql]) =>
+          String(sql).startsWith('ROLLBACK TO SAVEPOINT '),
+        ),
+      ).toBe(true);
+      expect(vfeSaveCount(manager)).toBe(1);
+      expect(vfeCreateValue(manager)).toMatchObject({ alertEventId: '81' });
+    });
+
+    it('VirtualFillEventEntity write failure is never swallowed and aborts the transaction', async () => {
+      const failure = new Error('vfe insert failed');
+      const manager = makeManager(
+        jest
+          .fn()
+          .mockResolvedValueOnce({ id: 71 })
+          .mockResolvedValueOnce({ id: 81 })
+          .mockRejectedValueOnce(failure),
+      );
+      const dataSource = {
+        transaction: jest.fn((operation) => operation(manager)),
+      };
+      const service = new LiveStrategyPersistenceService(dataSource as never);
+
+      await expect(
+        service.persistBatch([portfolioCandidate('BUY_FILL', 'BUY')]),
+      ).rejects.toBe(failure);
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+      expect(vfeSaveCount(manager)).toBe(1);
     });
   });
 });
