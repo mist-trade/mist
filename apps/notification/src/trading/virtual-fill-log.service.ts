@@ -5,6 +5,7 @@ import { SecurityIdentityMap } from '@app/market-data';
 import { VirtualFillEventEntity } from '@app/shared-data';
 import type { VirtualFillEvent, VirtualFillLogPort } from './fill-log.port';
 import { liToYuan, yuanToLi } from '@app/strategy';
+import { formatShanghaiDateString } from '@app/timezone';
 
 /**
  * 账本持久化端口的 TypeORM 实现（REQ-ADAPT-04：域核心定义、app 层实现）。
@@ -119,7 +120,7 @@ export class VirtualFillLogService implements VirtualFillLogPort {
       priceLi: yuanToLi(Number(row.price)),
       feesLi: BigInt(row.fees),
       netAmountLi: BigInt(row.netAmount),
-      tradingDay: row.tradingDay,
+      tradingDay: normalizeDbTradingDay(row.tradingDay),
       instruction: undefined,
     };
   }
@@ -135,4 +136,14 @@ export class VirtualFillLogService implements VirtualFillLogPort {
 function isDuplicateEntryError(err: unknown): boolean {
   const code = (err as { code?: string; errno?: number }) ?? {};
   return code.code === 'ER_DUP_ENTRY' || code.errno === 1062;
+}
+
+/** 防御性归一化：DB 经 transformer 返回 YYYY-MM-DD，mock/旧行可能是 Date 或 ISO 时间戳。 */
+function normalizeDbTradingDay(value: string | Date): string {
+  if (value instanceof Date) {
+    return formatShanghaiDateString(value);
+  }
+  return value.includes('T')
+    ? formatShanghaiDateString(new Date(value))
+    : value;
 }

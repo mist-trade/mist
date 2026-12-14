@@ -167,4 +167,48 @@ describe('VirtualFillLogService', () => {
     expect(fills[1].netAmountLi).toBe(-4_105_000n);
     expect(service.getIdentityMap().requireId('600519.SH')).toBe(10);
   });
+
+  it('normalizes DB Date / ISO tradingDay into Shanghai YYYY-MM-DD and keeps plain YYYY-MM-DD', async () => {
+    const baseRow = {
+      securityId: 9,
+      securityCode: '000001',
+      side: 'BUY' as const,
+      quantity: 100,
+      price: '12.500',
+      fees: '5000',
+      netAmount: '-1255000',
+    };
+    const repo = {
+      find: jest.fn().mockResolvedValue([
+        {
+          ...baseRow,
+          id: '10',
+          alertEventId: '42',
+          tradingDay: new Date('2026-12-08T16:00:00.000Z'),
+        },
+        {
+          ...baseRow,
+          id: '11',
+          alertEventId: '43',
+          tradingDay: '2026-12-08T16:00:00.000Z',
+        },
+        {
+          ...baseRow,
+          id: '12',
+          alertEventId: '44',
+          tradingDay: '2026-12-09',
+        },
+      ]),
+      insert: jest.fn(),
+    };
+    const service = new VirtualFillLogService(repo as never);
+
+    const fills = await service.loadAll();
+
+    expect(fills.map((fill) => fill.tradingDay)).toEqual([
+      '2026-12-09',
+      '2026-12-09',
+      '2026-12-09',
+    ]);
+  });
 });

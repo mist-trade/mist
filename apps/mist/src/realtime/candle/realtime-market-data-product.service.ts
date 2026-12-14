@@ -899,6 +899,7 @@ export class RealtimeMarketDataProductService
       span.setAttribute('bucketStartMs', decoded.bucketStartMs);
       if (await this.isAlreadySealed(client, tradingDay, decoded)) {
         span.addEvent('already_sealed');
+        span.setAttribute('verdict', 'already_sealed');
         await client.zrem(dueKey(tradingDay), member);
         this.aggregator.releaseCandidate(
           decoded.securityId,
@@ -918,6 +919,7 @@ export class RealtimeMarketDataProductService
           : 0);
       if (now >= hardHorizon) {
         span.addEvent('finalization_horizon_exceeded');
+        span.setAttribute('verdict', 'hard_horizon');
         span.setStatus({ code: SpanStatusCode.ERROR, message: 'hard_horizon' });
         this.logger.warn(
           `candle finalization_horizon_exceeded securityId=${decoded.securityId} bucket=${decoded.bucketStartMs}`,

@@ -42,6 +42,7 @@ import { CandleFinalizedJobProcessor } from '../candle-finalized-job.processor';
 import { signalPortfolioProvidersForMode } from '../signal-realtime.module';
 import { SignalRealtimeStartupService } from '../signal-realtime-startup.service';
 import {
+  compareVirtualFillsAgainstRuntime,
   PortfolioHydrationService,
   resolveActiveFromWindow,
 } from './portfolio-hydration.service';
@@ -394,6 +395,50 @@ function discardedTriggerPayload(
     triggerPrice: null,
   };
 }
+
+describe('PortfolioHydrationService reconciliation tradingDay normalization', () => {
+  function makeDbFill(tradingDay: string | Date): VirtualFillEventEntity {
+    const fill = new VirtualFillEventEntity();
+    fill.id = '1';
+    fill.alertEventId = '42';
+    fill.securityId = 9;
+    fill.securityCode = '000001.SZ';
+    fill.side = 'BUY';
+    fill.quantity = 100;
+    fill.price = '12.500';
+    fill.fees = '5000';
+    fill.netAmount = '-1255000';
+    fill.tradingDay = tradingDay as string;
+    return fill;
+  }
+
+  it('summarizeDbFill 将 MySQL 读出的 Date（16:00Z = 北京次日 00:00）归一化为上海交易日', () => {
+    const report = compareVirtualFillsAgainstRuntime(
+      '2026-12-01',
+      [makeDbFill(new Date('2026-12-08T16:00:00.000Z'))],
+      [],
+    );
+
+    expect(report.mismatches).toHaveLength(1);
+    expect(report.mismatches[0].dbFill?.tradingDay).toBe('2026-12-09');
+  });
+
+  it('summarizeDbFill 将 ISO 时间戳字符串归一化，并原样保留 YYYY-MM-DD', () => {
+    const isoReport = compareVirtualFillsAgainstRuntime(
+      '2026-12-01',
+      [makeDbFill('2026-12-08T16:00:00.000Z')],
+      [],
+    );
+    const ymdReport = compareVirtualFillsAgainstRuntime(
+      '2026-12-01',
+      [makeDbFill('2026-12-09')],
+      [],
+    );
+
+    expect(isoReport.mismatches[0].dbFill?.tradingDay).toBe('2026-12-09');
+    expect(ymdReport.mismatches[0].dbFill?.tradingDay).toBe('2026-12-09');
+  });
+});
 
 describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService', () => {
   const prevStrategyMode = process.env.REALTIME_STRATEGY_MODE;

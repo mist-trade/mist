@@ -4,7 +4,48 @@ import {
   Entity,
   Index,
   PrimaryGeneratedColumn,
+  type ValueTransformer,
 } from 'typeorm';
+
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+/**
+ * Date -> 上海交易日 YYYY-MM-DD。
+ * 用 UTC getter 拼装而非 toISOString().slice(0, 10)：后者会读出 UTC 自然日，
+ * 对 16:00Z（北京次日 00:00）会少一天，且被全仓时区边界门禁禁止。
+ */
+function toShanghaiYmd(value: Date): string {
+  const shifted = new Date(value.getTime() + SHANGHAI_OFFSET_MS);
+  const year = shifted.getUTCFullYear().toString().padStart(4, '0');
+  const month = (shifted.getUTCMonth() + 1).toString().padStart(2, '0');
+  const day = shifted.getUTCDate().toString().padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+/** 兼容 MySQL DATE 读出的 Date、ISO 时间戳字符串与已是 YYYY-MM-DD 的字符串。 */
+export function normalizeVirtualFillTradingDay(value: string | Date): string {
+  if (value instanceof Date) {
+    return toShanghaiYmd(value);
+  }
+  return value.includes('T') ? toShanghaiYmd(new Date(value)) : value;
+}
+
+export const virtualFillTradingDayTransformer: ValueTransformer = {
+  from(value: unknown): unknown {
+    if (value === null || value === undefined) return value;
+    if (typeof value === 'string' || value instanceof Date) {
+      return normalizeVirtualFillTradingDay(value);
+    }
+    return value;
+  },
+  to(value: unknown): unknown {
+    if (value === null || value === undefined) return value;
+    if (typeof value === 'string' || value instanceof Date) {
+      return normalizeVirtualFillTradingDay(value);
+    }
+    return value;
+  },
+};
 
 /**
  * 交易层事件溯源虚拟账本（REQ-LEDGER-01/03，migration 037）。
@@ -51,7 +92,11 @@ export class VirtualFillEventEntity {
   netAmount!: string;
 
   /** 交易日至（YYYY-MM-DD，T+1 判定与巡检依据） */
-  @Column({ name: 'trading_day', type: 'date' })
+  @Column({
+    name: 'trading_day',
+    type: 'date',
+    transformer: virtualFillTradingDayTransformer,
+  })
   tradingDay!: string;
 
   /** 产出该成交的指令审计快照（可选；json 列以 unknown 承载，读侧自行收窄） */

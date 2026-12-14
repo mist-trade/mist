@@ -653,8 +653,18 @@ function summarizeDbFill(
     quantity: fill.quantity,
     priceLi: priceLi !== null ? priceLi.toString() : fill.price,
     netAmountLi: fill.netAmount,
-    tradingDay: fill.tradingDay,
+    tradingDay: normalizeDbTradingDay(fill.tradingDay),
   };
+}
+
+/** 防御性归一化：真实 MySQL 经 transformer 返回 YYYY-MM-DD，mock/旧行可能是 Date 或 ISO 时间戳。 */
+function normalizeDbTradingDay(value: string | Date): string {
+  if (value instanceof Date) {
+    return formatShanghaiDateString(value);
+  }
+  return value.includes('T')
+    ? formatShanghaiDateString(new Date(value))
+    : value;
 }
 
 function summarizeRuntimeFill(
