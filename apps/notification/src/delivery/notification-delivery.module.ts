@@ -13,10 +13,8 @@ import {
   StrategyAlertEvent,
   StrategyDefinition,
   StrategySignal,
-  VirtualFillEventEntity,
 } from '@app/shared-data';
 import { OoAlertModule } from '../oo-alert/oo-alert.module';
-import { VirtualFillLogService } from '../trading/virtual-fill-log.service';
 import { BarkChannelAdapter } from '../channels/bark.channel-adapter';
 import { CHANNEL_ADAPTERS } from '../channels/channel-adapter.port';
 import { FeishuChannelAdapter } from '../channels/feishu.channel-adapter';
@@ -47,7 +45,6 @@ import { StrategyAlertDeliveryWorker } from './strategy-alert-delivery.worker';
       Security,
       StrategyDefinition,
       StrategyAlertDelivery,
-      VirtualFillEventEntity,
     ]),
     BullModule.forRootAsync({
       inject: [ConfigService],
@@ -75,7 +72,6 @@ import { StrategyAlertDeliveryWorker } from './strategy-alert-delivery.worker';
     NotificationDeliveryCounters,
     NotificationMetricsBootstrap,
     PendingAlertDeliverySweepService,
-    VirtualFillLogService,
     {
       provide: NOTIFICATION_HTTP_TRANSPORT,
       useValue: DEFAULT_NOTIFICATION_HTTP_TRANSPORT,

@@ -59,7 +59,6 @@ import { AlertFanoutService } from '../../apps/notification/src/delivery/alert-f
 import type { NotificationClock } from '../../apps/notification/src/delivery/notification-clock';
 import { NotificationDeliveryCounters } from '../../apps/notification/src/delivery/notification-delivery-counters';
 import { PendingAlertDeliverySweepService } from '../../apps/notification/src/delivery/pending-alert-delivery-sweep.service';
-import { VirtualFillLogService } from '../../apps/notification/src/trading/virtual-fill-log.service';
 import { HealthStateService } from '../../apps/signal/src/health/health-state.service';
 import { CandleFinalizedJobProcessor } from '../../apps/signal/src/realtime/candle-finalized-job.processor';
 import { LiveStrategyPersistenceService } from '../../apps/signal/src/realtime/live-strategy-persistence.service';
@@ -268,7 +267,10 @@ function matchesWhere<T extends object>(
 /**
  * Shared in-memory repository double bridging `apps/signal`
  * (`LiveStrategyPersistenceService`) and `apps/notification`
- * (`AlertFanoutService`, `AlertChannelDeliveryService`, `VirtualFillLogService`).
+ * (`AlertFanoutService`, `AlertChannelDeliveryService`).
+ *
+ * `virtualFills` 仅由 `LiveStrategyPersistenceService` 在成交落库时经
+ * `createDataSourceDouble()` 的事务写入；通知投递与重放零账本写库副作用。
  */
 export class InMemoryAlertDatabase {
   signals: StrategySignal[] = [];
@@ -545,30 +547,6 @@ export class InMemoryAlertDatabase {
       },
     };
   }
-
-  createVirtualFillRepository() {
-    return {
-      insert: async (payload: Partial<VirtualFillEventEntity>) => {
-        if (
-          this.virtualFills.some(
-            (existing) => existing.alertEventId === payload.alertEventId,
-          )
-        ) {
-          throw makeUniqueError('uq_virtual_fill_events_alert_event_id');
-        }
-        const entity = Object.assign(new VirtualFillEventEntity(), payload, {
-          id: String(this.nextVirtualFillId++),
-        });
-        this.virtualFills.push(entity);
-      },
-      find: async (opts?: {
-        where?: Record<string, unknown> | readonly Record<string, unknown>[];
-      }) =>
-        this.virtualFills
-          .filter((row) => matchesWhere(row, opts?.where))
-          .sort((a, b) => Number(a.id) - Number(b.id)),
-    };
-  }
 }
 
 export interface EndToEndReplayHarnessOptions {
@@ -755,7 +733,6 @@ export class EndToEndRealtimeReplayHarness {
     const securityRepo = this.db.createSecurityRepository();
     const deliveryRepo = this.db.createAlertDeliveryRepository();
     const definitionRepo = this.db.createStrategyDefinitionRepository();
-    const virtualFillRepo = this.db.createVirtualFillRepository();
 
     this.fanoutService = new AlertFanoutService(
       alertEventRepo as never,
@@ -763,7 +740,6 @@ export class EndToEndRealtimeReplayHarness {
       adapters,
       deliveryQueueDouble as never,
     );
-    const fillLogService = new VirtualFillLogService(virtualFillRepo as never);
     this.channelDeliveryService = new AlertChannelDeliveryService(
       alertEventRepo as never,
       signalRepo as never,
@@ -772,7 +748,6 @@ export class EndToEndRealtimeReplayHarness {
       definitionRepo as never,
       adapters,
       new NotificationDeliveryCounters(),
-      fillLogService,
       notificationClock,
     );
     this.sweepService = new PendingAlertDeliverySweepService(
@@ -1354,8 +1329,10 @@ export function assertZeroLiParityWithOfflineBacktest(
 
 /**
  * Exact 0-Li parity assertion between `InMemoryAlertDatabase.virtualFills`
- * (written by `apps/notification` from authoritative `PortfolioAlertPayloadV1`
- * `BUY_FILL` / `SELL_FILL` events) and `PortfolioEngine.getAllFills()`.
+ * (written exactly once by `apps/signal`'s `LiveStrategyPersistenceService`
+ * from authoritative `PortfolioAlertPayloadV1` `BUY_FILL` / `SELL_FILL` events;
+ * notification delivery/replay performs zero ledger writes) and
+ * `PortfolioEngine.getAllFills()`.
  */
 export function assertVirtualFillsZeroLiParityWithPortfolioFills(
   realtimeView: EndToEndReplayAssertionView,

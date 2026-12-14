@@ -15,13 +15,11 @@ import { PERIOD_MINUTES } from '@app/constants';
 import { toErrorMessage } from '@app/utils';
 import {
   decodePortfolioAlertPayloadV1,
-  isPortfolioFillCategory,
   PORTFOLIO_ALERT_CONTEXT_KEY,
   type AlertDeliveryChannel,
   type AlertDeliveryChannelJobV2,
   type PortfolioAlertPayloadV1,
 } from '@app/contracts';
-import type { VirtualFillEvent } from '../trading/fill-log.port';
 
 import {
   CHANNEL_ADAPTERS,
@@ -30,12 +28,10 @@ import {
   type ChannelSendResult,
 } from '../channels/channel-adapter.port';
 import {
-  formatPeriod,
   renderPortfolioBarkMessage,
   renderPortfolioFeishuMessage,
   type PortfolioAlertRenderItem,
 } from '../trading/portfolio-alert-renderer';
-import { VirtualFillLogService } from '../trading/virtual-fill-log.service';
 import {
   buildPreSendDiagnostics,
   formatDiagnosticsFooter,
@@ -51,7 +47,6 @@ import {
 import { NotificationDeliveryCounters } from './notification-delivery-counters';
 
 const MAX_LAST_ERROR = 1024;
-const PORTFOLIO_FILL_INSTRUCTION_PREFIX = 'portfolio-fill-';
 const SEND_STATUS_SENT = 'sent' as const;
 const SEND_STATUS_TRANSIENT_FAILURE = 'transient_failure' as const;
 const SEND_STATUS_PERMANENT_FAILURE = 'permanent_failure' as const;
@@ -77,7 +72,6 @@ interface AlertEvidenceItem {
 
 interface PreparedPortfolioDelivery {
   readonly channelMessage: ChannelMessage;
-  readonly virtualFills: readonly VirtualFillEvent[];
   readonly diagnostics: Omit<DeliveryLatencyDiagnostics, 'httpMs'>;
 }
 
@@ -97,9 +91,12 @@ type PrepareDeliveryOutcome =
  * Handles deliver.channel for one (group, channel) job (V2): loads the whole
  * group's evidence, strictly validates `PortfolioAlertPayloadV1` (fail-closed on
  * missing/malformed payloads), builds ONE channel-specific grouped message, calls
- * the channel adapter once, writes per-channel delivery status, records exact
- * integer-li `virtual_fill_events` for `BUY_FILL`/`SELL_FILL` only, and reconciles
+ * the channel adapter once, writes per-channel delivery status, and reconciles
  * each AlertEvent aggregate status.
+ *
+ * 通知层为纯哑消息投递层：只负责解码、渲染与投递状态收敛，零 `virtual_fill_events`
+ * 写库副作用。成交账本已在 `apps/signal` 的持久化阶段由
+ * `LiveStrategyPersistenceService` 与 Signal/AlertEvent 同事务原子写入。
  */
 @Injectable()
 export class AlertChannelDeliveryService {
@@ -120,7 +117,6 @@ export class AlertChannelDeliveryService {
     @Inject(CHANNEL_ADAPTERS)
     private readonly adapters: readonly ChannelAdapter[],
     private readonly counters: NotificationDeliveryCounters,
-    private readonly fillLog: VirtualFillLogService,
     @Optional()
     @Inject(NOTIFICATION_CLOCK)
     private readonly clock: NotificationClock = SYSTEM_NOTIFICATION_CLOCK,
@@ -247,7 +243,7 @@ export class AlertChannelDeliveryService {
       );
       if (!preparedOutcome.ok) {
         // Fail-closed：缺失或非法 PortfolioAlertPayloadV1 判为永久性契约错误，
-        // 严禁调用飞书/Bark HTTP、严禁写入 virtual_fill_events，直接落库 dead_lettered。
+        // 严禁调用飞书/Bark HTTP，直接落库 dead_lettered；通知层全程零账本写库。
         this.counters.recordAttempt(channel);
         this.counters.recordFailure(channel);
         this.counters.recordDeadLetter(channel);
@@ -285,7 +281,8 @@ export class AlertChannelDeliveryService {
       this.counters.recordAttempt(channel);
 
       if (result.status === SEND_STATUS_SENT) {
-        // 先原子落库 SENT（防写 sent 后崩溃重跑导致二次外部推送），再幂等落盘虚拟成交与父事件收敛
+        // 原子落库 SENT（防写 sent 后崩溃重跑导致二次外部推送），再收敛父事件状态。
+        // 虚拟成交账本不在此处写入：apps/signal 持久化阶段已同事务落盘。
         const sentAt = this.clock.now();
         for (const row of activeWork) {
           await this.deliveries.update(row.id, {
@@ -297,10 +294,6 @@ export class AlertChannelDeliveryService {
           });
         }
         this.counters.recordSent(channel);
-
-        for (const fill of prepared.virtualFills) {
-          await this.fillLog.append(fill);
-        }
 
         for (const row of activeWork) {
           await this.reconcile(row.strategyAlertEventId);
@@ -377,7 +370,7 @@ export class AlertChannelDeliveryService {
   /**
    * 组合权威载荷唯一解码与渲染入口（fail-closed）：
    * - 逐条经 `decodePortfolioAlertPayloadV1` 强校验；任一条缺失或非法即判永久契约错误；
-   * - 直接渲染飞书/Bark 专属结构化消息，并仅对 `BUY_FILL`/`SELL_FILL` 生成精确整数厘成交写入计划。
+   * - 直接渲染飞书/Bark 专属结构化消息，不做任何账本写入计划。
    */
   private preparePortfolioDelivery(
     group: {
@@ -459,42 +452,10 @@ export class AlertChannelDeliveryService {
       };
     }
 
-    // 仅 BUY_FILL / SELL_FILL 允许写入 virtual_fill_events；
-    // BUY_INTENT / SELL_INTENT / RISK_EXIT 绝不伪造 assumed_close 成交。
-    const virtualFills: VirtualFillEvent[] = [];
-    for (const { item, payload } of portfolioDecoded) {
-      if (
-        !isPortfolioFillCategory(payload.eventCategory) ||
-        payload.fill === undefined
-      ) {
-        continue;
-      }
-      virtualFills.push({
-        idempotencyKey: String(item.alertEvent.id),
-        securityId: item.signal?.securityId ?? group.securityId,
-        securityCode: payload.securityCode,
-        side: payload.fill.side,
-        quantity: payload.fill.quantity,
-        priceLi: BigInt(payload.fill.priceLi),
-        feesLi: BigInt(payload.fill.feesLi),
-        netAmountLi: BigInt(payload.fill.netAmountLi),
-        tradingDay: payload.tradingDay,
-        fillTime: new Date(payload.fill.fillTime),
-        instruction: {
-          instructionId: `${PORTFOLIO_FILL_INSTRUCTION_PREFIX}${item.alertEvent.id}`,
-          action: payload.fill.side,
-          reason: payload.fill.originReason ?? payload.eventCategory,
-          strategyName: item.strategyDefinition?.name ?? payload.strategyId,
-          periodLabel: formatPeriod(payload.period),
-        },
-      });
-    }
-
     return {
       ok: true,
       delivery: {
         channelMessage,
-        virtualFills,
         diagnostics,
       },
     };

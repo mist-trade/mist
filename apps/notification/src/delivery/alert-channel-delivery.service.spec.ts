@@ -127,7 +127,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
   let adapter: jest.Mocked<ChannelAdapter>;
   let service: AlertChannelDeliveryService;
   let counters: NotificationDeliveryCounters;
-  let fillLog: { loadBySecurity: jest.Mock; append: jest.Mock };
 
   beforeEach(() => {
     alertEvents = mockRepo();
@@ -137,10 +136,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
     strategyDefinitions = mockRepo();
     adapter = { channel: NotificationChannel.FEISHU, send: jest.fn() };
     counters = new NotificationDeliveryCounters();
-    fillLog = {
-      loadBySecurity: jest.fn().mockResolvedValue([]),
-      append: jest.fn().mockResolvedValue(undefined),
-    };
     service = new AlertChannelDeliveryService(
       alertEvents as never,
       signals as never,
@@ -149,7 +144,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
       strategyDefinitions as never,
       [adapter],
       counters,
-      fillLog as never,
     );
   });
 
@@ -211,7 +205,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
     const msg = adapter.send.mock.calls[0][0];
     expect(msg.text).toContain('【组合平仓意图】');
     expect(msg.text).toContain('【组合开仓意图】');
-    expect(fillLog.append).not.toHaveBeenCalled();
     expect(deliveries.update).toHaveBeenCalledWith(
       7,
       expect.objectContaining({
@@ -261,7 +254,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
         lastError: 'timeout',
       }),
     );
-    expect(fillLog.append).not.toHaveBeenCalled();
     expect(alertEvents.update).not.toHaveBeenCalled();
   });
 
@@ -290,7 +282,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
     expect(alertEvents.update).toHaveBeenCalledWith(1, {
       status: StrategyAlertStatus.FAILED,
     });
-    expect(fillLog.append).not.toHaveBeenCalled();
   });
 
   it('dead-letters immediately on permanent failure (no retry, no throw)', async () => {
@@ -316,7 +307,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
     expect(alertEvents.update).toHaveBeenCalledWith(1, {
       status: StrategyAlertStatus.FAILED,
     });
-    expect(fillLog.append).not.toHaveBeenCalled();
   });
 
   it('treats a throwing adapter as a transient failure', async () => {
@@ -350,7 +340,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
       strategyDefinitions as never,
       [],
       counters,
-      fillLog as never,
     );
     const row = delivery({ channel: NotificationChannel.QQ });
     deliveries.find.mockImplementation(
@@ -381,7 +370,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
       strategyDefinitions as never,
       [],
       counters,
-      fillLog as never,
     );
     const row = delivery({ channel: NotificationChannel.BARK });
     deliveries.find.mockImplementation(
@@ -574,7 +562,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
       strategyDefinitions as never,
       [adapter],
       counters,
-      fillLog as never,
       clock,
     );
     primeGroup(
@@ -624,7 +611,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
         strategyDefinitions as never,
         [feishuAdapter, barkAdapter],
         counters,
-        fillLog as never,
       );
 
       primeGroup(
@@ -649,7 +635,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
       );
 
       await portfolioService.run(groupJob('feishu', [101]), 0, 5);
-      expect(fillLog.append).not.toHaveBeenCalled();
       expect(feishuAdapter.send).toHaveBeenCalledWith(
         expect.objectContaining({
           text: expect.stringContaining('【组合开仓意图】'),
@@ -694,7 +679,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
       );
 
       await portfolioService.run(groupJob('bark', [102]), 0, 5);
-      expect(fillLog.append).not.toHaveBeenCalled();
       expect(barkAdapter.send).toHaveBeenCalledWith(
         expect.objectContaining({
           title: expect.stringContaining('【风控止损出场】'),
@@ -705,7 +689,7 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
       );
     });
 
-    it('writes exact integer-li BUY_FILL and SELL_FILL records to virtual_fill_events once on SENT', async () => {
+    it('SENT delivery of BUY_FILL + SELL_FILL only renders, updates channel status and converges parents (zero virtual_fill_events write path)', async () => {
       primeGroup(
         [
           delivery({
@@ -789,35 +773,30 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
 
       await service.run(groupJob('feishu', [201, 202]), 0, 5);
 
-      expect(fillLog.append).toHaveBeenCalledTimes(2);
-      expect(fillLog.append).toHaveBeenNthCalledWith(
-        1,
+      // 通道投递只发一次，成交账本由 apps/signal 落库阶段写入，通知层不触碰。
+      expect(adapter.send).toHaveBeenCalledTimes(1);
+      expect(deliveries.update).toHaveBeenCalledWith(
+        31,
         expect.objectContaining({
-          idempotencyKey: '201',
-          securityId: 9,
-          securityCode: '000001.SZ',
-          side: 'BUY',
-          quantity: 10_000,
-          priceLi: 10_255n,
-          feesLi: 30_765n,
-          netAmountLi: -102_580_765n,
-          tradingDay: '2026-08-12',
+          status: StrategyAlertDeliveryStatus.SENT,
         }),
       );
-      expect(fillLog.append).toHaveBeenNthCalledWith(
-        2,
+      expect(deliveries.update).toHaveBeenCalledWith(
+        32,
         expect.objectContaining({
-          idempotencyKey: '202',
-          securityId: 9,
-          securityCode: '000001.SZ',
-          side: 'SELL',
-          quantity: 10_000,
-          priceLi: 10_445n,
-          feesLi: 135_785n,
-          netAmountLi: 104_314_215n,
-          tradingDay: '2026-08-12',
+          status: StrategyAlertDeliveryStatus.SENT,
         }),
       );
+      expect(alertEvents.update).toHaveBeenCalledWith(201, {
+        status: StrategyAlertStatus.DELIVERED,
+      });
+      expect(alertEvents.update).toHaveBeenCalledWith(202, {
+        status: StrategyAlertStatus.DELIVERED,
+      });
+      // 服务已彻底移除 fill-log 依赖：结构上不可能写 virtual_fill_events。
+      expect(
+        (service as unknown as Record<string, unknown>).fillLog,
+      ).toBeUndefined();
     });
 
     it('fails closed (permanent_failure -> DEAD_LETTERED, 0 HTTP calls, 0 virtual fills) when portfolioAlert is missing', async () => {
@@ -849,7 +828,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
       ).resolves.toBeUndefined();
 
       expect(adapter.send).not.toHaveBeenCalled();
-      expect(fillLog.append).not.toHaveBeenCalled();
       expect(deliveries.update).toHaveBeenCalledWith(
         41,
         expect.objectContaining({
@@ -876,7 +854,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
         strategyDefinitions as never,
         [barkAdapter],
         counters,
-        fillLog as never,
       );
 
       // Malformed payload: BUY_FILL missing required fill block + wrong version
@@ -922,7 +899,6 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
       ).resolves.toBeUndefined();
 
       expect(barkAdapter.send).not.toHaveBeenCalled();
-      expect(fillLog.append).not.toHaveBeenCalled();
       expect(deliveries.update).toHaveBeenCalledWith(
         42,
         expect.objectContaining({

@@ -24,13 +24,11 @@ import {
   StrategyDefinition,
   StrategySignal,
   StrategySignalKind,
-  VirtualFillEventEntity,
 } from '@app/shared-data';
 import { FindOperator, QueryFailedError } from 'typeorm';
 import { BarkChannelAdapter } from '../channels/bark.channel-adapter';
 import { FeishuChannelAdapter } from '../channels/feishu.channel-adapter';
 import type { NotificationHttpTransport } from '../channels/notification-http-transport';
-import { VirtualFillLogService } from '../trading/virtual-fill-log.service';
 import { AlertChannelDeliveryService } from './alert-channel-delivery.service';
 import { AlertFanoutService } from './alert-fanout.service';
 import type { NotificationClock } from './notification-clock';
@@ -106,7 +104,6 @@ function createNotificationBench(initialNowIso: string) {
   const signals: StrategySignal[] = [];
   const alertEvents: StrategyAlertEvent[] = [];
   const deliveries: StrategyAlertDelivery[] = [];
-  const virtualFills: VirtualFillEventEntity[] = [];
   const securities: Security[] = [
     Object.assign(new Security(), {
       id: 101,
@@ -122,7 +119,6 @@ function createNotificationBench(initialNowIso: string) {
   ];
 
   let nextDeliveryId = 1;
-  let nextVirtualFillId = 1;
 
   // Fault injection controls
   let barkHttpStatus = 200;
@@ -298,25 +294,6 @@ function createNotificationBench(initialNowIso: string) {
       }
     },
   };
-  const virtualFillsRepo = {
-    insert: async (payload: Partial<VirtualFillEventEntity>) => {
-      if (
-        virtualFills.some(
-          (existing) => existing.alertEventId === payload.alertEventId,
-        )
-      ) {
-        throw dupError('uq_virtual_fill_events_alert_event_id');
-      }
-      virtualFills.push(
-        Object.assign(new VirtualFillEventEntity(), payload, {
-          id: String(nextVirtualFillId++),
-        }),
-      );
-    },
-    find: async () =>
-      [...virtualFills].sort((a, b) => Number(a.id) - Number(b.id)),
-  };
-
   // Simulated BullMQ queue enforcing deterministic jobId deduplication
   const seenJobIds = new Set<string>();
   const pendingFanoutJobs: AlertDeliveryFanoutJobV2[] = [];
@@ -393,7 +370,6 @@ function createNotificationBench(initialNowIso: string) {
     adapters,
     queue as never,
   );
-  const fillLogService = new VirtualFillLogService(virtualFillsRepo as never);
   const channelDeliveryService = new AlertChannelDeliveryService(
     alertEventsRepo as never,
     signalsRepo as never,
@@ -402,7 +378,6 @@ function createNotificationBench(initialNowIso: string) {
     definitionsRepo as never,
     adapters,
     new NotificationDeliveryCounters(),
-    fillLogService,
     clock,
   );
   const sweepService = new PendingAlertDeliverySweepService(
@@ -474,7 +449,10 @@ function createNotificationBench(initialNowIso: string) {
     signals,
     alertEvents,
     deliveries,
-    virtualFills,
+    /** 通知层已无账本写库依赖：结构性保证投递/重放零 virtual_fill_events 副作用。 */
+    hasLedgerWritePath: () =>
+      (channelDeliveryService as unknown as Record<string, unknown>).fillLog !==
+      undefined,
     httpCalls,
     setBarkHttpStatus: (status: number) => {
       barkHttpStatus = status;
@@ -541,7 +519,7 @@ function makeRiskExitPayload(): PortfolioAlertPayloadV1 {
 }
 
 describe('Restart & PendingAlertDeliverySweepService Zero-Duplicate Delivery Stress Suite (S3-C)', () => {
-  it('Scenario A (half-failure + crash + 2 sweep rounds): Feishu sent=1, Bark success=1 (total 2 incl. 503), parent DELIVERED, virtual_fill_events=1', async () => {
+  it('Scenario A (half-failure + crash + 2 sweep rounds): Feishu sent=1, Bark success=1 (total 2 incl. 503), parent DELIVERED, zero ledger writes', async () => {
     const bench = createNotificationBench('2026-08-04T02:05:01.000Z');
     const payload = makeBuyFillPayload();
     bench.seedPortfolioEvent({ eventId: 1, signalId: 1, payload });
@@ -558,7 +536,7 @@ describe('Restart & PendingAlertDeliverySweepService Zero-Duplicate Delivery Str
     await bench.queue.enqueueFanout(group, [1]);
     await bench.drainQueuedJobs(true);
 
-    // Mid-state after half-failure crash: Feishu SENT, Bark FAILED, parent still PENDING, 1 fill written
+    // Mid-state after half-failure crash: Feishu SENT, Bark FAILED, parent still PENDING, zero ledger writes
     expect(bench.alertEvents[0].status).toBe(StrategyAlertStatus.PENDING);
     expect(
       bench.deliveries.find((d) => d.channel === NotificationChannel.FEISHU)
@@ -568,7 +546,7 @@ describe('Restart & PendingAlertDeliverySweepService Zero-Duplicate Delivery Str
       bench.deliveries.find((d) => d.channel === NotificationChannel.BARK)
         ?.status,
     ).toBe(StrategyAlertDeliveryStatus.FAILED);
-    expect(bench.virtualFills).toHaveLength(1);
+    expect(bench.hasLedgerWritePath()).toBe(false);
 
     // Simulate restart + advance NOTIFICATION_CLOCK past sweep staleness grace period; Bark recovers to 200
     bench.advanceClockMs(PENDING_SWEEP_STALENESS_MS + 10_000);
@@ -589,8 +567,7 @@ describe('Restart & PendingAlertDeliverySweepService Zero-Duplicate Delivery Str
     expect(barkSuccessCalls).toHaveLength(1);
     expect(barkCalls).toHaveLength(2); // 1st 503 failure + 2nd 200 recovery
     expect(bench.alertEvents[0].status).toBe(StrategyAlertStatus.DELIVERED);
-    expect(bench.virtualFills).toHaveLength(1);
-    expect(bench.virtualFills[0].netAmount).toBe('-102580765');
+    expect(bench.hasLedgerWritePath()).toBe(false);
   });
 
   it('Scenario B (both channels SENT but crashed before reconcile): sweep converges parent to DELIVERED with 0 new Feishu/Bark HTTP calls', async () => {
@@ -679,9 +656,9 @@ describe('Restart & PendingAlertDeliverySweepService Zero-Duplicate Delivery Str
     );
     expect(bench.httpCalls.filter((c) => c.channel === 'bark')).toHaveLength(1);
     expect(bench.alertEvents[0].status).toBe(StrategyAlertStatus.DELIVERED);
-    expect(bench.virtualFills).toHaveLength(1);
+    expect(bench.hasLedgerWritePath()).toBe(false);
 
-    // Also verify RISK_EXIT under 3x concurrent replay writes 0 virtual_fill_events
+    // Also verify RISK_EXIT under 3x concurrent replay has zero ledger writes either
     const riskPayload = makeRiskExitPayload();
     bench.seedPortfolioEvent({ eventId: 4, signalId: 4, payload: riskPayload });
     const riskGroup: AlertDeliveryGroupDescriptor = {
@@ -752,8 +729,8 @@ describe('Restart & PendingAlertDeliverySweepService Zero-Duplicate Delivery Str
       2,
     );
     expect(bench.httpCalls.filter((c) => c.channel === 'bark')).toHaveLength(2);
-    // Still strictly 1 virtual fill (RISK_EXIT wrote 0)
-    expect(bench.virtualFills).toHaveLength(1);
+    // BUY_FILL 与 RISK_EXIT 重放后均无账本写入：账本仅由 apps/signal 落盘一次
+    expect(bench.hasLedgerWritePath()).toBe(false);
   });
 
   it('P0-8: delivers same-day 15:00 signal after 09:30 fill sharing identical (securityId, effectiveTime) and recovers stranded batch via Sweep Pass 1 & 2 without jobId deadlock', async () => {
