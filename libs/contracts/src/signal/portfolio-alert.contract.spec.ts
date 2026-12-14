@@ -12,6 +12,8 @@ import {
   PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH,
   PORTFOLIO_ALERT_EVENT_CATEGORIES,
   PORTFOLIO_ALERT_SIGNAL_TYPE_MAX_LENGTH,
+  PORTFOLIO_ID_MAX_LENGTH,
+  DEFAULT_PORTFOLIO_ID,
   PORTFOLIO_SIGNAL_TYPE_BUY_FILL,
   PORTFOLIO_SIGNAL_TYPE_BUY_INTENT,
   PORTFOLIO_SIGNAL_TYPE_RISK_EXIT,
@@ -44,6 +46,29 @@ function basePayload(overrides: Record<string, unknown> = {}) {
       positionShares: 0,
       totalNavLi: '200000000',
       tradingDay: '2026-08-04',
+    },
+    ...overrides,
+  };
+}
+
+function baseBuyFillPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+    eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+    securityCode: '600519.SH',
+    period: 5,
+    tickKind: 'BAR_CLOSE_5M',
+    effectiveTime: '2026-08-04T02:05:00.000Z',
+    tradingDay: '2026-08-04',
+    strategyId: 'def-101-v1-p30',
+    fill: {
+      side: 'BUY',
+      quantity: 100,
+      priceLi: '10255',
+      grossAmountLi: '1025500',
+      feesLi: '5000',
+      netAmountLi: '-1030500',
+      fillTime: '2026-08-04T02:05:00.000Z',
     },
     ...overrides,
   };
@@ -341,6 +366,84 @@ describe('portfolio-alert.contract (V1)', () => {
         }),
       ) as PortfolioAlertPayloadV1;
       expect(isPortfolioRiskPriorityPayload(payload)).toBe(true);
+    });
+
+    it('exposes the default portfolio id and max length constants', () => {
+      expect(DEFAULT_PORTFOLIO_ID).toBe('default');
+      expect(PORTFOLIO_ID_MAX_LENGTH).toBe(64);
+    });
+
+    it('accepts optional portfolioId and fill.entryAnchors as backward-compatible extensions', () => {
+      const entryAnchors = {
+        signalAnchorPriceLi: '10255',
+        initialDefensePriceLi: '9950',
+        custom: { schema: 'v1', flags: [true, null], weights: [0.5, 1.25] },
+      };
+      const fill = { ...baseBuyFillPayload().fill, entryAnchors };
+      const decoded = decodePortfolioAlertPayloadV1(
+        baseBuyFillPayload({ portfolioId: ' broad-etf-pool ', fill }),
+      );
+      expect(decoded).not.toBeNull();
+      expect(decoded!.portfolioId).toBe('broad-etf-pool');
+      expect(decoded!.fill!.entryAnchors).toEqual(entryAnchors);
+
+      const legacy = decodePortfolioAlertPayloadV1(baseBuyFillPayload());
+      expect(legacy).not.toBeNull();
+      expect(legacy!.portfolioId).toBeUndefined();
+      expect(legacy!.fill!.entryAnchors).toBeUndefined();
+    });
+
+    it.each<[string, unknown]>([
+      ['top-level array', [{ a: 1 }]],
+      ['top-level string', 'anchors'],
+      ['top-level number', 42],
+      ['top-level null', null],
+      ['Date', new Date('2026-08-04T00:00:00.000Z')],
+      ['Map', new Map([['a', 1]])],
+      ['Set', new Set([1])],
+      ['RegExp', /x/],
+      ['class instance', new (class Custom {})()],
+      ['NaN', { a: Number.NaN }],
+      ['Infinity', { a: Number.POSITIVE_INFINITY }],
+      ['nested Date', { a: { b: new Date('2026-08-04T00:00:00.000Z') } }],
+      ['nested undefined', { a: { b: undefined } }],
+      ['bigint', { a: 10n }],
+    ])('rejects non-JSON fill.entryAnchors (%s)', (_label, entryAnchors) => {
+      const fill = { ...baseBuyFillPayload().fill, entryAnchors };
+      expect(
+        decodePortfolioAlertPayloadV1(baseBuyFillPayload({ fill })),
+      ).toBeNull();
+    });
+
+    it('rejects fill.entryAnchors nested deeper than the depth guard', () => {
+      let deep: Record<string, unknown> = { v: 1 };
+      for (let i = 0; i < 20; i += 1) {
+        deep = { nested: deep };
+      }
+      const fill = { ...baseBuyFillPayload().fill, entryAnchors: deep };
+      expect(
+        decodePortfolioAlertPayloadV1(baseBuyFillPayload({ fill })),
+      ).toBeNull();
+    });
+
+    it.each<[string, unknown]>([
+      ['empty', '   '],
+      ['number', 7],
+      ['null', null],
+      ['over 64 chars', 'a'.repeat(PORTFOLIO_ID_MAX_LENGTH + 1)],
+    ])('rejects invalid portfolioId (%s)', (_label, portfolioId) => {
+      expect(
+        decodePortfolioAlertPayloadV1(basePayload({ portfolioId })),
+      ).toBeNull();
+    });
+
+    it('accepts a portfolioId at the 64-character boundary', () => {
+      const portfolioId = 'a'.repeat(PORTFOLIO_ID_MAX_LENGTH);
+      const decoded = decodePortfolioAlertPayloadV1(
+        basePayload({ portfolioId }),
+      );
+      expect(decoded).not.toBeNull();
+      expect(decoded!.portfolioId).toBe(portfolioId);
     });
   });
 

@@ -9,6 +9,9 @@ import {
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
 
+/** 组合归属默认值（migration 043）；存量 virtual_fill_events 行回填该值。 */
+export const DEFAULT_VIRTUAL_FILL_PORTFOLIO_ID = 'default' as const;
+
 /**
  * Date -> 上海交易日 YYYY-MM-DD。
  * 用 UTC getter 拼装而非 toISOString().slice(0, 10)：后者会读出 UTC 自然日，
@@ -60,12 +63,30 @@ export const virtualFillTradingDayTransformer: ValueTransformer = {
   unique: true,
 })
 @Index('idx_virtual_fill_events_security_day', ['securityId', 'tradingDay'])
+@Index('idx_virtual_fill_events_portfolio_day', [
+  'portfolioId',
+  'tradingDay',
+  'id',
+])
 export class VirtualFillEventEntity {
   @PrimaryGeneratedColumn({ type: 'bigint' })
   id!: string;
 
   @Column({ name: 'alert_event_id', type: 'bigint' })
   alertEventId!: string;
+
+  /** 组合归属（migration 043）；存量行回填 'default'。 */
+  @Column({
+    name: 'portfolio_id',
+    type: 'varchar',
+    length: 64,
+    default: DEFAULT_VIRTUAL_FILL_PORTFOLIO_ID,
+  })
+  portfolioId!: string;
+
+  /** 产出该成交的策略归属（migration 043）；存量行回填 ''。 */
+  @Column({ name: 'strategy_id', type: 'varchar', length: 128, default: '' })
+  strategyId!: string;
 
   @Column({ name: 'security_id', type: 'int' })
   securityId!: number;

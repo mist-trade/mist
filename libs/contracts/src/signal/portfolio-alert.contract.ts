@@ -17,6 +17,8 @@ export const PORTFOLIO_ALERT_CONTEXT_KEY = 'portfolioAlert' as const;
 export const PORTFOLIO_ALERT_DEDUPE_PREFIX = 'portfolio-v1' as const;
 export const PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH = 255;
 export const PORTFOLIO_ALERT_SIGNAL_TYPE_MAX_LENGTH = 32;
+export const DEFAULT_PORTFOLIO_ID = 'default' as const;
+export const PORTFOLIO_ID_MAX_LENGTH = 64;
 
 export const PORTFOLIO_ALERT_CATEGORY_BUY_INTENT = 'BUY_INTENT' as const;
 export const PORTFOLIO_ALERT_CATEGORY_SELL_INTENT = 'SELL_INTENT' as const;
@@ -82,6 +84,8 @@ export interface PortfolioAlertFillPayloadV1 {
   readonly fillTime: string;
   readonly deferred?: boolean;
   readonly originReason?: string;
+  /** 入场锚点包（EntryAnchorEnvelope）；仅 BUY_FILL/SELL_FILL 落账本 instruction 列。 */
+  readonly entryAnchors?: Readonly<Record<string, unknown>>;
 }
 
 export interface PortfolioAlertRiskExitPayloadV1 {
@@ -108,6 +112,8 @@ export interface PortfolioAlertPayloadV1 {
   readonly effectiveTime: string;
   readonly tradingDay: string;
   readonly strategyId: string;
+  /** 组合账本归属；缺省沿用 legacy 语义（等价于 'default'）。 */
+  readonly portfolioId?: string;
   readonly intent?: PortfolioAlertIntentPayloadV1;
   readonly fill?: PortfolioAlertFillPayloadV1;
   readonly riskExit?: PortfolioAlertRiskExitPayloadV1;
@@ -189,6 +195,41 @@ function isValidPositiveLiString(value: unknown): value is string {
 
 function isValidSignedLiString(value: unknown): value is string {
   return typeof value === 'string' && SIGNED_INT_STRING_PATTERN.test(value);
+}
+
+const PLAIN_JSON_MAX_DEPTH = 16;
+
+/**
+ * 严格纯 JSON 校验：拒绝 Date/Map/Set/RegExp/类实例、undefined、NaN/±Infinity
+ * 及超深嵌套。`fill.entryAnchors` 跨进程落 JSON 列，必须是可无损 round-trip 的值。
+ */
+function isPlainJsonValue(value: unknown, depth = 0): boolean {
+  if (depth > PLAIN_JSON_MAX_DEPTH) {
+    return false;
+  }
+  if (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'boolean'
+  ) {
+    return true;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value);
+  }
+  if (Array.isArray(value)) {
+    return value.every((item) => isPlainJsonValue(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      return false;
+    }
+    return Object.values(value as Record<string, unknown>).every((item) =>
+      isPlainJsonValue(item, depth + 1),
+    );
+  }
+  return false;
 }
 
 function decodeIntent(raw: unknown): PortfolioAlertIntentPayloadV1 | null {
@@ -280,6 +321,26 @@ function decodeFill(raw: unknown): PortfolioAlertFillPayloadV1 | null {
     return null;
   }
 
+  let entryAnchors: Readonly<Record<string, unknown>> | undefined;
+  if (raw.entryAnchors !== undefined) {
+    const candidate = raw.entryAnchors;
+    if (
+      typeof candidate !== 'object' ||
+      candidate === null ||
+      Array.isArray(candidate)
+    ) {
+      return null;
+    }
+    const proto = Object.getPrototypeOf(candidate);
+    if (
+      (proto !== Object.prototype && proto !== null) ||
+      !isPlainJsonValue(candidate)
+    ) {
+      return null;
+    }
+    entryAnchors = candidate as Readonly<Record<string, unknown>>;
+  }
+
   return Object.freeze({
     side: raw.side,
     quantity: raw.quantity,
@@ -292,6 +353,7 @@ function decodeFill(raw: unknown): PortfolioAlertFillPayloadV1 | null {
     ...(raw.originReason !== undefined
       ? { originReason: raw.originReason }
       : {}),
+    ...(entryAnchors !== undefined ? { entryAnchors } : {}),
   });
 }
 
@@ -406,6 +468,13 @@ export function decodePortfolioAlertPayloadV1(
   ) {
     return null;
   }
+  if (
+    raw.portfolioId !== undefined &&
+    (!isNonEmptyTrimmedString(raw.portfolioId) ||
+      raw.portfolioId.trim().length > PORTFOLIO_ID_MAX_LENGTH)
+  ) {
+    return null;
+  }
 
   let intent: PortfolioAlertIntentPayloadV1 | undefined;
   if (raw.intent !== undefined) {
@@ -480,6 +549,9 @@ export function decodePortfolioAlertPayloadV1(
     effectiveTime: raw.effectiveTime,
     tradingDay: raw.tradingDay,
     strategyId: raw.strategyId.trim(),
+    ...(raw.portfolioId !== undefined
+      ? { portfolioId: raw.portfolioId.trim() }
+      : {}),
     ...(intent !== undefined ? { intent } : {}),
     ...(fill !== undefined ? { fill } : {}),
     ...(riskExit !== undefined ? { riskExit } : {}),

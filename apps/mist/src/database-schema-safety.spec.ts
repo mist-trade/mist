@@ -544,4 +544,15 @@ describe('database schema safety', () => {
       expect(enumSource).toContain(`${value} = '${value}'`);
     }
   });
+
+  it('expands virtual_fill_events with portfolio and strategy ownership in migration 043', () => {
+    const migration = readRepoFile(
+      'deploy/database/migrations/043_expand_virtual_fill_events_portfolio.sql',
+    );
+
+    expect(migration).toContain('ALTER TABLE `virtual_fill_events`');
+    expect(migration).toContain('`portfolio_id`');
+    expect(migration).toContain('`strategy_id`');
+    expect(migration).toContain('`idx_virtual_fill_events_portfolio_day`');
+  });
 });
