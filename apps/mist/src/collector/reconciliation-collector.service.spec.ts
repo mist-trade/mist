@@ -61,8 +61,9 @@ describe('ReconciliationCollectorService', () => {
     };
 
     mockCheckpointManager = {
-      getCheckpoint: jest.fn(),
+      getCheckpoint: jest.fn().mockReturnValue(null),
       updateCheckpoint: jest.fn(),
+      advancePeriodAndSecurityCheckpoint: jest.fn().mockReturnValue(true),
     };
 
     validator = new KlineVerificationValidator();
@@ -228,7 +229,7 @@ describe('ReconciliationCollectorService', () => {
       );
     });
 
-    it('saves compliant DAY bars, advances checkpoint and records audit event', async () => {
+    it('saves compliant DAY bars, advances 1d period checkpoint and records audit event', async () => {
       const kSave = await import('../sources/k-save.helper');
       const saveBaseKSpy = jest.spyOn(kSave, 'saveBaseK');
       const sec = { id: 1, code: '600000', status: 1 } as Security;
@@ -265,13 +266,114 @@ describe('ReconciliationCollectorService', () => {
         DataSource.TDX,
         expect.anything(),
       );
-      expect(mockCheckpointManager.updateCheckpoint).toHaveBeenCalledWith(
-        1,
-        '600000',
-        'tdx',
-        expect.any(String),
-      );
+      expect(
+        mockCheckpointManager.advancePeriodAndSecurityCheckpoint,
+      ).toHaveBeenCalledWith(1, '600000', 'tdx', expect.any(String), '1d');
       saveBaseKSpy.mockRestore();
+    });
+
+    it('S3-07: does NOT skip missing 5m in generateManifest when 1d is saved but 5m only has 40/48 bars', async () => {
+      const { SyncCheckpointManager } = await import(
+        './helpers/sync-checkpoint.manager'
+      );
+      const realCp = new SyncCheckpointManager(
+        '/tmp/s307-reconcile-test-cp.json',
+      );
+      jest.spyOn(realCp as any, 'enqueuePersist').mockImplementation(() => {});
+      const svc = new ReconciliationCollectorService(
+        mockEntityManager,
+        mockAssignmentRepo,
+        mockSecurityRepo,
+        mockSyncEventRepo,
+        mockTimezoneService,
+        realCp,
+        validator,
+      );
+
+      const sec = {
+        id: 42,
+        code: '600519',
+        status: SecurityStatus.ACTIVE,
+      } as Security;
+      mockSecurityRepo.findOne.mockImplementation(async ({ where }: any) =>
+        Array.isArray(where) ? sec : null,
+      );
+      mockAssignmentRepo.find.mockResolvedValue([
+        {
+          security: sec,
+          sourceConfig: { source: DataSource.QMT, formatCode: '600519.SH' },
+        },
+      ]);
+
+      // 1. Push 1d for 2026-11-12 -> only advances 1d checkpoint, NOT security-level checkpoint
+      const dayRes = await svc.pushBars({
+        source: 'qmt',
+        symbol: '600519.SH',
+        period: '1d',
+        bars: [
+          {
+            timestamp: Date.parse('2026-11-12T07:00:00Z'),
+            open: 1500,
+            high: 1520,
+            low: 1490,
+            close: 1510,
+            volume: 1000,
+          },
+        ],
+      });
+      expect(dayRes.checkpointAdvanced).toBe(false);
+      expect(realCp.getCheckpoint('qmt', '600519', '1d')?.verifiedUntil).toBe(
+        '2026-11-12',
+      );
+      expect(realCp.getCheckpoint('qmt', '600519', '5m')).toBeNull();
+
+      // 2. Push only 40/48 5m bars -> 5m checkpoint must NOT advance
+      const partial5mBars = Array.from({ length: 40 }, (_, i) => ({
+        timestamp: Date.parse('2026-11-12T01:35:00Z') + i * 300_000,
+        open: 1500,
+        high: 1510,
+        low: 1495,
+        close: 1505,
+        volume: 100,
+      }));
+      const partialRes = await svc.pushBars({
+        source: 'qmt',
+        symbol: '600519.SH',
+        period: '5m',
+        bars: partial5mBars,
+      });
+      expect(partialRes.checkpointAdvanced).toBe(false);
+      expect(realCp.getCheckpoint('qmt', '600519', '5m')).toBeNull();
+
+      // 3. generateManifest MUST still include 600519 with 5m (not skipped because of 1d!)
+      const manifest = await svc.generateManifest('qmt');
+      const item = manifest.items.find((i) => i.code === '600519');
+      expect(item).toBeDefined();
+      expect(item?.periods).toContain('5m');
+      expect(item?.periods).not.toContain('1d');
+
+      // 4. Push full 48 5m bars -> advances 5m and security checkpoint
+      const full5mBars = Array.from({ length: 48 }, (_, i) => ({
+        timestamp: Date.parse('2026-11-12T01:35:00Z') + i * 300_000,
+        open: 1500,
+        high: 1510,
+        low: 1495,
+        close: 1505,
+        volume: 100,
+      }));
+      const fullRes = await svc.pushBars({
+        source: 'qmt',
+        symbol: '600519.SH',
+        period: '5m',
+        bars: full5mBars,
+      });
+      expect(fullRes.checkpointAdvanced).toBe(true);
+      expect(realCp.getCheckpoint('qmt', '600519', '5m')?.verifiedUntil).toBe(
+        '2026-11-12',
+      );
+      expect(realCp.getCheckpoint('qmt', '600519')?.verifiedUntil).toBe(
+        '2026-11-12',
+      );
     });
 
     it('scales QMT volume from lots to canonical shares (x100) and rejects fractional lots', async () => {

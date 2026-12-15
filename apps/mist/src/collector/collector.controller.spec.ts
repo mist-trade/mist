@@ -31,12 +31,25 @@ describe('CollectorController collect endpoint (historical only)', () => {
       updateCheckpoint: jest.fn(),
       getCheckpoint: jest.fn(),
     };
+    const postMarketReconcileService = {
+      runPostMarketReconcile: jest.fn().mockResolvedValue({
+        targetTradingDay: '20260102',
+        status: 'PASSED',
+        checkedSecurities: 2,
+        retried: false,
+        initialGaps: [],
+        finalGaps: [],
+        errors: [],
+        sentToFeishu: false,
+      }),
+    };
     const controller = new CollectorController(
       securityService as any,
       registry as any,
       timezoneService as any,
       reconciliationService as any,
       checkpointManager as any,
+      postMarketReconcileService as any,
     );
 
     return {
@@ -47,6 +60,7 @@ describe('CollectorController collect endpoint (historical only)', () => {
       strategy,
       reconciliationService,
       checkpointManager,
+      postMarketReconcileService,
       timezoneService,
     };
   };
@@ -110,7 +124,16 @@ describe('CollectorController collect endpoint (historical only)', () => {
     expect(result).toEqual({ success: true, barsSaved: 10 });
   });
 
-  it('advances checkpoint watermark when collect successfully stores DAY bars', async () => {
+  it('delegates triggerPostMarketReconcile to postMarketReconcileService', async () => {
+    const { controller, postMarketReconcileService } = createHarness();
+    const report = await controller.triggerPostMarketReconcile();
+    expect(
+      postMarketReconcileService.runPostMarketReconcile,
+    ).toHaveBeenCalled();
+    expect(report.status).toBe('PASSED');
+  });
+
+  it('advances 1d period checkpoint watermark when collect stores DAY bars', async () => {
     const { controller, strategy, checkpointManager, timezoneService } =
       createHarness();
     strategy.collectForSecurity.mockResolvedValue(15);
@@ -131,6 +154,7 @@ describe('CollectorController collect endpoint (historical only)', () => {
       '600030',
       'tdx',
       '2026-01-02',
+      '1d',
     );
   });
 

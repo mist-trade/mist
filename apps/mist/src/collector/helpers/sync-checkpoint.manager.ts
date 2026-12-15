@@ -14,13 +14,32 @@ export interface SecurityCheckpoint {
   securityId: number;
   symbol: string;
   source: 'tdx' | 'qmt';
-  verifiedUntil: string; // 'YYYY-MM-DD'
+  period?: string;
+  verifiedUntil: string; // 'YYYYMMDD' or 'YYYY-MM-DD'
   updatedAt: string; // ISO 8601
 }
 
 export interface SyncCheckpointsFile {
   version: 1;
-  checkpoints: Record<string, SecurityCheckpoint>; // key: `${source}:${symbol}`
+  checkpoints: Record<string, SecurityCheckpoint>; // key: `${source}:${symbol}` or `${source}:${symbol}:${period}`
+}
+
+export function normalizeComparableDay(day: string): string {
+  return day.replace(/-/g, '').trim();
+}
+
+function formatCheckpointKey(
+  source: string,
+  symbol: string,
+  period?: string,
+): string {
+  const base = `${source.toLowerCase()}${CHECKPOINT_KEY_SEPARATOR}${symbol.toUpperCase()}`;
+  if (!period) {
+    return base;
+  }
+  const trimmed = period.trim();
+  const normalizedPeriod = trimmed === '1M' ? '1M' : trimmed.toLowerCase();
+  return `${base}${CHECKPOINT_KEY_SEPARATOR}${normalizedPeriod}`;
 }
 
 @Injectable()
@@ -139,10 +158,12 @@ export class SyncCheckpointManager implements OnModuleDestroy {
   public getCheckpoint(
     source: string,
     symbol: string,
+    period?: string,
   ): SecurityCheckpoint | null {
     const data = this.ensureLoaded();
-    const key = `${source.toLowerCase()}${CHECKPOINT_KEY_SEPARATOR}${symbol.toUpperCase()}`;
-    return data.checkpoints[key] ?? null;
+    return (
+      data.checkpoints[formatCheckpointKey(source, symbol, period)] ?? null
+    );
   }
 
   public updateCheckpoint(
@@ -150,25 +171,63 @@ export class SyncCheckpointManager implements OnModuleDestroy {
     symbol: string,
     source: string,
     verifiedUntil: string,
+    period?: string,
   ): void {
     const data = this.ensureLoaded();
-    const key = `${source.toLowerCase()}${CHECKPOINT_KEY_SEPARATOR}${symbol.toUpperCase()}`;
+    const key = formatCheckpointKey(source, symbol, period);
     const existing = data.checkpoints[key];
 
     // verifiedUntil 只能单调向前推进（不能倒退）
-    if (existing && existing.verifiedUntil >= verifiedUntil) {
+    if (
+      existing &&
+      normalizeComparableDay(existing.verifiedUntil) >=
+        normalizeComparableDay(verifiedUntil)
+    ) {
       return;
     }
+
+    const normalizedPeriod = period
+      ? period.trim() === '1M'
+        ? '1M'
+        : period.trim().toLowerCase()
+      : undefined;
 
     data.checkpoints[key] = {
       securityId,
       symbol: symbol.toUpperCase(),
       source: source.toLowerCase() as 'tdx' | 'qmt',
+      ...(normalizedPeriod ? { period: normalizedPeriod } : {}),
       verifiedUntil,
       updatedAt: new Date().toISOString(),
     };
 
     this.enqueuePersist(JSON.stringify(data, null, JSON_INDENT_SPACES));
+  }
+
+  /**
+   * 推进指定周期水位，并仅当 1d 与 5m 均到达目标交易日时推进标的级总水位。
+   */
+  public advancePeriodAndSecurityCheckpoint(
+    securityId: number,
+    symbol: string,
+    source: string,
+    tradingDay: string,
+    period: string,
+  ): boolean {
+    this.updateCheckpoint(securityId, symbol, source, tradingDay, period);
+    const dayCp = this.getCheckpoint(source, symbol, '1d');
+    const m5Cp = this.getCheckpoint(source, symbol, '5m');
+    const target = normalizeComparableDay(tradingDay);
+    if (
+      dayCp &&
+      m5Cp &&
+      normalizeComparableDay(dayCp.verifiedUntil) >= target &&
+      normalizeComparableDay(m5Cp.verifiedUntil) >= target
+    ) {
+      this.updateCheckpoint(securityId, symbol, source, tradingDay);
+      return true;
+    }
+    return false;
   }
 
   public getAllCheckpoints(): Record<string, SecurityCheckpoint> {

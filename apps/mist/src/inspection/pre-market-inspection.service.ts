@@ -1,4 +1,3 @@
-import { createHmac } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -16,6 +15,11 @@ import {
 import { isValidSecuritySourceFormatCode, toErrorMessage } from '@app/utils';
 import { TimezoneService } from '@app/timezone';
 
+import {
+  buildFeishuPostFromLines,
+  deliverFeishuOpsPost,
+  FeishuRichTextPost,
+} from '../common/feishu-ops-webhook.helper';
 import { QmtSource } from '../sources/qmt/qmt-source.service';
 import {
   BEIJING_DATE_SUFFIX,
@@ -654,38 +658,19 @@ export class PreMarketInspectionService {
     report: DividendInspectionReport,
     degradedReason?: string,
   ): Promise<boolean> {
-    const webhook =
-      this.configService.get<string>(
-        DIVIDEND_ENV_KEYS.OO_ALERT_FEISHU_WEBHOOK,
-      ) ||
-      this.configService.get<string>(
-        DIVIDEND_ENV_KEYS.NOTIFICATION_FEISHU_WEBHOOK,
-      );
-    if (!webhook) {
-      return false;
-    }
-    const secret =
-      this.configService.get<string>(
-        DIVIDEND_ENV_KEYS.OO_ALERT_FEISHU_SECRET,
-      ) ||
-      this.configService.get<string>(
-        DIVIDEND_ENV_KEYS.NOTIFICATION_FEISHU_SECRET,
-      ) ||
-      '';
-    return this.postFeishuPost(
-      webhook,
-      secret,
+    return deliverFeishuOpsPost(
+      this.configService,
       this.buildDividendFeishuPost(report, degradedReason),
+      this.logger,
+      'PreMarketInspection',
+      PRE_MARKET_INSPECTION_CONFIG.FEISHU_WEBHOOK_TIMEOUT_MS,
     );
   }
 
   private buildDividendFeishuPost(
     report: DividendInspectionReport,
     degradedReason?: string,
-  ): {
-    title: string;
-    content: ReadonlyArray<readonly { tag: 'text'; text: string }[]>;
-  } {
+  ): FeishuRichTextPost {
     const title =
       report.status === DIVIDEND_INSPECTION_STATUS.DEGRADED_QMT_UNAVAILABLE
         ? DIVIDEND_FEISHU_TITLES.DEGRADED
@@ -729,26 +714,11 @@ export class PreMarketInspectionService {
       rows.push(`❌ ${failure.code} (${failure.formatCode})：${failure.error}`);
     }
 
-    return {
-      title,
-      content: rows.flatMap((text, index) => {
-        const paragraph = [
-          { tag: DIVIDEND_QUERY_CONSTANTS.FEISHU_TEXT_TAG, text },
-        ] as const;
-        return index === rows.length - 1
-          ? [paragraph]
-          : [
-              paragraph,
-              [
-                { tag: DIVIDEND_QUERY_CONSTANTS.FEISHU_TEXT_TAG, text: '' },
-              ] as const,
-            ];
-      }),
-    };
+    return buildFeishuPostFromLines(title, rows);
   }
 
   /**
-   * Main entrypoint for 09:05 pre-market inspection.
+   * Main entrypoint for 09:00 pre-market 6-dimension inspection.
    */
   async runInspection(now?: Date): Promise<PreMarketInspectionReport> {
     const checkTime = now ?? this.timezoneService.getCurrentBeijingTime();
@@ -1319,31 +1289,26 @@ export class PreMarketInspectionService {
   async deliverFeishuReport(
     report: PreMarketInspectionReport,
   ): Promise<boolean> {
-    const webhook =
-      this.configService.get<string>('OO_ALERT_FEISHU_WEBHOOK') ||
-      this.configService.get<string>('NOTIFICATION_FEISHU_WEBHOOK');
-    if (!webhook) {
-      return false;
-    }
-    const secret =
-      this.configService.get<string>('OO_ALERT_FEISHU_SECRET') ||
-      this.configService.get<string>('NOTIFICATION_FEISHU_SECRET') ||
-      '';
-    return this.postFeishuPost(webhook, secret, this.buildFeishuPost(report));
+    return deliverFeishuOpsPost(
+      this.configService,
+      this.buildFeishuPost(report),
+      this.logger,
+      'PreMarketInspection',
+      PRE_MARKET_INSPECTION_CONFIG.FEISHU_WEBHOOK_TIMEOUT_MS,
+    );
   }
 
   /**
    * 从结构化报告构建飞书富文本（post）——飞书 text 不渲染 markdown，
    * post 的每个段落（[]）是一行，text 标签不支持加粗，用 emoji+状态词呈现。
    */
-  private buildFeishuPost(report: PreMarketInspectionReport): {
-    title: string;
-    content: ReadonlyArray<readonly { tag: 'text'; text: string }[]>;
-  } {
+  private buildFeishuPost(
+    report: PreMarketInspectionReport,
+  ): FeishuRichTextPost {
     const isPassed = report.overallStatus === 'PASSED';
     const title = isPassed
-      ? '🟢 09:05 盘前系统体检通过 (All Green)'
-      : '🔴 09:05 盘前体检发现异常 (需立即介入)';
+      ? '🟢 09:00 盘前系统体检通过 (All Green)'
+      : '🔴 09:00 盘前体检发现异常 (需立即介入)';
     const d = report.dimensions;
     const badge = (ok: boolean): string => (ok ? '🟢' : '🔴');
     const rows: string[] = [
@@ -1356,7 +1321,7 @@ export class PreMarketInspectionService {
     ];
     if (isPassed) {
       rows.push(
-        '全系统就绪，距离 09:15 订阅重置还有 10 分钟，距离 09:30 开盘还有 25 分钟。',
+        '全系统就绪，距离 09:15 订阅重置还有 15 分钟，距离 09:30 开盘还有 30 分钟。',
       );
     } else {
       rows.push('————', '⚠️ 故障详情与排查指引：');
@@ -1372,81 +1337,6 @@ export class PreMarketInspectionService {
         }
       }
     }
-    return {
-      title,
-      // 每行段落之间插入空文本段落，飞书 post 渲染为空行，方便区分各标题行。
-      content: rows.flatMap((text, index) => {
-        const paragraph = [{ tag: 'text', text }] as const;
-        return index === rows.length - 1
-          ? [paragraph]
-          : [paragraph, [{ tag: 'text', text: '' }] as const];
-      }),
-    };
-  }
-
-  private async postFeishuPost(
-    webhook: string,
-    secret: string,
-    post: {
-      title: string;
-      content: ReadonlyArray<readonly { tag: 'text'; text: string }[]>;
-    },
-  ): Promise<boolean> {
-    try {
-      const payload: Record<string, unknown> = {
-        msg_type: 'post',
-        content: { post: { zh_cn: post } },
-      };
-      const trimmed = secret.trim();
-      if (trimmed) {
-        // Keep signing clock injectable in tests via Date.now mock; production uses wall clock.
-        // Feishu official signing: HMAC key = `${timestamp}\n${secret}`, EMPTY message.
-        const timestamp = String(Math.floor(Date.now() / 1000));
-        const stringToSign = `${timestamp}\n${trimmed}`;
-        const sign = createHmac('sha256', stringToSign).digest('base64');
-        payload.timestamp = timestamp;
-        payload.sign = sign;
-      }
-      const res = await fetch(webhook, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(
-          PRE_MARKET_INSPECTION_CONFIG.FEISHU_WEBHOOK_TIMEOUT_MS,
-        ),
-      });
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => undefined);
-        this.logger.error(
-          `[PreMarketInspection] Feishu webhook returned HTTP ${res.status}`,
-        );
-        return false;
-      }
-      const json = (await res.json().catch(() => ({}))) as Record<
-        string,
-        unknown
-      >;
-      const code =
-        typeof json.StatusCode === 'number'
-          ? json.StatusCode
-          : typeof json.code === 'number'
-            ? json.code
-            : undefined;
-      if (code !== undefined && code !== 0) {
-        this.logger.error(
-          `[PreMarketInspection] Feishu webhook returned code=${code} msg=${String(json.msg ?? json.StatusMessage ?? '')}`,
-        );
-        return false;
-      }
-      this.logger.log(
-        '[PreMarketInspection] Successfully delivered report to Feishu',
-      );
-      return true;
-    } catch (err) {
-      this.logger.error(
-        `[PreMarketInspection] Failed to send report to Feishu: ${err}`,
-      );
-      return false;
-    }
+    return buildFeishuPostFromLines(title, rows);
   }
 }

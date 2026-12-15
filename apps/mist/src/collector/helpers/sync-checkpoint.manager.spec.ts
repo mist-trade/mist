@@ -102,4 +102,44 @@ describe('SyncCheckpointManager', () => {
       fs.unlinkSync(fallbackPath);
     }
   });
+
+  it('tracks per-period watermarks independently and advances security watermark only after 1d + 5m both reach day', async () => {
+    const manager = new SyncCheckpointManager(testFile);
+    expect(
+      manager.advancePeriodAndSecurityCheckpoint(
+        1,
+        '600519',
+        'qmt',
+        '20261112',
+        '1d',
+      ),
+    ).toBe(false);
+    expect(manager.getCheckpoint('qmt', '600519', '1d')?.verifiedUntil).toBe(
+      '20261112',
+    );
+    expect(manager.getCheckpoint('qmt', '600519', '5m')).toBeNull();
+    expect(manager.getCheckpoint('qmt', '600519')).toBeNull();
+
+    expect(
+      manager.advancePeriodAndSecurityCheckpoint(
+        1,
+        '600519',
+        'qmt',
+        '20261112',
+        '5m',
+      ),
+    ).toBe(true);
+    expect(manager.getCheckpoint('qmt', '600519')?.verifiedUntil).toBe(
+      '20261112',
+    );
+    await manager.flush();
+
+    const reloaded = new SyncCheckpointManager(testFile);
+    expect(reloaded.getCheckpoint('qmt', '600519', '1d')?.verifiedUntil).toBe(
+      '20261112',
+    );
+    expect(reloaded.getCheckpoint('qmt', '600519', '5m')?.verifiedUntil).toBe(
+      '20261112',
+    );
+  });
 });

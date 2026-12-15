@@ -34,6 +34,7 @@ import { TimezoneModule } from '@app/timezone';
 import { SyncCheckpointManager } from './helpers/sync-checkpoint.manager';
 import { KlineVerificationValidator } from './helpers/kline-verification.validator';
 import { ReconciliationCollectorService } from './reconciliation-collector.service';
+import { PostMarketReconcileService } from './post-market-reconcile.service';
 import {
   COLLECTION_STRATEGIES,
   CollectionStrategyRegistry,
@@ -87,6 +88,7 @@ export const COLLECTION_STRATEGIES_PROVIDER: Provider = {
     },
     KlineVerificationValidator,
     ReconciliationCollectorService,
+    PostMarketReconcileService,
   ],
   controllers: [CollectorController],
   exports: [
@@ -99,6 +101,7 @@ export const COLLECTION_STRATEGIES_PROVIDER: Provider = {
     SyncCheckpointManager,
     KlineVerificationValidator,
     ReconciliationCollectorService,
+    PostMarketReconcileService,
   ],
 })
 export class HistoricalCollectorModule {}

@@ -14,6 +14,7 @@ import { CollectionStrategyRegistry } from './strategies/collection-strategy.reg
 import { EastMoneyCollectionStrategy } from './strategies/east-money-collection.strategy';
 import { ReconciliationCollectorService } from './reconciliation-collector.service';
 import { SyncCheckpointManager } from './helpers/sync-checkpoint.manager';
+import { PostMarketReconcileService } from './post-market-reconcile.service';
 
 describe('Collector HTTP error boundary integration', () => {
   let app: INestApplication;
@@ -73,6 +74,12 @@ describe('Collector HTTP error boundary integration', () => {
           useValue: {
             getCheckpoint: jest.fn(),
             updateCheckpoint: jest.fn(),
+          },
+        },
+        {
+          provide: PostMarketReconcileService,
+          useValue: {
+            runPostMarketReconcile: jest.fn(),
           },
         },
       ],

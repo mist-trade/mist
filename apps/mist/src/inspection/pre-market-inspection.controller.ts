@@ -4,10 +4,10 @@ import { toErrorMessage } from '@app/utils';
 
 import {
   ASIA_SHANGHAI_TIMEZONE,
-  CRON_PRE_MARKET_DIVIDEND_CHECK_0900,
-  CRON_PRE_MARKET_INSPECTION_0905,
+  CRON_PRE_MARKET_PIPELINE_0900,
   TimezoneService,
 } from '@app/timezone';
+import { PostMarketReconcileService } from '../collector/post-market-reconcile.service';
 import {
   DividendInspectionReport,
   PreMarketInspectionReport,
@@ -15,10 +15,10 @@ import {
 } from './pre-market-inspection.service';
 
 /**
- * Pre-Market Automated Health Inspection Controller.
+ * Pre-Market Automated Serial Pipeline & Inspection Controller.
  *
- * Runs comprehensive 6-dimension health & readiness probe at 09:05 on A-share trading days,
- * and pushes inspection report cards directly to Feishu.
+ * Converges pre-market scheduling into a single 09:00 CST @Cron on trading days:
+ * Step 1: Ex-dividend refresh -> Step 2: Previous day gap direct backfill -> Step 3: 6-dim inspection.
  */
 @Controller(['schedule', 'v1/inspection'])
 export class PreMarketInspectionController {
@@ -27,29 +27,30 @@ export class PreMarketInspectionController {
   constructor(
     private readonly timezoneService: TimezoneService,
     private readonly preMarketInspectionService: PreMarketInspectionService,
+    private readonly postMarketReconcileService: PostMarketReconcileService,
   ) {}
 
-  /**
-   * 盘前 09:00 除权巡检 HTTP 手动触发入口
-   */
   @Post('dividend-check')
   async triggerDividendCheck(): Promise<DividendInspectionReport> {
     const now = this.timezoneService.getCurrentBeijingTime();
     return this.preMarketInspectionService.runDividendCheck(now);
   }
 
-  /**
-   * 盘前除权巡检任务：周一至周五 09:00 触发（北京时间）
-   */
-  @Cron(CRON_PRE_MARKET_DIVIDEND_CHECK_0900, {
-    name: 'schedule-pre-market-dividend-check-0900',
+  @Post('pre-market-inspection')
+  async triggerPreMarketInspection(): Promise<PreMarketInspectionReport> {
+    const now = this.timezoneService.getCurrentBeijingTime();
+    return this.preMarketInspectionService.runInspection(now);
+  }
+
+  @Cron(CRON_PRE_MARKET_PIPELINE_0900, {
+    name: 'schedule-pre-market-pipeline-0900',
     timeZone: ASIA_SHANGHAI_TIMEZONE,
   })
-  async handlePreMarketDividendCheck(): Promise<void> {
+  async handlePreMarketPipeline(): Promise<void> {
     const now = this.timezoneService.getCurrentBeijingTime();
     if (!(await this.timezoneService.isTradingDay(now))) {
       this.logger.debug(
-        'Skipping pre-market dividend check: not an A-share trading day',
+        'Skipping pre-market pipeline: not an A-share trading day',
       );
       return;
     }
@@ -58,53 +59,36 @@ export class PreMarketInspectionController {
       const report =
         await this.preMarketInspectionService.runDividendCheck(now);
       this.logger.log(
-        `[Schedule] event=pre_market_dividend_check_completed targetDate=${report.targetDate} ` +
-          `status=${report.status} checked=${report.checkedCount} refreshed=${report.refreshed.length} ` +
-          `skipped=${report.skipped.length} failed=${report.failed.length} sentToFeishu=${report.sentToFeishu}`,
+        `[Schedule] event=pre_market_dividend_check_completed targetDate=${report.targetDate} status=${report.status} refreshed=${report.refreshed.length} failed=${report.failed.length}`,
       );
     } catch (error) {
-      const message = toErrorMessage(error);
       this.logger.error(
-        `[Schedule] event=pre_market_dividend_check_failed error="${message}"`,
+        `[Schedule] event=pre_market_dividend_check_failed error="${toErrorMessage(error)}"`,
       );
     }
-  }
 
-  /**
-   * 盘前主动巡检 HTTP 触发入口（支持运维随时主动巡检并推送到飞书）
-   */
-  @Post('pre-market-inspection')
-  async triggerPreMarketInspection(): Promise<PreMarketInspectionReport> {
-    const now = this.timezoneService.getCurrentBeijingTime();
-    return this.preMarketInspectionService.runInspection(now);
-  }
-
-  /**
-   * 盘前主动巡检任务：周一至周五 09:05 触发（北京时间）
-   */
-  @Cron(CRON_PRE_MARKET_INSPECTION_0905, {
-    name: 'schedule-pre-market-inspection-0905',
-    timeZone: ASIA_SHANGHAI_TIMEZONE,
-  })
-  async handlePreMarketInspection(): Promise<void> {
-    const now = this.timezoneService.getCurrentBeijingTime();
-    if (!(await this.timezoneService.isTradingDay(now))) {
-      this.logger.debug(
-        'Skipping pre-market inspection: not an A-share trading day',
+    try {
+      const fallback =
+        await this.postMarketReconcileService.reconcilePreviousTradingDayGapsIfNeeded(
+          now,
+        );
+      this.logger.log(
+        `[Schedule] event=pre_market_gap_fallback_completed previousTradingDay=${fallback.previousTradingDay ?? 'none'} gaps=${fallback.gapsFound} errors=${fallback.errors.length}`,
       );
-      return;
+    } catch (error) {
+      this.logger.error(
+        `[Schedule] event=pre_market_gap_fallback_failed error="${toErrorMessage(error)}"`,
+      );
     }
 
     try {
       const report = await this.preMarketInspectionService.runInspection(now);
       this.logger.log(
-        `[Schedule] event=pre_market_inspection_completed targetDate=${report.targetDate} ` +
-          `status=${report.overallStatus} sentToFeishu=${report.sentToFeishu}`,
+        `[Schedule] event=pre_market_inspection_completed targetDate=${report.targetDate} status=${report.overallStatus} sentToFeishu=${report.sentToFeishu}`,
       );
     } catch (error) {
-      const message = toErrorMessage(error);
       this.logger.error(
-        `[Schedule] event=pre_market_inspection_failed error="${message}"`,
+        `[Schedule] event=pre_market_inspection_failed error="${toErrorMessage(error)}"`,
       );
     }
   }

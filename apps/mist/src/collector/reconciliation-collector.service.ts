@@ -14,6 +14,7 @@ import {
   Period,
   RealtimeSubscriptionAssignment,
   Security,
+  SecurityStatus,
 } from '@app/shared-data';
 import {
   ASIA_SHANGHAI_TIMEZONE,
@@ -28,9 +29,21 @@ import {
   KlineVerificationValidator,
   BarData,
 } from './helpers/kline-verification.validator';
-import { SyncCheckpointManager } from './helpers/sync-checkpoint.manager';
+import {
+  SyncCheckpointManager,
+  normalizeComparableDay,
+} from './helpers/sync-checkpoint.manager';
 import { addDays, subDays } from 'date-fns';
 import { toZonedTime } from 'date-fns-tz';
+
+export const CORE_EXPECTED_FIVE_MIN_BARS = 48;
+
+export interface ReconciliationSecurityTarget {
+  security: Security;
+  code: string;
+  formatCode: string;
+  source: 'tdx' | 'qmt';
+}
 
 export interface SyncManifestItem {
   securityId: number;
@@ -80,6 +93,70 @@ export class ReconciliationCollectorService {
   ) {}
 
   /**
+   * 解析指定 source 归属的所有活跃补水标的（含各源专属核心指数）
+   */
+  async resolveTargetSecurities(
+    source: 'tdx' | 'qmt',
+  ): Promise<Map<string, ReconciliationSecurityTarget>> {
+    const dataSourceEnum = source === 'tdx' ? DataSource.TDX : DataSource.QMT;
+    const assignments = await this.assignmentRepo.find({
+      relations: ['sourceConfig', 'security'],
+      where: {
+        sourceConfig: {
+          source: dataSourceEnum,
+        },
+      },
+    });
+
+    const securitiesMap = new Map<string, ReconciliationSecurityTarget>();
+    for (const a of assignments) {
+      if (
+        a.security &&
+        a.security.code &&
+        (a.security.status == null ||
+          a.security.status === SecurityStatus.ACTIVE)
+      ) {
+        const formatCode =
+          a.sourceConfig?.formatCode?.trim() || a.security.code;
+        securitiesMap.set(a.security.code, {
+          security: a.security,
+          code: a.security.code,
+          formatCode,
+          source,
+        });
+      }
+    }
+
+    const dedicatedIndices =
+      source === 'tdx' ? ['880003'] : ['000001', '399006', '000688'];
+    for (const idxCode of dedicatedIndices) {
+      if (!securitiesMap.has(idxCode)) {
+        const idxSec = await this.securityRepo.findOne({
+          where: { code: idxCode },
+          relations: ['sourceConfigs'],
+        });
+        if (
+          idxSec &&
+          (idxSec.status == null || idxSec.status === SecurityStatus.ACTIVE)
+        ) {
+          const config = idxSec.sourceConfigs?.find(
+            (c) => c.source === dataSourceEnum && c.enabled,
+          );
+          const formatCode = config?.formatCode?.trim() || idxSec.code;
+          securitiesMap.set(idxCode, {
+            security: idxSec,
+            code: idxCode,
+            formatCode,
+            source,
+          });
+        }
+      }
+    }
+
+    return securitiesMap;
+  }
+
+  /**
    * 生成指定边缘数据源的增量补全清单 (Sync Manifest)
    */
   async generateManifest(sourceParam: string): Promise<SyncManifestResponse> {
@@ -106,54 +183,10 @@ export class ReconciliationCollectorService {
     }
 
     const targetTradingDay = this.timezoneService.formatTradingDay(targetDate);
+    const comparableTarget = normalizeComparableDay(targetTradingDay);
 
-    // 1. 获取池子 B 归属于该 source 的所有活跃订阅标的
-    const dataSourceEnum = source === 'tdx' ? DataSource.TDX : DataSource.QMT;
-    const assignments = await this.assignmentRepo.find({
-      relations: ['sourceConfig', 'security'],
-      where: {
-        sourceConfig: {
-          source: dataSourceEnum,
-        },
-      },
-    });
-
-    const securitiesMap = new Map<
-      string,
-      { security: Security; formatCode: string }
-    >();
-    for (const a of assignments) {
-      if (a.security && a.security.code) {
-        const formatCode =
-          a.sourceConfig?.formatCode?.trim() || a.security.code;
-        securitiesMap.set(a.security.code, {
-          security: a.security,
-          formatCode,
-        });
-      }
-    }
-
-    // 2. 专属核心指数追加（严格各司其职）
-    const dedicatedIndices =
-      source === 'tdx' ? ['880003'] : ['000001', '399006', '000688'];
-    for (const idxCode of dedicatedIndices) {
-      if (!securitiesMap.has(idxCode)) {
-        const idxSec = await this.securityRepo.findOne({
-          where: { code: idxCode },
-          relations: ['sourceConfigs'],
-        });
-        if (idxSec) {
-          const config = idxSec.sourceConfigs?.find(
-            (c) => c.source === dataSourceEnum && c.enabled,
-          );
-          const formatCode = config?.formatCode?.trim() || idxSec.code;
-          securitiesMap.set(idxCode, {
-            security: idxSec,
-            formatCode,
-          });
-        }
-      }
-    }
+    // 1 & 2. 获取池子 B 活跃订阅标的及专属核心指数
+    const securitiesMap = await this.resolveTargetSecurities(source);
 
     // 3. 周期定义（方案 A：收敛为 DAY, 5m, 30m，排除 1m）
     const periods = ['1d', '5m', '30m'];
@@ -166,29 +199,41 @@ export class ReconciliationCollectorService {
       periods.push('1M');
     }
 
-    // 4. 根据 checkpoint 过滤缺口
+    // 4. 按 (source, code, period) 过滤缺口：避免 1d 已落库时误跳过缺帧的 5m
     const items: SyncManifestItem[] = [];
     for (const [code, entry] of securitiesMap.entries()) {
-      const checkpoint = this.checkpointManager.getCheckpoint(source, code);
-      if (checkpoint && checkpoint.verifiedUntil >= targetTradingDay) {
-        // 已推进到最新，无需补充
+      const missingPeriods = periods.filter((p) => {
+        const periodCp = this.checkpointManager.getCheckpoint(source, code, p);
+        return (
+          !periodCp ||
+          normalizeComparableDay(periodCp.verifiedUntil) < comparableTarget
+        );
+      });
+      if (missingPeriods.length === 0) {
         continue;
       }
 
-      let startDate: string;
-      if (checkpoint && checkpoint.verifiedUntil) {
-        startDate = checkpoint.verifiedUntil;
-      } else {
-        // 无检查点时默认回溯 30 天
-        const defaultBacktrackDate = subDays(targetDate, 30);
-        startDate = this.timezoneService.formatTradingDay(defaultBacktrackDate);
-      }
+      const earliestCp = missingPeriods
+        .map(
+          (p) =>
+            this.checkpointManager.getCheckpoint(source, code, p)
+              ?.verifiedUntil ??
+            this.checkpointManager.getCheckpoint(source, code)?.verifiedUntil,
+        )
+        .filter((d): d is string => Boolean(d))
+        .sort((a, b) =>
+          normalizeComparableDay(a).localeCompare(normalizeComparableDay(b)),
+        )[0];
+
+      const startDate =
+        earliestCp ??
+        this.timezoneService.formatTradingDay(subDays(targetDate, 30));
 
       items.push({
         securityId: entry.security.id,
         symbol: entry.formatCode,
         code,
-        periods,
+        periods: missingPeriods,
         startDate,
         endDate: targetTradingDay,
       });
@@ -338,21 +383,35 @@ export class ReconciliationCollectorService {
       await manager.save(CollectorSyncEvent, event);
     });
 
-    // 5. 推进检查点水位 (若为日级别，提取最新日K日期向前推进)
+    // 5. 按周期推进检查点水位；仅当当日 1d 与 5m(48根) 均达标后才推进标的级水位
     let checkpointAdvanced = false;
     let verifiedUntil: string | undefined;
-    if (periodEnum === Period.DAY && baseKInputs.length > 0) {
-      const latestBar = baseKInputs[baseKInputs.length - 1];
-      verifiedUntil = this.timezoneService.formatTradingDay(
-        latestBar.timestamp,
+    if (baseKInputs.length > 0) {
+      const latestDay = this.timezoneService.formatTradingDay(
+        baseKInputs[baseKInputs.length - 1].timestamp,
       );
-      this.checkpointManager.updateCheckpoint(
-        security.id,
-        security.code,
-        dto.source.toLowerCase(),
-        verifiedUntil,
-      );
-      checkpointAdvanced = true;
+      const periodKey = this.toPeriodCheckpointKey(periodEnum);
+      const eligible =
+        periodKey !== null &&
+        (periodEnum !== Period.FIVE_MIN ||
+          baseKInputs.filter(
+            (b) =>
+              this.timezoneService.formatTradingDay(b.timestamp) === latestDay,
+          ).length >= CORE_EXPECTED_FIVE_MIN_BARS);
+
+      if (eligible) {
+        checkpointAdvanced =
+          this.checkpointManager.advancePeriodAndSecurityCheckpoint(
+            security.id,
+            security.code,
+            dto.source.toLowerCase(),
+            latestDay,
+            periodKey,
+          );
+        if (checkpointAdvanced) {
+          verifiedUntil = latestDay;
+        }
+      }
     }
 
     return {
@@ -368,6 +427,23 @@ export class ReconciliationCollectorService {
       checkpointAdvanced,
       verifiedUntil,
     };
+  }
+
+  private toPeriodCheckpointKey(period: Period): string | null {
+    switch (period) {
+      case Period.DAY:
+        return '1d';
+      case Period.FIVE_MIN:
+        return '5m';
+      case Period.THIRTY_MIN:
+        return '30m';
+      case Period.WEEK:
+        return '1w';
+      case Period.MONTH:
+        return '1M';
+      default:
+        return null;
+    }
   }
 
   private resolvePeriod(p: string): Period {

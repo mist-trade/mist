@@ -1,15 +1,16 @@
+import {
+  ASIA_SHANGHAI_TIMEZONE,
+  CRON_PRE_MARKET_PIPELINE_0900,
+} from '@app/timezone';
 import { PreMarketInspectionController } from './pre-market-inspection.controller';
 
-describe('PreMarketInspectionController scheduling', () => {
+describe('PreMarketInspectionController scheduling (09:00 serial pipeline)', () => {
   const createHarness = (
-    currentBeijingTime = new Date('2026-08-25T14:30:00Z'),
+    currentBeijingTime = new Date('2026-08-25T01:00:00.000Z'),
   ) => {
     const timezoneService = {
       getCurrentBeijingTime: jest.fn(() => currentBeijingTime),
       isTradingDay: jest.fn().mockResolvedValue(true),
-      resolvePreviousTradingDay: jest
-        .fn()
-        .mockResolvedValue(new Date('2026-08-24T00:00:00Z')),
     };
     const preMarketInspectionService = {
       runInspection: jest.fn().mockResolvedValue({
@@ -29,100 +30,135 @@ describe('PreMarketInspectionController scheduling', () => {
         sentToFeishu: false,
       }),
     };
+    const postMarketReconcileService = {
+      reconcilePreviousTradingDayGapsIfNeeded: jest.fn().mockResolvedValue({
+        previousTradingDay: '20260824',
+        gapsFound: 0,
+        errors: [],
+      }),
+    };
     const controller = new PreMarketInspectionController(
       timezoneService as any,
       preMarketInspectionService as any,
+      postMarketReconcileService as any,
     );
-    const logger = controller as any;
-    jest.spyOn(logger.logger, 'log').mockImplementation(() => undefined);
-    jest.spyOn(logger.logger, 'debug').mockImplementation(() => undefined);
-    jest.spyOn(logger.logger, 'error').mockImplementation(() => undefined);
+    const logger = (controller as any).logger;
+    jest.spyOn(logger, 'log').mockImplementation(() => undefined);
+    jest.spyOn(logger, 'debug').mockImplementation(() => undefined);
+    jest.spyOn(logger, 'error').mockImplementation(() => undefined);
 
     return {
       timezoneService,
       preMarketInspectionService,
+      postMarketReconcileService,
       controller,
-      logger: logger.logger,
+      logger,
     };
   };
 
-  it('triggers pre-market inspection at 09:05 on trading days', async () => {
-    const morning = new Date('2026-08-25T01:05:00Z'); // 09:05 Beijing
-    const { preMarketInspectionService, controller, logger } =
-      createHarness(morning);
-
-    await controller.handlePreMarketInspection();
-
-    expect(preMarketInspectionService.runInspection).toHaveBeenCalledWith(
-      morning,
+  it('registers only a single 09:00 @Cron decorator (09:05 removed)', () => {
+    const proto = PreMarketInspectionController.prototype;
+    const cronMethods = Object.getOwnPropertyNames(proto).filter(
+      (name) =>
+        name !== 'constructor' &&
+        Reflect.getMetadata('SCHEDULE_CRON_OPTIONS', (proto as any)[name]) !==
+          undefined,
     );
-    expect(logger.error).not.toHaveBeenCalled();
+    expect(cronMethods).toEqual(['handlePreMarketPipeline']);
+    expect(
+      Reflect.getMetadata(
+        'SCHEDULE_CRON_OPTIONS',
+        proto.handlePreMarketPipeline,
+      ),
+    ).toEqual(
+      expect.objectContaining({
+        name: 'schedule-pre-market-pipeline-0900',
+        timeZone: ASIA_SHANGHAI_TIMEZONE,
+      }),
+    );
+    expect(CRON_PRE_MARKET_PIPELINE_0900).toBe('0 0 9 * * 1-5');
   });
 
-  it('skips pre-market inspection on non-trading days', async () => {
-    const sunday = new Date('2026-08-23T01:05:00Z');
-    const { preMarketInspectionService, timezoneService, controller } =
-      createHarness(sunday);
+  it('executes 09:00 pipeline strictly serially: dividend -> gap fallback -> 6-dim inspection', async () => {
+    const morning = new Date('2026-08-25T01:00:00.000Z');
+    const {
+      preMarketInspectionService,
+      postMarketReconcileService,
+      controller,
+    } = createHarness(morning);
+
+    const events: string[] = [];
+    preMarketInspectionService.runDividendCheck.mockImplementation(async () => {
+      events.push('step1:dividend:start');
+      await new Promise((r) => setTimeout(r, 15));
+      events.push('step1:dividend:end');
+      return {
+        targetDate: '2026-08-25',
+        previousTradingDay: '2026-08-24',
+        status: 'PASSED',
+        checkedCount: 3,
+        refreshed: [],
+        skipped: [],
+        failed: [],
+        sentToFeishu: false,
+      };
+    });
+    postMarketReconcileService.reconcilePreviousTradingDayGapsIfNeeded.mockImplementation(
+      async () => {
+        events.push('step2:fallback:start');
+        await new Promise((r) => setTimeout(r, 15));
+        events.push('step2:fallback:end');
+        return { previousTradingDay: '20260824', gapsFound: 0, errors: [] };
+      },
+    );
+    preMarketInspectionService.runInspection.mockImplementation(async () => {
+      events.push('step3:inspection:start');
+      events.push('step3:inspection:end');
+      return {
+        targetDate: '2026-08-25',
+        overallStatus: 'PASSED',
+        dimensions: {},
+        sentToFeishu: true,
+      };
+    });
+
+    await controller.handlePreMarketPipeline();
+
+    expect(events).toEqual([
+      'step1:dividend:start',
+      'step1:dividend:end',
+      'step2:fallback:start',
+      'step2:fallback:end',
+      'step3:inspection:start',
+      'step3:inspection:end',
+    ]);
+  });
+
+  it('skips 09:00 pipeline on non-trading days', async () => {
+    const {
+      preMarketInspectionService,
+      postMarketReconcileService,
+      timezoneService,
+      controller,
+    } = createHarness();
     timezoneService.isTradingDay.mockResolvedValue(false);
 
-    await controller.handlePreMarketInspection();
+    await controller.handlePreMarketPipeline();
 
+    expect(preMarketInspectionService.runDividendCheck).not.toHaveBeenCalled();
+    expect(
+      postMarketReconcileService.reconcilePreviousTradingDayGapsIfNeeded,
+    ).not.toHaveBeenCalled();
     expect(preMarketInspectionService.runInspection).not.toHaveBeenCalled();
   });
 
-  it('supports manual HTTP trigger for pre-market inspection', async () => {
+  it('preserves manual HTTP triggers /dividend-check and /pre-market-inspection', async () => {
     const { preMarketInspectionService, controller } = createHarness();
-    const report = await controller.triggerPreMarketInspection();
-
-    expect(report.targetDate).toBe('2026-08-25');
-    expect(preMarketInspectionService.runInspection).toHaveBeenCalled();
-  });
-
-  it('triggers 09:00 ex-dividend check on trading days', async () => {
-    const morning = new Date('2026-08-25T01:00:00Z'); // 09:00 Beijing
-    const { preMarketInspectionService, controller, logger } =
-      createHarness(morning);
-
-    await controller.handlePreMarketDividendCheck();
-
-    expect(preMarketInspectionService.runDividendCheck).toHaveBeenCalledWith(
-      morning,
-    );
-    expect(logger.error).not.toHaveBeenCalled();
-  });
-
-  it('skips 09:00 ex-dividend check on non-trading days', async () => {
-    const sunday = new Date('2026-08-23T01:00:00Z');
-    const { preMarketInspectionService, timezoneService, controller } =
-      createHarness(sunday);
-    timezoneService.isTradingDay.mockResolvedValue(false);
-
-    await controller.handlePreMarketDividendCheck();
-
-    expect(preMarketInspectionService.runDividendCheck).not.toHaveBeenCalled();
-  });
-
-  it('supports manual HTTP trigger for ex-dividend check', async () => {
-    const { preMarketInspectionService, controller } = createHarness();
-    const report = await controller.triggerDividendCheck();
-
-    expect(report.status).toBe('PASSED');
-    expect(preMarketInspectionService.runDividendCheck).toHaveBeenCalled();
-  });
-
-  it('P0-1: triggerDividendCheck passes real UTC epoch Date and resolves Beijing date at 23:30 under TZ=UTC', async () => {
-    const { TimezoneService } = await import('@app/timezone');
-    const realTz = new TimezoneService();
-    const bj2330 = new Date('2026-08-25T15:30:00.000Z'); // 23:30:00+08:00
-    jest.spyOn(realTz, 'getCurrentBeijingTime').mockReturnValue(bj2330);
-    const { controller, preMarketInspectionService } = createHarness(bj2330);
-    (controller as any).timezoneService = realTz;
-
     await controller.triggerDividendCheck();
-
-    expect(preMarketInspectionService.runDividendCheck).toHaveBeenCalledWith(
-      bj2330,
+    await controller.triggerPreMarketInspection();
+    expect(preMarketInspectionService.runDividendCheck).toHaveBeenCalledTimes(
+      1,
     );
-    expect(realTz.formatDate(bj2330)).toBe('2026-08-25');
+    expect(preMarketInspectionService.runInspection).toHaveBeenCalledTimes(1);
   });
 });

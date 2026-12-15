@@ -11,11 +11,9 @@ import {
 } from './trading-session.util';
 
 import {
-  CRON_PRE_MARKET_DIVIDEND_CHECK_0900,
-  CRON_PRE_MARKET_INSPECTION_0905,
+  CRON_PRE_MARKET_PIPELINE_0900,
   CRON_SUBSCRIPTION_RESET_0915,
-  CRON_MARKET_BREADTH_NIGHTLY_2130,
-  CRON_PRE_MARKET_STRATEGY_WARMUP_0920,
+  CRON_POST_MARKET_RECONCILE_1515,
 } from './cron-schedules.constants';
 
 /** Build a Date for a specific Asia/Shanghai wall-clock time (no DST, fixed +8). */
@@ -69,19 +67,15 @@ describe('trading-session.util isIntradayAddWindow', () => {
 });
 
 describe('cron-schedules.const', () => {
-  it('exports valid 5 or 6-part cron expressions', () => {
+  it('exports exactly the 3 canonical trading-day cron expressions', () => {
     const cronRegex = /^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(\S+))?$/;
-    expect(CRON_PRE_MARKET_DIVIDEND_CHECK_0900).toMatch(cronRegex);
-    expect(CRON_PRE_MARKET_INSPECTION_0905).toMatch(cronRegex);
+    expect(CRON_PRE_MARKET_PIPELINE_0900).toMatch(cronRegex);
     expect(CRON_SUBSCRIPTION_RESET_0915).toMatch(cronRegex);
-    expect(CRON_MARKET_BREADTH_NIGHTLY_2130).toMatch(cronRegex);
-    expect(CRON_PRE_MARKET_STRATEGY_WARMUP_0920).toMatch(cronRegex);
+    expect(CRON_POST_MARKET_RECONCILE_1515).toMatch(cronRegex);
 
-    expect(CRON_PRE_MARKET_DIVIDEND_CHECK_0900).toBe('0 0 9 * * 1-5');
-    expect(CRON_PRE_MARKET_INSPECTION_0905).toBe('0 5 9 * * 1-5');
+    expect(CRON_PRE_MARKET_PIPELINE_0900).toBe('0 0 9 * * 1-5');
     expect(CRON_SUBSCRIPTION_RESET_0915).toBe('0 15 9 * * 1-5');
-    expect(CRON_MARKET_BREADTH_NIGHTLY_2130).toBe('30 21 * * 1-5');
-    expect(CRON_PRE_MARKET_STRATEGY_WARMUP_0920).toBe('0 20 9 * * 1-5');
+    expect(CRON_POST_MARKET_RECONCILE_1515).toBe('0 15 15 * * 1-5');
   });
 });
 
