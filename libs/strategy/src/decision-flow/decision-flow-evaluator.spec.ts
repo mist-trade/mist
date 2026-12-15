@@ -6,7 +6,6 @@ import { DecisionFlowEvaluator } from './decision-flow-evaluator';
 import { extractPivotEvidence } from './decision-pivot-evidence';
 import { renderTraceChainOf } from '../trading-shared';
 import type { DecisionFlowNode } from './decision-flow.types';
-import { DecisionExecutionTraceBuilder } from './decision-trace-builder';
 import { LegacyStrategyCompiler } from './legacy-strategy-compiler';
 import { LegacyRuleDslPlugin } from '../factor/plugins/legacy-rule-dsl.plugin';
 import { FACTOR_EVALUATION_SCOPE_SYMBOL } from '../strategy.constants';
@@ -397,39 +396,6 @@ describe('Phase 2: Decision Flow Engine', () => {
         zd: 10.5,
         zg: 12.8,
       });
-    });
-  });
-
-  describe('DecisionExecutionTraceBuilder', () => {
-    it('builds structured snapshot and informative human-readable summary without confidence badges', () => {
-      const result = {
-        status: 'SIGNAL_EMITTED' as const,
-        action: 'BUY' as const,
-        signalTag: 'BREAKOUT_RESONANCE',
-        reason: '决策流信号发射 (买入/开仓)',
-        trace: [
-          {
-            nodeId: 'guard_1',
-            type: 'GUARD' as const,
-            name: '财务安全门禁',
-            action: 'BUY' as const,
-            reason: 'ROE达标',
-          },
-          {
-            nodeId: 'term_1',
-            type: 'TERMINAL' as const,
-            action: 'BUY' as const,
-            signalTag: 'BREAKOUT_RESONANCE',
-          },
-        ],
-      };
-
-      const snapshot = DecisionExecutionTraceBuilder.buildSnapshot(result);
-      expect(snapshot.summary).not.toMatch(/\[(HIGH|MEDIUM|LOW)/);
-      expect(snapshot.summary).not.toContain('%');
-      expect(snapshot.summary).toBe(
-        '门禁[财务安全门禁]通过 -> 触发买入信号 [BREAKOUT_RESONANCE]',
-      );
     });
   });
 

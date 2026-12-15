@@ -2,6 +2,7 @@ import {
   buildOvernightAuctionGroupKey,
   buildPortfolioAlertDedupeKeyV1,
   decodePortfolioAlertPayloadV1,
+  groupAlertDeliveriesWithOvernightAuction,
   isOvernightAuctionIntentPayload,
   isOvernightAuctionSettlementFillPayload,
   isPortfolioFillCategory,
@@ -623,6 +624,108 @@ describe('portfolio-alert.contract (V1)', () => {
           },
         ]),
       ).toBe(401);
+    });
+
+    it('groups overnight-auction intents together and keeps non-auction or settlement events standalone', () => {
+      const effectiveTime = new Date('2026-12-15T07:01:00.000Z');
+      const result = groupAlertDeliveriesWithOvernightAuction([
+        {
+          item: { id: 1 },
+          definitionId: 26,
+          securityId: 501,
+          regularGroupKey: 'regular:501:1',
+          effectiveTime,
+          tradingDay: '2026-12-15',
+          portfolioAlertRaw: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+            securityCode: '510300.SH',
+            period: 1440,
+            tickKind: 'MARKET_CLOSE_1500',
+            effectiveTime: effectiveTime.toISOString(),
+            tradingDay: '2026-12-15',
+            strategyId: 'cys-cyc-dual-core',
+            intent: {
+              side: 'SELL',
+              targetWeight: 0,
+              referencePrice: 4.1,
+              executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+            },
+          },
+        },
+        {
+          item: { id: 2 },
+          definitionId: 26,
+          securityId: 401,
+          regularGroupKey: 'regular:401:2',
+          effectiveTime,
+          tradingDay: '2026-12-15',
+          portfolioAlertRaw: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+            securityCode: '159915.SZ',
+            period: 1440,
+            tickKind: 'MARKET_CLOSE_1500',
+            effectiveTime: effectiveTime.toISOString(),
+            tradingDay: '2026-12-15',
+            strategyId: 'cys-cyc-dual-core',
+            intent: {
+              side: 'BUY',
+              targetWeight: 0.95,
+              referencePrice: 2.3,
+              executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+            },
+          },
+        },
+        {
+          item: { id: 3 },
+          definitionId: 26,
+          securityId: 401,
+          regularGroupKey: 'regular:401:3',
+          effectiveTime,
+          tradingDay: '2026-12-15',
+          portfolioAlertRaw: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+            securityCode: '159915.SZ',
+            period: 5,
+            tickKind: 'BAR_CLOSE_5M',
+            effectiveTime: effectiveTime.toISOString(),
+            tradingDay: '2026-12-15',
+            strategyId: 'cys-cyc-dual-core',
+            fill: {
+              side: 'BUY',
+              quantity: 100,
+              priceLi: '2300',
+              grossAmountLi: '230000',
+              feesLi: '0',
+              netAmountLi: '-230000',
+              fillTime: effectiveTime.toISOString(),
+              executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+            },
+          },
+        },
+        {
+          item: { id: 4 },
+          definitionId: 26,
+          securityId: 402,
+          regularGroupKey: 'regular:402:4',
+          effectiveTime,
+          tradingDay: '2026-12-15',
+          portfolioAlertRaw: null,
+        },
+      ]);
+
+      expect(result).toHaveLength(3);
+      expect(result[0]?.isOvernightAuction).toBe(true);
+      expect(result[0]?.descriptor.securityId).toBe(401);
+      expect(result[0]?.members.map((item) => item.id)).toEqual([1, 2]);
+      expect(result[1]?.isOvernightAuction).toBe(false);
+      expect(result[1]?.groupKey).toBe('regular:401:3');
+      expect(result[1]?.members.map((item) => item.id)).toEqual([3]);
+      expect(result[2]?.isOvernightAuction).toBe(false);
+      expect(result[2]?.groupKey).toBe('regular:402:4');
+      expect(result[2]?.members.map((item) => item.id)).toEqual([4]);
     });
   });
 });

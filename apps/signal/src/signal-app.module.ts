@@ -52,6 +52,7 @@ import { SignalRegistryModule } from './signal-registry.module';
           password: configService.get<string>('mysql_server_password'),
           database: configService.get<string>('mysql_server_database'),
           timezone: '+08:00',
+          dateStrings: ['DATE'],
           synchronize: false,
           logging: configService.get('NODE_ENV') !== 'production',
           entities: [...MIST_ENTITIES],

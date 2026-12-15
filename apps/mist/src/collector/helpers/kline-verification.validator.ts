@@ -103,68 +103,6 @@ export class KlineVerificationValidator {
   }
 
   /**
-   * Level 3: 跨周期三维对账校验（日K vs 48根5m K线）
-   */
-  public verifyCrossPeriodConsistency(
-    dayBar: BarData,
-    fiveMinBars: BarData[],
-  ): VerificationResult {
-    const errors: string[] = [];
-    if (fiveMinBars.length === 0) {
-      errors.push('Cannot verify cross-period consistency with empty 5m bars');
-      return { passed: false, errors, warnings: [] };
-    }
-
-    const first5m = fiveMinBars[0];
-    const last5m = fiveMinBars[fiveMinBars.length - 1];
-
-    let maxHigh = -Infinity;
-    let minLow = Infinity;
-    let sumVolume = 0;
-
-    for (const b of fiveMinBars) {
-      if (b.high > maxHigh) maxHigh = b.high;
-      if (b.low < minLow) minLow = b.low;
-      sumVolume += b.volume;
-    }
-
-    const EPSILON = 1e-4;
-
-    if (Math.abs(dayBar.open - first5m.open) > EPSILON) {
-      errors.push(
-        `Cross-period open mismatch: day.open=${dayBar.open}, first_5m.open=${first5m.open}`,
-      );
-    }
-    if (Math.abs(dayBar.close - last5m.close) > EPSILON) {
-      errors.push(
-        `Cross-period close mismatch: day.close=${dayBar.close}, last_5m.close=${last5m.close}`,
-      );
-    }
-    if (Math.abs(dayBar.high - maxHigh) > EPSILON) {
-      errors.push(
-        `Cross-period high mismatch: day.high=${dayBar.high}, 5m.maxHigh=${maxHigh}`,
-      );
-    }
-    if (Math.abs(dayBar.low - minLow) > EPSILON) {
-      errors.push(
-        `Cross-period low mismatch: day.low=${dayBar.low}, 5m.minLow=${minLow}`,
-      );
-    }
-    // 成交量在保留精度的浮点累计下允许极微小量差
-    if (Math.abs(dayBar.volume - sumVolume) > 1.0) {
-      errors.push(
-        `Cross-period volume mismatch: day.volume=${dayBar.volume}, 5m.sumVolume=${sumVolume}`,
-      );
-    }
-
-    return {
-      passed: errors.length === 0,
-      errors,
-      warnings: [],
-    };
-  }
-
-  /**
    * Level 4: 停牌免死判定
    */
   public isSuspendedExempt(security: Security, barCount: number): boolean {

@@ -938,14 +938,3 @@ export class ChannelLifecycleEngine {
     return { phaseA, sequential };
   }
 }
-
-// ============================================================================
-// 四、向后兼容别名导出（Backward-Compatibility Aliases）
-// ============================================================================
-
-export const BiChannelLifecycleEngine = ChannelLifecycleEngine;
-export const BiStateMachine = ChannelStateMachine;
-export type BiChannelLifecycleStrategy<
-  T extends ChannelElement,
-  R,
-> = ChannelLifecycleStrategy<T, R>;

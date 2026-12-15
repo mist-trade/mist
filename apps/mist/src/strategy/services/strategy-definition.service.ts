@@ -116,7 +116,7 @@ export class StrategyDefinitionService {
           `Strategy definition ${definition.id} current version ${definition.currentVersionId} is missing or belongs to another definition`,
         );
       }
-      this.validateStoredVersion(definition, version, false);
+      this.validateStoredVersion(definition, version);
     }
     return definitions;
   }
@@ -154,7 +154,7 @@ export class StrategyDefinitionService {
           definition,
           versionRepository,
         );
-        this.validateStoredVersion(definition, version, true);
+        this.validateStoredVersion(definition, version);
         definition.status = StrategyStatus.ENABLED;
         return await definitionRepository.save(definition);
       },
@@ -183,7 +183,7 @@ export class StrategyDefinitionService {
       order: { versionNumber: 'DESC' },
     });
     for (const version of versions) {
-      this.validateStoredVersion(definition, version, false);
+      this.validateStoredVersion(definition, version);
     }
     return versions;
   }
@@ -230,19 +230,17 @@ export class StrategyDefinitionService {
       definition,
       repository,
     );
-    this.validateStoredVersion(definition, version, false);
+    this.validateStoredVersion(definition, version);
   }
 
   /**
    * Kind-dispatched rule validation for persisted versions. All kinds compile
    * through the shared stored-definition compiler (decision flow is the only
-   * runtime shape); `rule_dsl` realtime registration additionally applies the
-   * quantity HIL gate.
+   * runtime shape).
    */
   private validateStoredVersion(
     definition: StrategyDefinition,
     version: StrategyVersion,
-    forRealtime: boolean,
   ): void {
     if (
       definition.kind === StrategyKind.DECISION_FLOW ||
@@ -253,10 +251,6 @@ export class StrategyDefinitionService {
         version.rule,
         version.signalKind,
       );
-      return;
-    }
-    if (forRealtime) {
-      this.executionPlanService.compileForRealtimeRegistration(version);
       return;
     }
     this.executionPlanService.compileStoredVersion(version);

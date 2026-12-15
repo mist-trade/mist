@@ -1,5 +1,6 @@
 import type { RealtimeStrategyMode } from '@app/config';
 import type { BaseHealthVo, HealthStatus } from '@app/transport';
+import type { PortfolioIncompleteSliceRecord } from '../realtime/portfolio/realtime-portfolio-host.types';
 
 export interface SignalPortfolioHealthVo {
   readonly mode: RealtimeStrategyMode;
@@ -11,6 +12,8 @@ export interface SignalPortfolioHealthVo {
   readonly activeLockoutCount: number;
   readonly hasPendingNextBarBatch: boolean;
   readonly reconciliationMismatchCount: number;
+  readonly incompleteSliceCount: number;
+  readonly lastIncompleteSlice: PortfolioIncompleteSliceRecord | null;
   readonly lastHydratedAt: string | null;
   readonly lastFailureCode: string | null;
 }

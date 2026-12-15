@@ -123,6 +123,7 @@ export function mockModeModulesForMode(
               password: configService.get('mysql_server_password'),
               database: configService.get('mysql_server_database'),
               timezone: '+08:00',
+              dateStrings: ['DATE'],
               synchronize: false,
               logging: configService.get('NODE_ENV') !== 'production',
               entities: [...MIST_ENTITIES],

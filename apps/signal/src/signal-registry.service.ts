@@ -1,7 +1,6 @@
 import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import {
-  DataSource,
   Security,
   StrategyDefinition,
   StrategyRuleSchemaVersion,
@@ -12,12 +11,10 @@ import {
   compileStoredDefinitionVersion,
   StoredDefinitionCompileError,
 } from '@app/strategy';
-import type { StrategyRealtimeSource } from '@app/market-data';
 import { In, Repository } from 'typeorm';
 import type { SignalRegistryRefreshV1 } from '@app/contracts';
 import { HealthStateService } from './health/health-state.service';
 import type {
-  RealtimeStrategyExecutionPlan,
   SignalRegistryDefinition,
   SignalRegistryExecutionPlan,
   SignalRegistrySnapshot,
@@ -129,54 +126,6 @@ export class SignalRegistryService implements OnApplicationBootstrap {
   subscribe(listener: (snapshot: SignalRegistrySnapshot) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
-  }
-
-  executionPlansFor(
-    securityId: number,
-    source: StrategyRealtimeSource,
-  ): readonly RealtimeStrategyExecutionPlan[] {
-    const snapshot = this.current;
-    const plans = [...snapshot.definitions.values()]
-      .filter(
-        (definition) =>
-          definition.securityIds.has(securityId) &&
-          definition.sources.includes(source as DataSource),
-      )
-      .flatMap((definition) =>
-        definition.periods
-          .filter(
-            (period) =>
-              period === 1 ||
-              period === 5 ||
-              period === 15 ||
-              period === 30 ||
-              period === 60 ||
-              period === 1440,
-          )
-          .map((period) => {
-            const periodPlan =
-              definition.plansByPeriod?.[period] ?? definition.executionPlan;
-            const filteredSurveillance = (
-              periodPlan.surveillancePeriods ?? []
-            ).filter((survPeriod) => survPeriod < period);
-            return Object.freeze({
-              definitionId: definition.definitionId,
-              versionId: definition.versionId,
-              source,
-              period,
-              ...periodPlan,
-              surveillancePeriods: filteredSurveillance,
-              ruleSnapshot: definition.ruleSnapshot,
-            } as RealtimeStrategyExecutionPlan);
-          }),
-      )
-      .sort(
-        (left, right) =>
-          left.definitionId - right.definitionId ||
-          left.versionId - right.versionId ||
-          left.period - right.period,
-      );
-    return Object.freeze(plans);
   }
 
   refreshDefinition(
@@ -368,9 +317,12 @@ function compileRegistryDefinition(
     ...(compiled.portfolioAssembly !== undefined
       ? { portfolioAssembly: compiled.portfolioAssembly }
       : {}),
+    ...(compiled.ledgerEpoch !== undefined
+      ? { ledgerEpoch: compiled.ledgerEpoch }
+      : {}),
   };
   let plansByPeriod: Record<number, SignalRegistryExecutionPlan> | undefined;
-  if (supportedPeriods.length > 1) {
+  if (supportedPeriods.length > 1 && compiled.portfolioAssembly === undefined) {
     plansByPeriod = {};
     for (const period of supportedPeriods) {
       const perPeriodCompiled = compileStoredDefinitionVersion({
@@ -389,8 +341,8 @@ function compileRegistryDefinition(
           perPeriodCompiled.externalContextRequirements,
         surveillancePeriods: perPeriodCompiled.surveillancePeriods,
         sourceKind: perPeriodCompiled.sourceKind,
-        ...(perPeriodCompiled.portfolioAssembly !== undefined
-          ? { portfolioAssembly: perPeriodCompiled.portfolioAssembly }
+        ...(perPeriodCompiled.ledgerEpoch !== undefined
+          ? { ledgerEpoch: perPeriodCompiled.ledgerEpoch }
           : {}),
       });
     }

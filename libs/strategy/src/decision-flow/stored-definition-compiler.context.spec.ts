@@ -653,6 +653,62 @@ describe('stored definition compiler — portfolioAssemblyId protocol', () => {
     }
   });
 
+  it('validates lotSizeBySecurity, sourcesBySecurity, and ledgerEpoch/effectiveFrom at compile time', () => {
+    const compiled = compileStoredDefinitionVersion({
+      kind: 'decision_flow',
+      rule: {
+        portfolioAssemblyId: 'synthetic.multi_source.v1',
+        ledgerEpoch: '2026-12-10',
+        options: {
+          lotSizeBySecurity: { '000001.SH': 1, '518880.SH': 100 },
+          sourcesBySecurity: { '000001.SH': ['qmt'], '880003': 'tdx' },
+        },
+      },
+    });
+    expect(compiled.ledgerEpoch).toBe('2026-12-10');
+    expect(compiled.portfolioAssembly?.lotSizeBySecurity).toEqual({
+      '000001.SH': 1,
+      '518880.SH': 100,
+    });
+    expect(compiled.portfolioAssembly?.sourcesBySecurity).toEqual({
+      '000001.SH': ['qmt'],
+      '880003': ['tdx'],
+    });
+
+    const invalidConfigs: Record<string, unknown>[] = [
+      {
+        portfolioAssemblyId: 'valid.id',
+        options: { lotSizeBySecurity: { '': 100 } },
+      },
+      {
+        portfolioAssemblyId: 'valid.id',
+        options: { lotSizeBySecurity: { '000001.SH': -1 } },
+      },
+      {
+        portfolioAssemblyId: 'valid.id',
+        options: { sourcesBySecurity: { '000001.SH': [] } },
+      },
+      {
+        portfolioAssemblyId: 'valid.id',
+        options: { sourcesBySecurity: { '000001.SH': ['bogus'] } },
+      },
+      {
+        portfolioAssemblyId: 'valid.id',
+        ledgerEpoch: '2026-02-30',
+      },
+      {
+        portfolioAssemblyId: 'valid.id',
+        effectiveFrom: '2026-12-10T10:00:00', // missing timezone
+      },
+    ];
+    for (const rule of invalidConfigs) {
+      const err = captureCompileError(() =>
+        compileStoredDefinitionVersion({ kind: 'decision_flow', rule }),
+      );
+      expect(err.code).toBe('DECISION_FLOW_RULE_INVALID');
+    }
+  });
+
   it('keeps regular decision_flow rules unchanged without portfolioAssembly', () => {
     factorPluginRegistry.register(pluginWith('plugin.regular', { 5: 30 }));
     const compiled = compileStoredDefinitionVersion({

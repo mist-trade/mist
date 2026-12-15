@@ -397,36 +397,6 @@ export class HistoricalBarSource {
     }
     return merged;
   }
-
-  /** 预热段多周期归并（纯函数）：供 drive 内部与单测使用。 */
-  public static mergeByAvailability(
-    streams: ReadonlyMap<number, readonly StrategyBar[]>,
-  ): readonly StrategyBar[] {
-    const queues = new Map<number, StrategyBar[]>();
-    for (const [period, bars] of streams) {
-      queues.set(period, [...bars]);
-    }
-    const merged: StrategyBar[] = [];
-    for (;;) {
-      let best: { period: number; index: number; key: number } | null = null;
-      for (const [period, bars] of queues) {
-        const head = bars[0];
-        if (!head) continue;
-        const key = availabilityKey(head).getTime();
-        if (
-          best === null ||
-          key < best.key ||
-          (key === best.key && period < best.period)
-        ) {
-          best = { period, index: 0, key };
-        }
-      }
-      if (!best) break;
-      const bars = queues.get(best.period)!;
-      merged.push(bars.shift()!);
-    }
-    return merged;
-  }
 }
 
 /** 给定时刻所在上海日期的零点（上海无夏令时：UTC+8 固定偏移）。 */

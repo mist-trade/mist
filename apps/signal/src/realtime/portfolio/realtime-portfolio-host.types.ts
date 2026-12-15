@@ -8,8 +8,8 @@ import type {
 import type {
   BrokerFillRecord,
   BrokerRejectionRecord,
-  ContextBlackboardEvaluator,
   DecisionFlowCapturedSignal,
+  EngineTickKind,
   PortfolioExitSignalEvent,
   PortfolioStepResult,
   RealtimeHydrationSummary,
@@ -27,8 +27,18 @@ export interface RealtimePortfolioTriggerInput {
   readonly sealedBar: StrategyBar | null;
 }
 
-export interface RealtimePortfolioDecisionOutput {
+interface RealtimePortfolioStepPayload {
   readonly mode: RealtimeStrategyMode;
+  readonly steps: readonly PortfolioStepResult[];
+  readonly alphaSignals: readonly DecisionFlowCapturedSignal[];
+  readonly exitSignals: readonly PortfolioExitSignalEvent[];
+  readonly fills: readonly BrokerFillRecord[];
+  readonly rejections: readonly BrokerRejectionRecord[];
+  readonly candidates: readonly ShadowStrategyCandidate[];
+}
+
+export interface RealtimePortfolioDecisionOutput
+  extends RealtimePortfolioStepPayload {
   readonly trigger: {
     readonly securityId: number;
     readonly securityCode: SecurityCode;
@@ -38,24 +48,12 @@ export interface RealtimePortfolioDecisionOutput {
     readonly outcome: 'sealed' | 'discarded';
   };
   readonly ingestStatus: RealtimeIngestStatus;
-  readonly steps: readonly PortfolioStepResult[];
-  readonly alphaSignals: readonly DecisionFlowCapturedSignal[];
-  readonly exitSignals: readonly PortfolioExitSignalEvent[];
-  readonly fills: readonly BrokerFillRecord[];
-  readonly rejections: readonly BrokerRejectionRecord[];
-  readonly candidates: readonly ShadowStrategyCandidate[];
 }
 
-export interface RealtimePortfolioFlushOutput {
-  readonly mode: RealtimeStrategyMode;
+export interface RealtimePortfolioFlushOutput
+  extends RealtimePortfolioStepPayload {
   readonly targetEffectiveMs: number;
   readonly flushedBucketCount: number;
-  readonly steps: readonly PortfolioStepResult[];
-  readonly alphaSignals: readonly DecisionFlowCapturedSignal[];
-  readonly exitSignals: readonly PortfolioExitSignalEvent[];
-  readonly fills: readonly BrokerFillRecord[];
-  readonly rejections: readonly BrokerRejectionRecord[];
-  readonly candidates: readonly ShadowStrategyCandidate[];
 }
 
 /**
@@ -138,9 +136,39 @@ export interface PortfolioHydrationResult {
   readonly reconciliation: PortfolioFillReconciliationReport | null;
 }
 
-export interface RealtimePortfolioHostRuntimeConfig {
+export interface PortfolioIncompleteSliceRecord {
+  readonly effectiveTime: string;
+  readonly tickKind: EngineTickKind;
+  readonly expectedCodes: readonly SecurityCode[];
+  readonly arrivedCodes: readonly SecurityCode[];
+  readonly missingCodes: readonly SecurityCode[];
+}
+
+export interface PendingIntentPreviewDiagnostic {
+  readonly strategyId: string;
+  readonly securityCode: SecurityCode;
+  readonly previewDirection: 'BUY' | 'SELL' | 'SKIP';
+  readonly estimatedShares: number;
+  readonly estimatedAmountLi: string;
+  readonly estimatedAmountYuan: number;
+  readonly referencePriceYuan: number;
+  readonly skipReason: string | null;
+}
+
+export interface PendingBatchDiagnosticSnapshot {
+  readonly signalTime: string;
+  readonly sellOrders: readonly Record<string, unknown>[];
+  readonly presizedCashBufferBuys: readonly Record<string, unknown>[];
+  readonly finalIntents: readonly Record<string, unknown>[];
+  readonly intentPreviews: readonly PendingIntentPreviewDiagnostic[];
+}
+
+export interface SignalPortfolioDiagnosticVo {
   readonly mode: RealtimeStrategyMode;
-  readonly seedCapitalYuan: number;
-  readonly flushGraceMs: number;
-  readonly contextEvaluatorsOverride?: readonly ContextBlackboardEvaluator[];
+  readonly hydrated: boolean;
+  readonly executionMode: string | null;
+  readonly hasPendingNextBarBatch: boolean;
+  readonly incompleteSliceCount: number;
+  readonly lastIncompleteSlice: PortfolioIncompleteSliceRecord | null;
+  readonly pendingBatch: PendingBatchDiagnosticSnapshot | null;
 }

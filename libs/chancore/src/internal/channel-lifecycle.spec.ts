@@ -1,13 +1,12 @@
 import { TrendDirection } from '../contracts';
 import {
-  BiChannelLifecycleEngine,
-  BiStateMachine,
+  ChannelLifecycleEngine,
   ChannelStateMachine,
   computeSymmetricGeometry,
   resolveChannelAnchorIds,
   validateTrendAlternating,
   type ChannelElement,
-  type BiChannelLifecycleStrategy,
+  type ChannelLifecycleStrategy,
 } from './channel-lifecycle';
 
 interface MockElement extends ChannelElement {
@@ -134,7 +133,7 @@ describe('ChannelLifecycle Utilities & BiStateMachine Engine (Batch 2 TDD)', () 
         makeElem(2, TrendDirection.Up, 3, 9),
         makeElem(3, TrendDirection.Down, 4, 8),
       ];
-      const fsm = new BiStateMachine<MockElement>(0, core, {
+      const fsm = new ChannelStateMachine<MockElement>(0, core, {
         geometry: { zg: 8, zd: 4, gg: 10, dd: 0 },
         isUp: true,
       });
@@ -153,8 +152,8 @@ describe('ChannelLifecycle Utilities & BiStateMachine Engine (Batch 2 TDD)', () 
     });
   });
 
-  describe('Bidirectional Rules in BiChannelLifecycleEngine', () => {
-    const mockStrategy: BiChannelLifecycleStrategy<MockElement, any> = {
+  describe('Bidirectional Rules in ChannelLifecycleEngine', () => {
+    const mockStrategy: ChannelLifecycleStrategy<MockElement, any> = {
       allowUncomplete: false,
       validateCore: (window) => {
         const geo = computeSymmetricGeometry(window.slice(1));
@@ -189,7 +188,7 @@ describe('ChannelLifecycle Utilities & BiStateMachine Engine (Batch 2 TDD)', () 
         makeElem(6, TrendDirection.Down, 50, 82),
       ];
 
-      const res = BiChannelLifecycleEngine.runSequentialLifecycle(
+      const res = ChannelLifecycleEngine.runSequentialLifecycle(
         duans,
         mockStrategy,
       );
@@ -211,7 +210,7 @@ describe('ChannelLifecycle Utilities & BiStateMachine Engine (Batch 2 TDD)', () 
         makeElem(7, TrendDirection.Up, 65, 95),
       ];
 
-      const res = BiChannelLifecycleEngine.runSequentialLifecycle(
+      const res = ChannelLifecycleEngine.runSequentialLifecycle(
         duans,
         mockStrategy,
       );
@@ -231,7 +230,7 @@ describe('ChannelLifecycle Utilities & BiStateMachine Engine (Batch 2 TDD)', () 
         makeElem(5, TrendDirection.Up, 60, 105),
       ];
 
-      const res = BiChannelLifecycleEngine.runSequentialLifecycle(
+      const res = ChannelLifecycleEngine.runSequentialLifecycle(
         duans,
         mockStrategy,
       );
@@ -252,7 +251,7 @@ describe('ChannelLifecycle Utilities & BiStateMachine Engine (Batch 2 TDD)', () 
         makeElem(6, TrendDirection.Down, 45, 65),
       ];
 
-      const res = BiChannelLifecycleEngine.runSequentialLifecycle(
+      const res = ChannelLifecycleEngine.runSequentialLifecycle(
         duans,
         mockStrategy,
       );

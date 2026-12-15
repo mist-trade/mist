@@ -139,25 +139,6 @@ export class RealtimePeriodBuilder {
     this.pending.clear();
     this.dailyPending.clear();
   }
-
-  retainGroups(
-    groups: readonly {
-      securityId: number;
-      source: StrategyTrigger['source'];
-      period: number;
-    }[],
-  ): void {
-    const retained = new Set(
-      groups.map((group) => groupKey(group.securityId, group.source)),
-    );
-    for (const key of [...this.pending.keys(), ...this.dailyPending.keys()]) {
-      const identity = key.split('\u0000').slice(0, 2).join('\u0000');
-      if (!retained.has(identity)) {
-        this.pending.delete(key);
-        this.dailyPending.delete(key);
-      }
-    }
-  }
 }
 
 function assertFinalization(
@@ -192,11 +173,4 @@ function slotKey(
   slotStartMs: number,
 ): string {
   return `${securityId}\u0000${source}\u0000${period}\u0000${slotStartMs}`;
-}
-
-function groupKey(
-  securityId: number,
-  source: StrategyTrigger['source'],
-): string {
-  return `${securityId}\u0000${source}`;
 }

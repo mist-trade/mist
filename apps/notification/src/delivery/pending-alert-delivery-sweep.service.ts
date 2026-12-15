@@ -13,13 +13,9 @@ import { groupKeyOf } from '@app/strategy';
 import { formatShanghaiDateString } from '@app/timezone';
 import { toErrorMessage } from '@app/utils';
 import {
-  buildOvernightAuctionGroupKey,
-  decodePortfolioAlertPayloadV1,
-  isOvernightAuctionIntentPayload,
-  pickRepresentativePortfolioSecurityId,
+  groupAlertDeliveriesWithOvernightAuction,
   PORTFOLIO_ALERT_CONTEXT_KEY,
-  type AlertDeliveryGroupDescriptor,
-  type PortfolioAlertEventCategory,
+  type OvernightAuctionGroupableItem,
 } from '@app/contracts';
 import {
   CHANNEL_ADAPTERS,
@@ -219,18 +215,7 @@ export class PendingAlertDeliverySweepService {
     });
     const signalsById = new Map(signals.map((signal) => [signal.id, signal]));
 
-    const groups = new Map<
-      string,
-      {
-        descriptor: AlertDeliveryGroupDescriptor;
-        ids: number[];
-        overnightMembers?: Array<{
-          readonly securityId: number;
-          readonly eventCategory?: PortfolioAlertEventCategory;
-        }>;
-      }
-    >();
-    let recovered = 0;
+    const groupable: OvernightAuctionGroupableItem<number>[] = [];
     for (const event of candidates) {
       const signal = signalsById.get(event.strategySignalId);
       if (!signal) {
@@ -239,60 +224,33 @@ export class PendingAlertDeliverySweepService {
         );
         continue;
       }
-      const { key: regularKey, effectiveTime } = groupKeyOf(signal);
-      const decoded = decodePortfolioAlertPayloadV1(
-        signal.contextSnapshot?.[PORTFOLIO_ALERT_CONTEXT_KEY],
-      );
-      const isOvernightIntent =
-        decoded !== null && isOvernightAuctionIntentPayload(decoded);
-      const key = isOvernightIntent
-        ? buildOvernightAuctionGroupKey(
-            signal.strategyDefinitionId,
-            effectiveTime.getTime(),
-          )
-        : regularKey;
-      let group = groups.get(key);
-      if (!group) {
-        group = {
-          descriptor: {
-            securityId: signal.securityId,
-            effectiveTime: effectiveTime.toISOString(),
-            tradingDay: formatShanghaiDateString(effectiveTime),
-          },
-          ids: [],
-          ...(isOvernightIntent ? { overnightMembers: [] } : {}),
-        };
-        groups.set(key, group);
-      }
-      group.ids.push(event.id);
-      if (isOvernightIntent && group.overnightMembers !== undefined) {
-        group.overnightMembers.push({
-          securityId: signal.securityId,
-          eventCategory: decoded.eventCategory,
-        });
-      }
-      recovered += 1;
+      const { key: regularGroupKey, effectiveTime } = groupKeyOf(signal);
+      groupable.push({
+        item: event.id,
+        definitionId: signal.strategyDefinitionId,
+        securityId: signal.securityId,
+        regularGroupKey,
+        effectiveTime,
+        tradingDay: formatShanghaiDateString(effectiveTime),
+        portfolioAlertRaw:
+          signal.contextSnapshot?.[PORTFOLIO_ALERT_CONTEXT_KEY],
+      });
     }
 
     const sweepSlot = Math.floor(
       this.clock.now().getTime() / PENDING_SWEEP_INTERVAL_MS,
     );
-    for (const { descriptor, ids, overnightMembers } of groups.values()) {
-      const resolvedDescriptor =
-        overnightMembers && overnightMembers.length > 0
-          ? {
-              ...descriptor,
-              securityId:
-                pickRepresentativePortfolioSecurityId(overnightMembers),
-            }
-          : descriptor;
-      await this.queue.enqueueSweepFanout(resolvedDescriptor, ids, sweepSlot);
+    for (const {
+      descriptor,
+      members: ids,
+    } of groupAlertDeliveriesWithOvernightAuction(groupable)) {
+      await this.queue.enqueueSweepFanout(descriptor, [...ids], sweepSlot);
       this.logger.log(
-        `sweep re-enqueued group fanout securityId=${resolvedDescriptor.securityId} ` +
-          `effectiveTime=${resolvedDescriptor.effectiveTime} events=[${ids.join(',')}]`,
+        `sweep re-enqueued group fanout securityId=${descriptor.securityId} ` +
+          `effectiveTime=${descriptor.effectiveTime} events=[${ids.join(',')}]`,
       );
     }
-    return recovered;
+    return groupable.length;
   }
 
   private async findStranded(): Promise<StrategyAlertEvent[]> {

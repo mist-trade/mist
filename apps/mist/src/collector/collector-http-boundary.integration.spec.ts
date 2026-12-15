@@ -29,7 +29,6 @@ describe('Collector HTTP error boundary integration', () => {
       {} as never,
       {} as never,
       {} as never,
-      {} as never,
     );
     const timezoneService = {
       parseDateString: jest.fn((value: string) => new Date(value)),

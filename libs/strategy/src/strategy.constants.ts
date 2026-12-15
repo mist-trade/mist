@@ -78,17 +78,6 @@ export const EXECUTION_RULES = Object.freeze({
   DEFAULT_SLIPPAGE_RATIO: 0.001,
 } as const);
 
-export const POSITION_STATUSES = Object.freeze({
-  EMPTY: 'EMPTY',
-  HOLDING: 'HOLDING',
-  CLOSED: 'CLOSED',
-} as const);
-
-export const POSITION_DECIMAL_PLACES = Object.freeze({
-  RATIO_SCALE: 10000,
-  DATE_STRING_LENGTH: 10,
-} as const);
-
 export const POSITION_EXIT_REASONS = Object.freeze({
   SIGNAL_EXIT: 'SIGNAL_EXIT',
 } as const);

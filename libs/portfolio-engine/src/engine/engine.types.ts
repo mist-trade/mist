@@ -47,6 +47,8 @@ export interface ContextBlackboardEvaluator {
   readonly id: string;
   /** 可选：声明该求值器仅在指定 tickKind 触发（省略时每次非快进切片均触发）。 */
   readonly subscribedTicks?: readonly EngineTickKind[];
+  /** 可选：声明该求值器覆盖的标的代码集合（供启动期 offenseSecurityCode 一致性校验）。 */
+  readonly securityCodes?: readonly SecurityCode[];
   evaluate(blackboard: TickBlackboard, slice: PanelSlice): void | Promise<void>;
 }
 

@@ -8,7 +8,7 @@ import {
 import type { ChanBi } from '../contracts';
 import { BiChannelCalculator } from './bi-channel';
 import { REAL_5M_JAN2026_FIRST_CENTRAL_BIS } from './channel-departure-closure.spec';
-import { BiStateMachine } from './channel-lifecycle';
+import { ChannelStateMachine } from './channel-lifecycle';
 
 function makeBi(
   idx: number,
@@ -252,7 +252,7 @@ describe('BiChannelCalculator 有限状态机算法套件', () => {
     it('严格重叠门禁（Strict Overlap Guard）：悬空逃逸笔（与 [ZD, ZG] 无交集）严禁被吸纳进中枢延伸', () => {
       // 构造初始核心 [120, 140]
       // 后续笔如果完全悬空（例如 low=160, high=180，远在 ZG 140 之上），严禁当成延伸吸纳
-      const fsm = new BiStateMachine<ChanBi>(
+      const fsm = new ChannelStateMachine<ChanBi>(
         0,
         [
           makeBi(0, TrendDirection.Up, 100, 150),

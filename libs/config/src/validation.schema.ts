@@ -291,36 +291,6 @@ export const mistEnvSchema = commonEnvSchema
   }, 'realtime candle queue limit relationship and production mock guard');
 
 /**
- * Chan app-specific environment variable validation
- */
-export const chanEnvSchema = commonEnvSchema.append({
-  PORT: Joi.number().port().default(8008),
-
-  // TDX data source configuration
-  TDX_BASE_URL: Joi.string()
-    .uri()
-    .optional()
-    .description('TDX data source base URL (mist-datasource service)'),
-});
-
-/**
- * Schedule app-specific environment variable validation
- */
-export const scheduleEnvSchema = commonEnvSchema.append({
-  PORT: Joi.number().port().default(8003),
-  SIGNAL_HEALTH_URL: Joi.string()
-    .uri({ scheme: ['http', 'https'] })
-    .default('http://signal:8010/health'),
-  BACKEND_HEALTH_URL: Joi.string()
-    .uri({ scheme: ['http', 'https'] })
-    .default('http://mist-backend:8001/health'),
-  NOTIFICATION_FEISHU_WEBHOOK: Joi.string().uri().allow('').default(''),
-  NOTIFICATION_FEISHU_SECRET: Joi.string().allow('').default(''),
-  OO_ALERT_FEISHU_WEBHOOK: Joi.string().uri().allow('').default(''),
-  OO_ALERT_FEISHU_SECRET: Joi.string().allow('').default(''),
-});
-
-/**
  * Signal app-specific environment variable validation.
  * Realtime Redis is required only when shadow/on modules are assembled.
  */

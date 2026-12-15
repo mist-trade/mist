@@ -219,23 +219,6 @@ export class InMemoryRiskLockoutRegistry implements RiskLockoutRegistry {
   }
 
   /**
-   * 构造指定策略与时刻的可买掩码 `buyableMask`：
-   * 仅当 `tradableMask` 为 `true` 且未被冷却锁禁买时为 `true`，绝不原地修改输入 `tradableMask`。
-   */
-  buildBuyableMask(
-    strategyId: StrategyId,
-    tradableMask: ReadonlyMap<SecurityCode, boolean>,
-    effectiveTime: Date,
-  ): ReadonlyMap<SecurityCode, boolean> {
-    return mergeLockoutIntoBuyableMask(
-      this,
-      strategyId,
-      tradableMask,
-      effectiveTime,
-    );
-  }
-
-  /**
    * 查询当前活跃冷却锁列表（可选按复合主键过滤），返回只读冻结快照。
    */
   getActiveLocks(

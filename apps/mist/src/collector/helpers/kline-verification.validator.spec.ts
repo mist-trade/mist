@@ -81,69 +81,6 @@ describe('KlineVerificationValidator', () => {
     });
   });
 
-  describe('Level 3: Cross-Period 3D Consistency', () => {
-    const fiveMinBars = [
-      {
-        timestamp: 100,
-        open: 10.0,
-        high: 11.0,
-        low: 9.8,
-        close: 10.5,
-        volume: 500,
-      },
-      {
-        timestamp: 200,
-        open: 10.5,
-        high: 12.0,
-        low: 10.2,
-        close: 11.2,
-        volume: 300,
-      },
-      {
-        timestamp: 300,
-        open: 11.2,
-        high: 11.8,
-        low: 9.5,
-        close: 10.8,
-        volume: 200,
-      },
-    ];
-
-    it('passes when dayBar exactly matches 5m aggregates', () => {
-      const dayBar = {
-        timestamp: 100,
-        open: 10.0,
-        high: 12.0,
-        low: 9.5,
-        close: 10.8,
-        volume: 1000,
-      };
-      const result = validator.verifyCrossPeriodConsistency(
-        dayBar,
-        fiveMinBars,
-      );
-      expect(result.passed).toBe(true);
-      expect(result.errors).toHaveLength(0);
-    });
-
-    it('rejects when open, close, high, low or volume mismatch', () => {
-      const dayBar = {
-        timestamp: 100,
-        open: 10.2, // mismatch first 5m open
-        high: 12.0,
-        low: 9.5,
-        close: 10.8,
-        volume: 1000,
-      };
-      const result = validator.verifyCrossPeriodConsistency(
-        dayBar,
-        fiveMinBars,
-      );
-      expect(result.passed).toBe(false);
-      expect(result.errors[0]).toContain('Cross-period open mismatch');
-    });
-  });
-
   describe('Level 4: Suspension Exemption', () => {
     it('exempts zero bars when security is suspended', () => {
       const sec = { status: SecurityStatus.SUSPENDED } as Security;

@@ -228,6 +228,8 @@ function initialPortfolioHealthState(
     activeLockoutCount: 0,
     hasPendingNextBarBatch: false,
     reconciliationMismatchCount: 0,
+    incompleteSliceCount: 0,
+    lastIncompleteSlice: null,
     lastHydratedAt: null,
     lastFailureCode: null,
   };

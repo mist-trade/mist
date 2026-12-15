@@ -175,10 +175,6 @@ export class BoundedSeriesWindowStore {
     return this.windows.has(seriesLookupKey(securityCode, period));
   }
 
-  hasWindowByKey(lookupKey: string): boolean {
-    return this.windows.has(lookupKey);
-  }
-
   pushBar(
     securityCode: SecurityCode,
     period: number,

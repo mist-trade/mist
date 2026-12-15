@@ -41,12 +41,6 @@ export class StrategyExecutionPlanService {
       version.signalKind as DomainStrategySignalKind,
     );
   }
-
-  compileForRealtimeRegistration(
-    version: StrategyVersion,
-  ): CompiledStrategyExecutionPlan {
-    return this.compileStoredVersion(version);
-  }
 }
 
 function toErrorMessage(error: unknown): string {

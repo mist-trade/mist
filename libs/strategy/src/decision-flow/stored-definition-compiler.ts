@@ -1,3 +1,4 @@
+import type { StrategyMarketSource } from '@app/market-data';
 import type { DecisionFlowNode } from './decision-flow.types';
 import type { ExternalContextRequirement } from '../kernel/kernel.types';
 import {
@@ -29,6 +30,14 @@ export interface StoredDefinitionCompileInput {
 export interface CompiledPortfolioAssemblySpec {
   readonly assemblyId: string;
   readonly options?: Readonly<Record<string, unknown>>;
+  /** 编译期强校验后的标的手数覆写映射（非法键或非正整数手数直接失败）。 */
+  readonly lotSizeBySecurity?: Readonly<Record<string, number>>;
+  /** 编译期强校验后的标的权威数据源映射（非法键或非法数据源直接失败）。 */
+  readonly sourcesBySecurity?: Readonly<
+    Record<string, readonly StrategyMarketSource[]>
+  >;
+  /** 可选切版账本对账起点（YYYY-MM-DD 或带时区 RFC3339 时间戳）。 */
+  readonly ledgerEpoch?: string;
 }
 
 export interface CompiledStoredDefinition {
@@ -48,6 +57,8 @@ export interface CompiledStoredDefinition {
   readonly ruleSnapshot: Readonly<Record<string, unknown>>;
   /** 外部通用组合装配声明（仅当 decision_flow 规则声明 portfolioAssemblyId 时存在） */
   readonly portfolioAssembly?: CompiledPortfolioAssemblySpec;
+  /** 可选切版账本对账起点（仅作为启动对账过滤边界，不改变水合回放窗口）。 */
+  readonly ledgerEpoch?: string;
 }
 
 export type StoredDefinitionCompileErrorCode =
@@ -82,6 +93,17 @@ const NODE_TYPE_BRANCH = 'BRANCH';
 const NODE_TYPE_EXTRACTOR = 'EXTRACTOR';
 const NODE_TYPE_TERMINAL = 'TERMINAL';
 const RETIRED_MIN_CONFIDENCE_KEY = 'minConfidence';
+const VALID_STATIC_MARKET_SOURCES: ReadonlySet<string> = new Set([
+  'ef',
+  'tdx',
+  'qmt',
+  'synthetic',
+]);
+const VENDOR_MARKET_SOURCE_PATTERN = /^vendor_[a-z0-9][a-z0-9_-]*$/;
+const LEDGER_EPOCH_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+const LEDGER_EPOCH_RFC3339_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const SHANGHAI_MIDNIGHT_ISO_SUFFIX = 'T00:00:00.000+08:00';
 
 /**
  * 存量策略定义统一编译入口（编译边界唯一收口）。
@@ -96,6 +118,52 @@ const RETIRED_MIN_CONFIDENCE_KEY = 'minConfidence';
  * （dev server 本地会话，含外部私有插件）以传入注册表解析插件引用。
  * 调用方（signal registry / 回测命令服务 / dev-server 会话）禁止各自实现分派。
  */
+function failFlowInvalid(message: string): never {
+  throw new StoredDefinitionCompileError(ERROR_CODE_FLOW_INVALID, message);
+}
+
+function buildCompiledFlowResult(params: {
+  flow: DecisionFlowNode;
+  requiredBarCount: number;
+  sourceKind: StoredDefinitionSourceKind;
+  ruleSnapshot: Readonly<Record<string, unknown>>;
+  registry: FactorPluginRegistry;
+  evaluationPeriod?: number;
+  explicitSurveillancePeriods?: unknown;
+  ledgerEpoch?: string;
+}): CompiledStoredDefinition {
+  const { flow, registry, evaluationPeriod } = params;
+  return {
+    flow,
+    requiredBarCount: params.requiredBarCount,
+    contextRequirements: deriveContextRequirements(
+      flow,
+      registry,
+      evaluationPeriod,
+    ),
+    contextWindowBudgets: deriveContextWindowBudgets(
+      flow,
+      registry,
+      evaluationPeriod,
+    ),
+    externalContextRequirements: deriveExternalContextRequirements(
+      flow,
+      registry,
+    ),
+    surveillancePeriods: deriveSurveillancePeriods(
+      flow,
+      registry,
+      evaluationPeriod,
+      params.explicitSurveillancePeriods,
+    ),
+    sourceKind: params.sourceKind,
+    ruleSnapshot: params.ruleSnapshot,
+    ...(params.ledgerEpoch !== undefined
+      ? { ledgerEpoch: params.ledgerEpoch }
+      : {}),
+  };
+}
+
 export function compileStoredDefinitionVersion(
   input: StoredDefinitionCompileInput,
   registry: FactorPluginRegistry = factorPluginRegistry,
@@ -109,44 +177,27 @@ export function compileStoredDefinitionVersion(
       ) {
         return compilePortfolioAssemblyDecisionFlow(input.rule);
       }
-      // 创建链路（strategy-definition.service）以 { rootNode, requiredBarCount }
-      // 包装存储；裸树形状（rule 即节点）兼容直存。
+      // 创建链路（strategy-definition.service）以 { rootNode, requiredBarCount } 包装存储；裸树形状兼容直存。
       const payload = input.rule as {
         rootNode?: DecisionFlowNode;
         requiredBarCount?: unknown;
         surveillancePeriods?: unknown;
       };
-      const rawFlow = payload?.rootNode ?? payload;
-      const flow = validateDecisionFlowTree(rawFlow);
-      return {
-        flow,
+      const rawEpoch = input.rule.ledgerEpoch ?? input.rule.effectiveFrom;
+      return buildCompiledFlowResult({
+        flow: validateDecisionFlowTree(payload?.rootNode ?? payload),
         requiredBarCount:
           typeof input.rule.requiredBarCount === 'number'
             ? input.rule.requiredBarCount
             : DECISION_FLOW_DEFAULT_REQUIRED_BAR_COUNT,
-        contextRequirements: deriveContextRequirements(
-          flow,
-          registry,
-          input.evaluationPeriod,
-        ),
-        contextWindowBudgets: deriveContextWindowBudgets(
-          flow,
-          registry,
-          input.evaluationPeriod,
-        ),
-        externalContextRequirements: deriveExternalContextRequirements(
-          flow,
-          registry,
-        ),
-        surveillancePeriods: deriveSurveillancePeriods(
-          flow,
-          registry,
-          input.evaluationPeriod,
-          payload?.surveillancePeriods,
-        ),
         sourceKind: 'decision_flow',
         ruleSnapshot: input.rule,
-      };
+        registry,
+        evaluationPeriod: input.evaluationPeriod,
+        explicitSurveillancePeriods: payload?.surveillancePeriods,
+        ledgerEpoch:
+          rawEpoch === undefined ? undefined : normalizeLedgerEpoch(rawEpoch),
+      });
     }
     case 'rule_dsl': {
       try {
@@ -154,37 +205,19 @@ export function compileStoredDefinitionVersion(
           input.rule,
           input.signalKind ?? 'entry',
         );
-        const flow = LegacyStrategyCompiler.compileRuleToDecisionFlow(
-          compilation.plan,
-          input.signalKind ?? 'entry',
-        );
-        return {
-          flow,
+        return buildCompiledFlowResult({
+          flow: LegacyStrategyCompiler.compileRuleToDecisionFlow(
+            compilation.plan,
+            input.signalKind ?? 'entry',
+          ),
           requiredBarCount: compilation.plan.requiredBarCount,
-          contextRequirements: deriveContextRequirements(
-            flow,
-            registry,
-            input.evaluationPeriod,
-          ),
-          contextWindowBudgets: deriveContextWindowBudgets(
-            flow,
-            registry,
-            input.evaluationPeriod,
-          ),
-          externalContextRequirements: deriveExternalContextRequirements(
-            flow,
-            registry,
-          ),
-          surveillancePeriods: deriveSurveillancePeriods(
-            flow,
-            registry,
-            input.evaluationPeriod,
-          ),
           sourceKind: 'rule_dsl',
           ruleSnapshot: compilation.normalizedRule as Readonly<
             Record<string, unknown>
           >,
-        };
+          registry,
+          evaluationPeriod: input.evaluationPeriod,
+        });
       } catch (error) {
         throw new StoredDefinitionCompileError(
           'RULE_DSL_COMPILE_FAILED',
@@ -194,38 +227,18 @@ export function compileStoredDefinitionVersion(
     }
     case 'chan_bsp': {
       const chanPlan = validateChanBspRule(input.rule);
-      const flow =
-        LegacyStrategyCompiler.compileChanBspToDecisionFlow(chanPlan);
-      return {
-        flow,
+      return buildCompiledFlowResult({
+        flow: LegacyStrategyCompiler.compileChanBspToDecisionFlow(chanPlan),
         requiredBarCount:
           chanPlan.requiredBarCount ?? DEFAULT_REQUIRED_BAR_COUNT,
-        contextRequirements: deriveContextRequirements(
-          flow,
-          registry,
-          input.evaluationPeriod,
-        ),
-        contextWindowBudgets: deriveContextWindowBudgets(
-          flow,
-          registry,
-          input.evaluationPeriod,
-        ),
-        externalContextRequirements: deriveExternalContextRequirements(
-          flow,
-          registry,
-        ),
-        surveillancePeriods: deriveSurveillancePeriods(
-          flow,
-          registry,
-          input.evaluationPeriod,
-        ),
         sourceKind: 'chan_bsp',
         ruleSnapshot: input.rule,
-      };
+        registry,
+        evaluationPeriod: input.evaluationPeriod,
+      });
     }
     default: {
-      throw new StoredDefinitionCompileError(
-        'DECISION_FLOW_RULE_INVALID',
+      failFlowInvalid(
         `unsupported strategy kind: ${String((input as { kind?: unknown }).kind)}`,
       );
     }
@@ -242,72 +255,185 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+function isValidMarketSource(value: string): value is StrategyMarketSource {
+  return (
+    VALID_STATIC_MARKET_SOURCES.has(value) ||
+    VENDOR_MARKET_SOURCE_PATTERN.test(value)
+  );
+}
+
+/** 强校验并归一化 `lotSizeBySecurity`（非法键或非正整数手数直接抛 `DECISION_FLOW_RULE_INVALID`）。 */
+export function normalizePortfolioLotSizeBySecurity(
+  raw: unknown,
+): Readonly<Record<string, number>> {
+  if (!isPlainRecord(raw)) {
+    failFlowInvalid(
+      'decision flow portfolioAssembly options.lotSizeBySecurity must be a plain object',
+    );
+  }
+  const normalized: Record<string, number> = {};
+  for (const [rawCode, lotSize] of Object.entries(raw)) {
+    const code = rawCode.trim();
+    if (
+      !code ||
+      typeof lotSize !== 'number' ||
+      !Number.isSafeInteger(lotSize) ||
+      lotSize <= 0
+    ) {
+      failFlowInvalid(
+        `decision flow portfolioAssembly options.lotSizeBySecurity[${String(rawCode)}] must be a positive safe integer`,
+      );
+    }
+    normalized[code] = lotSize;
+  }
+  return Object.freeze(normalized);
+}
+
+/** 强校验并归一化 `sourcesBySecurity`（非法键、空列表或未知数据源直接抛 `DECISION_FLOW_RULE_INVALID`）。 */
+export function normalizePortfolioSourcesBySecurity(
+  raw: unknown,
+): Readonly<Record<string, readonly StrategyMarketSource[]>> {
+  if (!isPlainRecord(raw)) {
+    failFlowInvalid(
+      'decision flow portfolioAssembly options.sourcesBySecurity must be a plain object',
+    );
+  }
+  const normalized: Record<string, readonly StrategyMarketSource[]> = {};
+  for (const [rawCode, rawSources] of Object.entries(raw)) {
+    const code = rawCode.trim();
+    if (!code) {
+      failFlowInvalid(
+        'decision flow portfolioAssembly options.sourcesBySecurity contains an empty security code key',
+      );
+    }
+    const rawList = Array.isArray(rawSources)
+      ? rawSources
+      : typeof rawSources === 'string'
+        ? [rawSources]
+        : null;
+    if (!rawList?.length) {
+      failFlowInvalid(
+        `decision flow portfolioAssembly options.sourcesBySecurity[${code}] must be a non-empty source string or array`,
+      );
+    }
+    const deduped: StrategyMarketSource[] = [];
+    for (const item of rawList) {
+      const trimmed = typeof item === 'string' ? item.trim() : '';
+      if (!trimmed || !isValidMarketSource(trimmed)) {
+        failFlowInvalid(
+          `decision flow portfolioAssembly options.sourcesBySecurity[${code}] contains invalid market source: ${String(item)}`,
+        );
+      }
+      if (!deduped.includes(trimmed)) deduped.push(trimmed);
+    }
+    normalized[code] = Object.freeze(deduped);
+  }
+  return Object.freeze(normalized);
+}
+
+/** 强校验切版账本起点（`YYYY-MM-DD` 上海自然日或带时区 RFC3339 时间戳）。 */
+export function normalizeLedgerEpoch(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    failFlowInvalid(
+      `decision flow ledgerEpoch must be an ISO date (YYYY-MM-DD) or RFC3339 timestamp, got ${String(raw)}`,
+    );
+  }
+  const trimmed = raw.trim();
+  const dateMatch = LEDGER_EPOCH_DATE_PATTERN.exec(trimmed);
+  if (dateMatch !== null) {
+    const [year, month, day] = [
+      Number(dateMatch[1]),
+      Number(dateMatch[2]),
+      Number(dateMatch[3]),
+    ];
+    const probe = new Date(Date.UTC(year, month - 1, day));
+    if (
+      probe.getUTCFullYear() !== year ||
+      probe.getUTCMonth() + 1 !== month ||
+      probe.getUTCDate() !== day
+    ) {
+      failFlowInvalid(
+        `decision flow ledgerEpoch is not a valid calendar date: ${trimmed}`,
+      );
+    }
+    return trimmed;
+  }
+  if (
+    LEDGER_EPOCH_RFC3339_PATTERN.test(trimmed) &&
+    !Number.isNaN(Date.parse(trimmed))
+  ) {
+    return trimmed;
+  }
+  failFlowInvalid(
+    `decision flow ledgerEpoch must be YYYY-MM-DD or RFC3339 timestamp with timezone, got ${trimmed}`,
+  );
+}
+
+/** 将已校验的 `ledgerEpoch` 解析为确定性毫秒时间戳（`YYYY-MM-DD` 按上海零点 `00:00:00+08:00` 解析）。 */
+export function parseLedgerEpochToMs(ledgerEpoch: string): {
+  readonly epochMs: number;
+  readonly isDateOnly: boolean;
+} {
+  const normalized = normalizeLedgerEpoch(ledgerEpoch);
+  const isDateOnly = LEDGER_EPOCH_DATE_PATTERN.test(normalized);
+  return {
+    epochMs: Date.parse(
+      isDateOnly ? `${normalized}${SHANGHAI_MIDNIGHT_ISO_SUFFIX}` : normalized,
+    ),
+    isDateOnly,
+  };
+}
+
 function compilePortfolioAssemblyDecisionFlow(
   rule: Record<string, unknown>,
 ): CompiledStoredDefinition {
   const rawAssemblyId = rule.portfolioAssemblyId;
   if (
     typeof rawAssemblyId !== 'string' ||
-    rawAssemblyId.length === 0 ||
+    !rawAssemblyId ||
     rawAssemblyId.trim() !== rawAssemblyId ||
     rawAssemblyId.length > PORTFOLIO_ASSEMBLY_ID_MAX_LENGTH
   ) {
-    throw new StoredDefinitionCompileError(
-      ERROR_CODE_FLOW_INVALID,
+    failFlowInvalid(
       `decision flow portfolioAssemblyId must be a trimmed non-empty string with length <= ${PORTFOLIO_ASSEMBLY_ID_MAX_LENGTH}`,
     );
   }
-
-  let normalizedOptions: Readonly<Record<string, unknown>> | undefined;
-  if (rule.options !== undefined) {
-    if (!isPlainRecord(rule.options)) {
-      throw new StoredDefinitionCompileError(
-        ERROR_CODE_FLOW_INVALID,
-        'decision flow portfolioAssembly options must be a plain object',
-      );
-    }
-    if (rule.options.lotSizeBySecurity !== undefined) {
-      if (!isPlainRecord(rule.options.lotSizeBySecurity)) {
-        throw new StoredDefinitionCompileError(
-          ERROR_CODE_FLOW_INVALID,
-          'decision flow portfolioAssembly options.lotSizeBySecurity must be a plain object',
-        );
-      }
-      for (const [code, lotSize] of Object.entries(
-        rule.options.lotSizeBySecurity,
-      )) {
-        if (
-          typeof code !== 'string' ||
-          code.trim().length === 0 ||
-          typeof lotSize !== 'number' ||
-          !Number.isSafeInteger(lotSize) ||
-          lotSize <= 0
-        ) {
-          throw new StoredDefinitionCompileError(
-            ERROR_CODE_FLOW_INVALID,
-            `decision flow portfolioAssembly options.lotSizeBySecurity[${String(code)}] must be a positive safe integer`,
-          );
-        }
-      }
-    }
-    normalizedOptions = rule.options;
+  if (rule.options !== undefined && !isPlainRecord(rule.options)) {
+    failFlowInvalid(
+      'decision flow portfolioAssembly options must be a plain object',
+    );
   }
-
-  const rawSurveillance = rule.surveillancePeriods;
+  const opts = rule.options as Record<string, unknown> | undefined;
+  const lotSizeBySecurity =
+    opts?.lotSizeBySecurity !== undefined
+      ? normalizePortfolioLotSizeBySecurity(opts.lotSizeBySecurity)
+      : undefined;
+  const sourcesBySecurity =
+    opts?.sourcesBySecurity !== undefined
+      ? normalizePortfolioSourcesBySecurity(opts.sourcesBySecurity)
+      : undefined;
+  const rawEpoch =
+    rule.ledgerEpoch ??
+    rule.effectiveFrom ??
+    opts?.ledgerEpoch ??
+    opts?.effectiveFrom;
+  const ledgerEpoch =
+    rawEpoch === undefined ? undefined : normalizeLedgerEpoch(rawEpoch);
+  const rawSurv = rule.surveillancePeriods;
   const surveillancePeriods: readonly number[] =
-    Array.isArray(rawSurveillance) &&
-    rawSurveillance.every(
-      (period): period is number =>
-        typeof period === 'number' &&
-        Number.isSafeInteger(period) &&
-        period > 0,
+    Array.isArray(rawSurv) &&
+    rawSurv.every(
+      (p): p is number =>
+        typeof p === 'number' && Number.isSafeInteger(p) && p > 0,
     )
-      ? Object.freeze([...new Set(rawSurveillance)].sort((a, b) => a - b))
+      ? Object.freeze([...new Set(rawSurv)].sort((a, b) => a - b))
       : Object.freeze([]);
-
   const portfolioAssembly: CompiledPortfolioAssemblySpec = Object.freeze({
     assemblyId: rawAssemblyId,
-    ...(normalizedOptions !== undefined ? { options: normalizedOptions } : {}),
+    ...(opts !== undefined ? { options: opts } : {}),
+    ...(lotSizeBySecurity !== undefined ? { lotSizeBySecurity } : {}),
+    ...(sourcesBySecurity !== undefined ? { sourcesBySecurity } : {}),
+    ...(ledgerEpoch !== undefined ? { ledgerEpoch } : {}),
   });
 
   return {
@@ -323,46 +449,38 @@ function compilePortfolioAssemblyDecisionFlow(
     sourceKind: 'decision_flow',
     ruleSnapshot: rule,
     portfolioAssembly,
+    ...(ledgerEpoch !== undefined ? { ledgerEpoch } : {}),
   };
 }
 
 function validateChanBspRule(
   rule: Record<string, unknown>,
 ): LegacyChanBspPlanLike {
-  const units = rule.units;
+  const failChan = (msg: string): never => {
+    throw new StoredDefinitionCompileError('CHAN_BSP_CONFIG_INVALID', msg);
+  };
+  const { units, direction, points: rawPoints, requiredBarCount } = rule;
   if (typeof units !== 'string' || !CHAN_BSP_UNITS.has(units)) {
-    throw new StoredDefinitionCompileError(
-      'CHAN_BSP_CONFIG_INVALID',
+    failChan(
       `chan_bsp config units must be 'bi' or 'duan', got: ${String(units)}`,
     );
   }
-  const direction = rule.direction;
   if (typeof direction !== 'string' || !CHAN_BSP_DIRECTIONS.has(direction)) {
-    throw new StoredDefinitionCompileError(
-      'CHAN_BSP_CONFIG_INVALID',
+    failChan(
       `chan_bsp config direction must be 'buy' | 'sell' | 'both', got: ${String(direction)}`,
     );
   }
-  const rawPoints = rule.points;
-  if (!rawPoints || typeof rawPoints !== 'object' || Array.isArray(rawPoints)) {
-    throw new StoredDefinitionCompileError(
-      'CHAN_BSP_CONFIG_INVALID',
-      'chan_bsp config points must be an object of booleans',
-    );
+  if (!isPlainRecord(rawPoints)) {
+    return failChan('chan_bsp config points must be an object of booleans');
   }
-  const selection = rawPoints as Record<string, unknown>;
   const points = {
-    first: selection.first === true,
-    second: selection.second === true,
-    third: selection.third === true,
+    first: rawPoints.first === true,
+    second: rawPoints.second === true,
+    third: rawPoints.third === true,
   };
   if (!points.first && !points.second && !points.third) {
-    throw new StoredDefinitionCompileError(
-      'CHAN_BSP_CONFIG_INVALID',
-      'at least one of points.first/second/third must be enabled',
-    );
+    failChan('at least one of points.first/second/third must be enabled');
   }
-  const requiredBarCount = rule.requiredBarCount;
   return {
     units: units as 'bi' | 'duan',
     direction: direction as 'buy' | 'sell' | 'both',
@@ -395,48 +513,37 @@ export function validateDecisionFlowTree(rawRoot: unknown): DecisionFlowNode {
 
   const visit = (rawNode: unknown, pathDesc: string): void => {
     if (!rawNode || typeof rawNode !== 'object' || Array.isArray(rawNode)) {
-      throw new StoredDefinitionCompileError(
-        ERROR_CODE_FLOW_INVALID,
+      failFlowInvalid(
         `decision flow node at ${pathDesc} must be a non-null object`,
       );
     }
-
-    if (activePath.has(rawNode)) {
-      throw new StoredDefinitionCompileError(
-        ERROR_CODE_FLOW_INVALID,
-        `decision flow contains a cycle at ${pathDesc}`,
-      );
-    }
+    if (activePath.has(rawNode))
+      failFlowInvalid(`decision flow contains a cycle at ${pathDesc}`);
     if (validated.has(rawNode)) return;
 
     const record = rawNode as Record<string, unknown>;
     if (typeof record.id !== 'string' || record.id.length === 0) {
-      throw new StoredDefinitionCompileError(
-        ERROR_CODE_FLOW_INVALID,
+      failFlowInvalid(
         `decision flow node at ${pathDesc} must have a non-empty string id`,
       );
     }
     const existingWithSameId = seenIds.get(record.id);
     if (existingWithSameId !== undefined && existingWithSameId !== rawNode) {
-      throw new StoredDefinitionCompileError(
-        ERROR_CODE_FLOW_INVALID,
+      failFlowInvalid(
         `decision flow contains duplicate node id "${record.id}" at ${pathDesc}`,
       );
     }
     seenIds.set(record.id, rawNode);
     if (typeof record.type !== 'string' || record.type.length === 0) {
-      throw new StoredDefinitionCompileError(
-        ERROR_CODE_FLOW_INVALID,
+      failFlowInvalid(
         `decision flow node [${record.id}] at ${pathDesc} must have a string type`,
       );
     }
-
     if (
       RETIRED_MIN_CONFIDENCE_KEY in record &&
       record[RETIRED_MIN_CONFIDENCE_KEY] !== undefined
     ) {
-      throw new StoredDefinitionCompileError(
-        ERROR_CODE_FLOW_INVALID,
+      failFlowInvalid(
         `decision flow node [${record.id}] contains retired field "${RETIRED_MIN_CONFIDENCE_KEY}"`,
       );
     }
@@ -449,15 +556,13 @@ export function validateDecisionFlowTree(rawRoot: unknown): DecisionFlowNode {
           typeof record.pluginId !== 'string' ||
           record.pluginId.trim().length === 0
         ) {
-          throw new StoredDefinitionCompileError(
-            ERROR_CODE_FLOW_INVALID,
+          failFlowInvalid(
             `decision flow GUARD node [${record.id}] must define a non-empty string pluginId`,
           );
         }
         visit(record.onPass, `${record.id}.onPass`);
-        if (record.onFail !== undefined) {
+        if (record.onFail !== undefined)
           visit(record.onFail, `${record.id}.onFail`);
-        }
         break;
       case NODE_TYPE_BRANCH: {
         const condition = record.condition;
@@ -466,8 +571,7 @@ export function validateDecisionFlowTree(rawRoot: unknown): DecisionFlowNode {
           typeof condition !== 'object' ||
           Array.isArray(condition)
         ) {
-          throw new StoredDefinitionCompileError(
-            ERROR_CODE_FLOW_INVALID,
+          failFlowInvalid(
             `decision flow BRANCH node [${record.id}] must define condition`,
           );
         }
@@ -476,8 +580,7 @@ export function validateDecisionFlowTree(rawRoot: unknown): DecisionFlowNode {
           typeof condRecord.operator !== 'string' ||
           !VALID_BRANCH_OPERATORS.has(condRecord.operator)
         ) {
-          throw new StoredDefinitionCompileError(
-            ERROR_CODE_FLOW_INVALID,
+          failFlowInvalid(
             `decision flow BRANCH node [${record.id}] has invalid condition operator: ${String(condRecord.operator)}`,
           );
         }
@@ -486,8 +589,7 @@ export function validateDecisionFlowTree(rawRoot: unknown): DecisionFlowNode {
           (typeof condRecord.pluginId !== 'string' ||
             condRecord.pluginId.trim().length === 0)
         ) {
-          throw new StoredDefinitionCompileError(
-            ERROR_CODE_FLOW_INVALID,
+          failFlowInvalid(
             `decision flow BRANCH node [${record.id}] condition.pluginId must be a non-empty string`,
           );
         }
@@ -497,8 +599,7 @@ export function validateDecisionFlowTree(rawRoot: unknown): DecisionFlowNode {
           typeof branches !== 'object' ||
           Array.isArray(branches)
         ) {
-          throw new StoredDefinitionCompileError(
-            ERROR_CODE_FLOW_INVALID,
+          failFlowInvalid(
             `decision flow BRANCH node [${record.id}] must define branches`,
           );
         }
@@ -512,8 +613,7 @@ export function validateDecisionFlowTree(rawRoot: unknown): DecisionFlowNode {
           typeof record.pluginId !== 'string' ||
           record.pluginId.trim().length === 0
         ) {
-          throw new StoredDefinitionCompileError(
-            ERROR_CODE_FLOW_INVALID,
+          failFlowInvalid(
             `decision flow EXTRACTOR node [${record.id}] must define a non-empty string pluginId`,
           );
         }
@@ -521,8 +621,7 @@ export function validateDecisionFlowTree(rawRoot: unknown): DecisionFlowNode {
           typeof record.exportAttributeKey !== 'string' ||
           record.exportAttributeKey.trim().length === 0
         ) {
-          throw new StoredDefinitionCompileError(
-            ERROR_CODE_FLOW_INVALID,
+          failFlowInvalid(
             `decision flow EXTRACTOR node [${record.id}] must define a non-empty string exportAttributeKey`,
           );
         }
@@ -533,15 +632,13 @@ export function validateDecisionFlowTree(rawRoot: unknown): DecisionFlowNode {
           typeof record.action !== 'string' ||
           !VALID_TERMINAL_ACTIONS.has(record.action)
         ) {
-          throw new StoredDefinitionCompileError(
-            ERROR_CODE_FLOW_INVALID,
+          failFlowInvalid(
             `decision flow TERMINAL node [${record.id}] has invalid action: ${String(record.action)}`,
           );
         }
         break;
       default:
-        throw new StoredDefinitionCompileError(
-          ERROR_CODE_FLOW_INVALID,
+        failFlowInvalid(
           `decision flow node [${record.id}] has unsupported or retired type: ${record.type}`,
         );
     }
@@ -603,128 +700,100 @@ function collectPluginReferences(
  * `registry` 缺省时使用全局单例注册表（存量编译路径，自动补注册标准插件）；
  * 显式传入时（dev server 本地会话等）以传入注册表为准，不做模块级补注册。
  */
-export function deriveContextRequirements(
+function resolveFlowPlugins(
   flow: DecisionFlowNode,
-  registry: FactorPluginRegistry = factorPluginRegistry,
-  evaluationPeriod?: number,
-): Readonly<Record<number, number>> {
-  const references = collectPluginReferences(flow);
-  if (references.size === 0) return {};
-  if (registry === factorPluginRegistry) {
-    ensureStandardPluginsRegistered();
-  }
-  const merged: Record<number, number> = {};
-  for (const [pluginId, params] of references) {
-    const plugin = registry.get(pluginId);
-    if (!plugin) {
-      throw new StoredDefinitionCompileError(
-        'DECISION_FLOW_RULE_INVALID',
-        `decision flow references unknown factor plugin: ${pluginId}`,
-      );
-    }
-    const resolved =
-      evaluationPeriod !== undefined
-        ? plugin.resolveContextRequirements?.(params, { evaluationPeriod })
-        : plugin.resolveContextRequirements?.(params);
-    if (!resolved) continue;
-    for (const [rawPeriod, rawBars] of Object.entries(resolved)) {
-      const period = Number(rawPeriod);
-      if (
-        !Number.isSafeInteger(period) ||
-        period <= 0 ||
-        typeof rawBars !== 'number' ||
-        !Number.isSafeInteger(rawBars) ||
-        rawBars <= 0
-      ) {
-        throw new StoredDefinitionCompileError(
-          'DECISION_FLOW_RULE_INVALID',
-          `factor plugin ${pluginId} declared an invalid context requirement: ${rawPeriod}=${String(rawBars)}`,
-        );
-      }
-      merged[period] = Math.max(merged[period] ?? 0, rawBars as number);
-    }
-  }
-  return merged;
-}
-
-/**
- * 汇总决策流所引用插件的上下文滑窗保留上限（resolveContextWindowBudgets）。
- * 未实现该可选方法时返回 `{}`，内核按需退化为仅按 `contextRequirements` 裁剪。
- */
-export function deriveContextWindowBudgets(
-  flow: DecisionFlowNode,
-  registry: FactorPluginRegistry = factorPluginRegistry,
-  evaluationPeriod?: number,
-): Readonly<Record<number, number>> {
-  const references = collectPluginReferences(flow);
-  if (references.size === 0) return {};
-  if (registry === factorPluginRegistry) {
-    ensureStandardPluginsRegistered();
-  }
-  const merged: Record<number, number> = {};
-  for (const [pluginId, params] of references) {
-    const plugin = registry.get(pluginId);
-    if (!plugin) {
-      throw new StoredDefinitionCompileError(
-        'DECISION_FLOW_RULE_INVALID',
-        `decision flow references unknown factor plugin: ${pluginId}`,
-      );
-    }
-    const resolved =
-      evaluationPeriod !== undefined
-        ? plugin.resolveContextWindowBudgets?.(params, { evaluationPeriod })
-        : plugin.resolveContextWindowBudgets?.(params);
-    if (!resolved) continue;
-    for (const [rawPeriod, rawBars] of Object.entries(resolved)) {
-      const period = Number(rawPeriod);
-      if (
-        !Number.isSafeInteger(period) ||
-        period <= 0 ||
-        typeof rawBars !== 'number' ||
-        !Number.isSafeInteger(rawBars) ||
-        rawBars <= 0
-      ) {
-        throw new StoredDefinitionCompileError(
-          'DECISION_FLOW_RULE_INVALID',
-          `factor plugin ${pluginId} declared an invalid context window budget: ${rawPeriod}=${String(rawBars)}`,
-        );
-      }
-      merged[period] = Math.max(merged[period] ?? 0, rawBars as number);
-    }
-  }
-  return merged;
-}
-
-/**
- * 收集决策流所引用插件的跨标的上下文依赖（resolveExternalContextRequirements）。
- * 同一 (securityCode, period) 取 minBars 最大值；声明非法 → 编译失败（fail-closed）。
- */
-export function deriveExternalContextRequirements(
-  flow: DecisionFlowNode,
-  registry: FactorPluginRegistry = factorPluginRegistry,
-): readonly ExternalContextRequirement[] {
+  registry: FactorPluginRegistry,
+) {
   const references = collectPluginReferences(flow);
   if (references.size === 0) return [];
   if (registry === factorPluginRegistry) {
     ensureStandardPluginsRegistered();
   }
-  const merged = new Map<string, ExternalContextRequirement>();
-  for (const [pluginId, params] of references) {
+  return [...references].map(([pluginId, params]) => {
     const plugin = registry.get(pluginId);
     if (!plugin) {
-      throw new StoredDefinitionCompileError(
-        'DECISION_FLOW_RULE_INVALID',
+      failFlowInvalid(
         `decision flow references unknown factor plugin: ${pluginId}`,
       );
     }
-    const resolved = plugin.resolveExternalContextRequirements?.(params);
+    return { pluginId, params, plugin };
+  });
+}
+
+function mergePositivePeriodMap(
+  plugins: ReturnType<typeof resolveFlowPlugins>,
+  pick: (
+    plugin: ReturnType<typeof resolveFlowPlugins>[number]['plugin'],
+    params: Record<string, unknown> | undefined,
+  ) => Readonly<Record<number, number>> | undefined,
+  label: string,
+): Readonly<Record<number, number>> {
+  if (plugins.length === 0) return {};
+  const merged: Record<number, number> = {};
+  for (const { pluginId, params, plugin } of plugins) {
+    const resolved = pick(plugin, params);
     if (!resolved) continue;
-    for (const req of resolved) {
+    for (const [rawPeriod, rawBars] of Object.entries(resolved)) {
+      const period = Number(rawPeriod);
+      if (
+        !Number.isSafeInteger(period) ||
+        period <= 0 ||
+        typeof rawBars !== 'number' ||
+        !Number.isSafeInteger(rawBars) ||
+        rawBars <= 0
+      ) {
+        failFlowInvalid(
+          `factor plugin ${pluginId} declared an invalid ${label}: ${rawPeriod}=${String(rawBars)}`,
+        );
+      }
+      merged[period] = Math.max(merged[period] ?? 0, rawBars);
+    }
+  }
+  return merged;
+}
+
+export function deriveContextRequirements(
+  flow: DecisionFlowNode,
+  registry: FactorPluginRegistry = factorPluginRegistry,
+  evaluationPeriod?: number,
+): Readonly<Record<number, number>> {
+  const ctxOpt =
+    evaluationPeriod !== undefined ? { evaluationPeriod } : undefined;
+  return mergePositivePeriodMap(
+    resolveFlowPlugins(flow, registry),
+    (plugin, params) => plugin.resolveContextRequirements?.(params, ctxOpt),
+    'context requirement',
+  );
+}
+
+export function deriveContextWindowBudgets(
+  flow: DecisionFlowNode,
+  registry: FactorPluginRegistry = factorPluginRegistry,
+  evaluationPeriod?: number,
+): Readonly<Record<number, number>> {
+  const ctxOpt =
+    evaluationPeriod !== undefined ? { evaluationPeriod } : undefined;
+  return mergePositivePeriodMap(
+    resolveFlowPlugins(flow, registry),
+    (plugin, params) => plugin.resolveContextWindowBudgets?.(params, ctxOpt),
+    'context window budget',
+  );
+}
+
+export function deriveExternalContextRequirements(
+  flow: DecisionFlowNode,
+  registry: FactorPluginRegistry = factorPluginRegistry,
+): readonly ExternalContextRequirement[] {
+  const plugins = resolveFlowPlugins(flow, registry);
+  if (plugins.length === 0) return [];
+  const merged = new Map<string, ExternalContextRequirement>();
+  for (const { pluginId, params, plugin } of plugins) {
+    for (const req of plugin.resolveExternalContextRequirements?.(params) ??
+      []) {
       const securityCode =
         typeof req.securityCode === 'string' ? req.securityCode.trim() : '';
       if (!securityCode) {
-        throw new StoredDefinitionCompileError(
-          'DECISION_FLOW_RULE_INVALID',
+        failFlowInvalid(
           `factor plugin ${pluginId} declared an external context requirement without securityCode`,
         );
       }
@@ -736,16 +805,14 @@ export function deriveExternalContextRequirements(
         !Number.isSafeInteger(minBars) ||
         minBars <= 0
       ) {
-        throw new StoredDefinitionCompileError(
-          'DECISION_FLOW_RULE_INVALID',
+        failFlowInvalid(
           `factor plugin ${pluginId} declared an invalid external context requirement: ${securityCode}@${String(req.period)} x${String(req.minBars)}`,
         );
       }
       const key = `${securityCode}|${period}`;
       const existing = merged.get(key);
-      if (!existing || minBars > existing.minBars) {
+      if (!existing || minBars > existing.minBars)
         merged.set(key, { securityCode, period, minBars });
-      }
     }
   }
   return [...merged.values()].sort(
@@ -755,10 +822,6 @@ export function deriveExternalContextRequirements(
   );
 }
 
-/**
- * 汇总决策流所需的轻量监控周期（rule.surveillancePeriods ∪ 插件 resolveSurveillancePeriods）。
- * 仅保留严格小于 evaluationPeriod（当指定时）的正整数周期，升序去重。
- */
 export function deriveSurveillancePeriods(
   flow: DecisionFlowNode,
   registry: FactorPluginRegistry = factorPluginRegistry,
@@ -766,60 +829,37 @@ export function deriveSurveillancePeriods(
   explicitSurveillancePeriods?: unknown,
 ): readonly number[] {
   const merged = new Set<number>();
-
+  const addPeriod = (raw: unknown, label: string): void => {
+    const period = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isSafeInteger(period) || period <= 0)
+      failFlowInvalid(`${label}: ${String(raw)}`);
+    if (evaluationPeriod === undefined || period < evaluationPeriod)
+      merged.add(period);
+  };
   if (explicitSurveillancePeriods !== undefined) {
     if (!Array.isArray(explicitSurveillancePeriods)) {
-      throw new StoredDefinitionCompileError(
-        ERROR_CODE_FLOW_INVALID,
+      failFlowInvalid(
         'decision flow surveillancePeriods must be an array of positive integers',
       );
     }
-    for (const raw of explicitSurveillancePeriods) {
-      const period = typeof raw === 'number' ? raw : Number(raw);
-      if (!Number.isSafeInteger(period) || period <= 0) {
-        throw new StoredDefinitionCompileError(
-          ERROR_CODE_FLOW_INVALID,
-          `decision flow contains invalid surveillance period: ${String(raw)}`,
-        );
-      }
-      if (evaluationPeriod === undefined || period < evaluationPeriod) {
-        merged.add(period);
-      }
+    for (const raw of explicitSurveillancePeriods)
+      addPeriod(raw, 'decision flow contains invalid surveillance period');
+  }
+  const ctxOpt =
+    evaluationPeriod !== undefined ? { evaluationPeriod } : undefined;
+  for (const { pluginId, params, plugin } of resolveFlowPlugins(
+    flow,
+    registry,
+  )) {
+    for (const rawPeriod of plugin.resolveSurveillancePeriods?.(
+      params,
+      ctxOpt,
+    ) ?? []) {
+      addPeriod(
+        rawPeriod,
+        `factor plugin ${pluginId} declared an invalid surveillance period`,
+      );
     }
   }
-
-  const references = collectPluginReferences(flow);
-  if (references.size > 0) {
-    if (registry === factorPluginRegistry) {
-      ensureStandardPluginsRegistered();
-    }
-    for (const [pluginId, params] of references) {
-      const plugin = registry.get(pluginId);
-      if (!plugin) {
-        throw new StoredDefinitionCompileError(
-          ERROR_CODE_FLOW_INVALID,
-          `decision flow references unknown factor plugin: ${pluginId}`,
-        );
-      }
-      const resolved =
-        evaluationPeriod !== undefined
-          ? plugin.resolveSurveillancePeriods?.(params, { evaluationPeriod })
-          : plugin.resolveSurveillancePeriods?.(params);
-      if (!resolved) continue;
-      for (const rawPeriod of resolved) {
-        const period = Number(rawPeriod);
-        if (!Number.isSafeInteger(period) || period <= 0) {
-          throw new StoredDefinitionCompileError(
-            ERROR_CODE_FLOW_INVALID,
-            `factor plugin ${pluginId} declared an invalid surveillance period: ${String(rawPeriod)}`,
-          );
-        }
-        if (evaluationPeriod === undefined || period < evaluationPeriod) {
-          merged.add(period);
-        }
-      }
-    }
-  }
-
   return [...merged].sort((left, right) => left - right);
 }

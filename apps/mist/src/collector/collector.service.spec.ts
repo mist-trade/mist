@@ -3,16 +3,9 @@ import { CollectorService } from './collector.service';
 import { EastMoneySource } from '../sources/east-money/east-money-source.service';
 import { TdxSource } from '../sources/tdx/tdx-source.service';
 import { QmtSource } from '../sources/qmt/qmt-source.service';
-import {
-  Period,
-  DataSource,
-  SecuritySourceConfig,
-  SecurityType,
-  Security,
-} from '@app/shared-data';
-import { BadRequestException, Logger, NotFoundException } from '@nestjs/common';
+import { Period, DataSource, Security } from '@app/shared-data';
+import { Logger } from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { DataSourceSelectionService } from '../sources/services';
 
 const mockSecurityRepository = {
   findOne: jest.fn(),
@@ -36,24 +29,13 @@ const mockQmtSource = {
   isSupportedPeriod: jest.fn(),
 };
 
-const mockSourceConfigRepository = {
-  find: jest.fn(),
-  save: jest.fn(),
-};
-
-const mockDataSourceSelectionService = {
-  getDataSourceForSecurity: jest.fn(),
-};
-
 describe('CollectorService', () => {
   let service: CollectorService;
   let loggerLogSpy: jest.SpyInstance;
-  let loggerWarnSpy: jest.SpyInstance;
   let loggerErrorSpy: jest.SpyInstance;
 
   beforeEach(async () => {
     loggerLogSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
-    loggerWarnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
     loggerErrorSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation();
 
     const module: TestingModule = await Test.createTestingModule({
@@ -62,10 +44,6 @@ describe('CollectorService', () => {
         {
           provide: getRepositoryToken(Security),
           useValue: mockSecurityRepository,
-        },
-        {
-          provide: getRepositoryToken(SecuritySourceConfig),
-          useValue: mockSourceConfigRepository,
         },
         {
           provide: EastMoneySource,
@@ -79,10 +57,6 @@ describe('CollectorService', () => {
           provide: QmtSource,
           useValue: mockQmtSource,
         },
-        {
-          provide: DataSourceSelectionService,
-          useValue: mockDataSourceSelectionService,
-        },
       ],
     }).compile();
 
@@ -92,155 +66,6 @@ describe('CollectorService', () => {
   afterEach(() => {
     jest.clearAllMocks();
     jest.restoreAllMocks();
-  });
-
-  describe('collectK', () => {
-    const mockStock = {
-      id: 1,
-      code: '000001',
-      name: '平安银行',
-      type: 'stock',
-      periods: [1, 5, 15, 30, 60, 1440],
-      source: {
-        type: 'east_money',
-        config: {},
-      },
-      isActive: true,
-      sourceConfigs: [
-        {
-          source: DataSource.EAST_MONEY,
-          formatCode: 'sh000001',
-          enabled: true,
-        },
-      ],
-    };
-
-    const mockKData = [
-      {
-        timestamp: new Date('2024-01-01T09:30:00.000Z'),
-        open: 10.5,
-        high: 11.0,
-        low: 10.3,
-        close: 10.8,
-        volume: 1000000,
-        amount: 10500000,
-        period: Period.ONE_MIN,
-      },
-      {
-        timestamp: new Date('2024-01-01T09:31:00.000Z'),
-        open: 10.8,
-        high: 10.9,
-        low: 10.7,
-        close: 10.85,
-        volume: 800000,
-        amount: 8680000,
-        period: Period.ONE_MIN,
-      },
-    ];
-
-    beforeEach(() => {
-      mockSecurityRepository.findOne.mockResolvedValue(mockStock);
-      mockDataSourceSelectionService.getDataSourceForSecurity.mockResolvedValue(
-        DataSource.EAST_MONEY,
-      );
-      mockEastMoneySource.isSupportedPeriod.mockReturnValue(true);
-      mockEastMoneySource.fetchK.mockResolvedValue(mockKData);
-      mockEastMoneySource.saveK.mockResolvedValue(undefined);
-    });
-
-    it('should successfully collect and save K-line data', async () => {
-      await service.collectK(
-        '000001',
-        Period.ONE_MIN,
-        new Date('2024-01-01'),
-        new Date('2024-01-02'),
-      );
-
-      expect(mockSecurityRepository.findOne).toHaveBeenCalledWith({
-        where: { code: '000001' },
-        relations: ['sourceConfigs'],
-      });
-      expect(mockEastMoneySource.fetchK).toHaveBeenCalled();
-      expect(mockEastMoneySource.saveK).toHaveBeenCalledWith(
-        mockKData,
-        mockStock,
-        Period.ONE_MIN,
-      );
-      expect(loggerLogSpy).toHaveBeenCalledWith(
-        'Successfully collected 2 K-line records for 000001, period 1',
-      );
-    });
-
-    it('should throw NotFoundException when stock not found', async () => {
-      mockSecurityRepository.findOne.mockResolvedValue(null);
-
-      await expect(
-        service.collectK(
-          '999999',
-          Period.ONE_MIN,
-          new Date('2024-01-01'),
-          new Date('2024-01-02'),
-        ),
-      ).rejects.toThrow(NotFoundException);
-    });
-
-    it('should throw BadRequestException when period is not supported', async () => {
-      mockEastMoneySource.isSupportedPeriod.mockReturnValue(false);
-
-      await expect(
-        service.collectK(
-          '000001',
-          Period.ONE_MIN,
-          new Date('2024-01-01'),
-          new Date('2024-01-02'),
-        ),
-      ).rejects.toThrow(BadRequestException);
-    });
-
-    it('should throw BadRequestException when period is not supported', async () => {
-      mockEastMoneySource.isSupportedPeriod.mockReturnValue(false);
-
-      await expect(
-        service.collectK(
-          '000001',
-          Period.ONE_MIN,
-          new Date('2024-01-01'),
-          new Date('2024-01-02'),
-        ),
-      ).rejects.toThrow(BadRequestException);
-    });
-
-    it('should handle empty data gracefully', async () => {
-      mockEastMoneySource.fetchK.mockResolvedValue([]);
-
-      await expect(
-        service.collectK(
-          '000001',
-          Period.ONE_MIN,
-          new Date('2024-01-01'),
-          new Date('2024-01-02'),
-        ),
-      ).resolves.not.toThrow();
-      expect(loggerWarnSpy).toHaveBeenCalledWith(
-        expect.stringContaining('No data returned for security 000001'),
-      );
-    });
-
-    it('should let the outer request boundary log collection failures', async () => {
-      const error = new Error('source down');
-      mockEastMoneySource.fetchK.mockRejectedValue(error);
-
-      await expect(
-        service.collectK(
-          '000001',
-          Period.ONE_MIN,
-          new Date('2024-01-01'),
-          new Date('2024-01-02'),
-        ),
-      ).rejects.toThrow(error);
-
-      expect(loggerErrorSpy).not.toHaveBeenCalled();
-    });
   });
 
   describe('collectKForSource', () => {
@@ -444,165 +269,6 @@ describe('CollectorService', () => {
 
       const result = await service.findSecurityByCode('999999');
       expect(result).toBeNull();
-    });
-  });
-
-  describe('saveRawKData', () => {
-    it('should delegate to source saveK', async () => {
-      const mockSecurity = {
-        id: 1,
-        code: '000001',
-        name: '平安银行',
-        type: SecurityType.STOCK,
-        status: 1,
-        sourceConfigs: [],
-        ks: [],
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-
-      const mockRawData = [
-        {
-          timestamp: new Date('2024-01-01T09:30:00.000Z'),
-          open: 10.5,
-          high: 11.0,
-          low: 10.3,
-          close: 10.8,
-          volume: '1000000',
-          amount: '10500000',
-          period: Period.ONE_MIN,
-        },
-      ];
-
-      mockEastMoneySource.saveK.mockResolvedValue(undefined);
-
-      await service.saveRawKData(
-        mockSecurity,
-        mockRawData,
-        DataSource.EAST_MONEY,
-        Period.ONE_MIN,
-      );
-
-      expect(mockEastMoneySource.saveK).toHaveBeenCalledWith(
-        mockRawData,
-        mockSecurity,
-        Period.ONE_MIN,
-      );
-    });
-  });
-
-  describe('CollectorService - Data Source Selection', () => {
-    it('should use configured data source when SecuritySourceConfig exists', async () => {
-      // Create security with TDX config (higher priority)
-      const security = {
-        id: 1,
-        code: 'TEST001',
-        name: 'Test Security',
-        type: SecurityType.STOCK,
-        status: 1,
-        sourceConfigs: [
-          {
-            source: DataSource.TDX,
-            formatCode: '600001.SH',
-            enabled: true,
-          },
-        ],
-        ks: [],
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-
-      mockSecurityRepository.findOne.mockResolvedValue(security);
-      mockSourceConfigRepository.find.mockResolvedValue([
-        {
-          security,
-          source: DataSource.TDX,
-          priority: 10,
-          enabled: true,
-          formatCode: '600001.SH',
-        },
-      ]);
-
-      // Mock dataSourceSelectionService to return TDX
-      mockDataSourceSelectionService.getDataSourceForSecurity.mockResolvedValue(
-        DataSource.TDX,
-      );
-      mockTdxSource.isSupportedPeriod.mockReturnValue(true);
-      mockTdxSource.fetchK.mockResolvedValue([
-        {
-          timestamp: new Date('2024-01-01T09:30:00.000Z'),
-          open: 10.5,
-          high: 11.0,
-          low: 10.3,
-          close: 10.8,
-          volume: 1000000,
-          amount: 10500000,
-          period: Period.FIVE_MIN,
-        },
-      ]);
-      mockTdxSource.saveK.mockResolvedValue(undefined);
-
-      await service.collectK(
-        'TEST001',
-        Period.FIVE_MIN,
-        new Date(),
-        new Date(),
-      );
-
-      expect(
-        mockDataSourceSelectionService.getDataSourceForSecurity,
-      ).toHaveBeenCalledWith(security);
-    });
-
-    it('should use DataSourceSelectionService instead of hardcoded EAST_MONEY', async () => {
-      const security = {
-        id: 2,
-        code: 'TEST002',
-        name: 'Test Security 2',
-        type: SecurityType.STOCK,
-        status: 1,
-        sourceConfigs: [
-          {
-            source: DataSource.EAST_MONEY,
-            formatCode: 'shTEST002',
-            enabled: true,
-          },
-        ],
-        ks: [],
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-
-      mockSecurityRepository.findOne.mockResolvedValue(security);
-      mockSourceConfigRepository.find.mockResolvedValue([]);
-      mockDataSourceSelectionService.getDataSourceForSecurity.mockResolvedValue(
-        DataSource.EAST_MONEY,
-      );
-      mockEastMoneySource.isSupportedPeriod.mockReturnValue(true);
-      mockEastMoneySource.fetchK.mockResolvedValue([
-        {
-          timestamp: new Date('2024-01-01T09:30:00.000Z'),
-          open: 10.5,
-          high: 11.0,
-          low: 10.3,
-          close: 10.8,
-          volume: 1000000,
-          amount: 10500000,
-          period: Period.FIVE_MIN,
-        },
-      ]);
-      mockEastMoneySource.saveK.mockResolvedValue(undefined);
-
-      await service.collectK(
-        'TEST002',
-        Period.FIVE_MIN,
-        new Date(),
-        new Date(),
-      );
-
-      expect(
-        mockDataSourceSelectionService.getDataSourceForSecurity,
-      ).toHaveBeenCalled();
     });
   });
 });

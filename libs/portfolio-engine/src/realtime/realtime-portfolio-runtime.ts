@@ -19,9 +19,11 @@ import {
   type EngineTickKind,
   type PanelSlice,
   type PortfolioLedgerSnapshot,
+  type PortfolioRebalancer,
   type PositionExitPlugin,
   type SecurityCode,
   type SecurityLotSizeMap,
+  type StrategyId,
 } from '../contracts/types';
 import type {
   DailyNavPointLi,
@@ -80,6 +82,7 @@ import {
 import type {
   RealtimeBarEvent,
   RealtimeBarStatus,
+  RealtimeBeforeStepInfo,
   RealtimeFlushResult,
   RealtimeHydrationInput,
   RealtimeHydrationSummary,
@@ -491,6 +494,7 @@ export class RealtimePortfolioRuntime {
   private readonly onPrewarmBar?: (
     event: RealtimeBarEvent,
   ) => void | Promise<void>;
+  private readonly onBeforeStep?: (info: RealtimeBeforeStepInfo) => void;
 
   private readonly tradableCodeSet: ReadonlySet<SecurityCode>;
   private readonly decisionPeriodSet: ReadonlySet<number>;
@@ -587,6 +591,7 @@ export class RealtimePortfolioRuntime {
       false,
     );
     this.onPrewarmBar = options.onPrewarmBar;
+    this.onBeforeStep = options.onBeforeStep;
 
     const sharedExitPlugins: PositionExitPlugin[] = [];
     for (const plugin of options.exitPlugins ?? []) {
@@ -1482,29 +1487,6 @@ export class RealtimePortfolioRuntime {
     });
   }
 
-  /**
-   * 强制排空全部挂起缓冲区（按 `effectiveMs ASC -> 背景窗口 Bar -> BAR_CLOSE_5M -> BAR_CLOSE_30M -> MARKET_CLOSE_1500`）。
-   */
-  async flushPending(): Promise<RealtimeFlushResult> {
-    this.hasConsumedRealtimeEvent = true;
-
-    if (this.pendingByEffectiveMs.size === 0) {
-      return Object.freeze({
-        flushedBucketCount: 0,
-        steps: EMPTY_STEPS,
-        lastCommittedEffectiveMs: this.lastCommittedEffectiveMs,
-      });
-    }
-
-    let maxPendingMs = Number.NEGATIVE_INFINITY;
-    for (const ts of this.pendingByEffectiveMs.keys()) {
-      if (ts > maxPendingMs) {
-        maxPendingMs = ts;
-      }
-    }
-    return this.flushUpTo(maxPendingMs);
-  }
-
   getLedgerSnapshot(): PortfolioLedgerSnapshot {
     if (this.lastCommittedEffectiveMs !== null) {
       return this.engine.ledger.snapshot(
@@ -1569,6 +1551,40 @@ export class RealtimePortfolioRuntime {
 
   getLotSizeBySecurity(): SecurityLotSizeMap {
     return this.engine.getLotSizeBySecurity();
+  }
+
+  getRebalancerForStrategy(strategyId: StrategyId): PortfolioRebalancer {
+    return this.engine.getRebalancerForStrategy(strategyId);
+  }
+
+  getLatestSliceBars(): ReadonlyMap<SecurityCode, StrategyBar> {
+    const latest = new Map<
+      SecurityCode,
+      { readonly bar: StrategyBar; readonly effectiveMs: number }
+    >();
+    for (const spec of this.windowStore.getRegisteredSpecs()) {
+      if (!this.tradableCodeSet.has(spec.securityCode)) {
+        continue;
+      }
+      const series = this.windowStore.readSeriesByKey(spec.lookupKey);
+      const tail = series[series.length - 1]?.rawBar;
+      if (!tail) {
+        continue;
+      }
+      const effMs = availabilityKey({
+        period: spec.period,
+        timestamp: tail.timestamp,
+      }).getTime();
+      const prev = latest.get(spec.securityCode);
+      if (prev === undefined || effMs > prev.effectiveMs) {
+        latest.set(spec.securityCode, { bar: tail, effectiveMs: effMs });
+      }
+    }
+    const result = new Map<SecurityCode, StrategyBar>();
+    for (const [code, entry] of latest) {
+      result.set(code, entry.bar);
+    }
+    return result;
   }
 
   getPendingNextBarBatchSnapshot(): PendingNextBarBatchSnapshot | null {
@@ -2179,6 +2195,12 @@ export class RealtimePortfolioRuntime {
 
     let stepResult: PortfolioStepResult | null = null;
     if (tickBars.size > 0) {
+      this.notifyBeforeStepCompleteness(
+        effectiveMs,
+        tickKind,
+        ordered,
+        tickBars,
+      );
       const slice = assemblePanelSlice({
         effectiveMs,
         tickKind,
@@ -2192,6 +2214,34 @@ export class RealtimePortfolioRuntime {
     this.committedBucketCount += 1;
     this.advanceWatermark(effectiveMs, tickPriority);
     return stepResult;
+  }
+
+  private notifyBeforeStepCompleteness(
+    effectiveMs: number,
+    tickKind: EngineTickKind,
+    ordered: readonly ClassifiedRealtimeBarEvent[],
+    tickBars: ReadonlyMap<SecurityCode, StrategyBar>,
+  ): void {
+    if (!this.onBeforeStep) return;
+    const presentPeriods = new Set(ordered.map((ev) => ev.period));
+    const expectedCodes = [
+      ...new Set(
+        (this.engineStreamsByTickKind.get(tickKind) ?? [])
+          .filter(
+            (s) =>
+              presentPeriods.has(s.period) ||
+              isPeriodExpectedAtEffectiveMs(s.period, effectiveMs),
+          )
+          .map((s) => s.securityCode),
+      ),
+    ].sort();
+    this.onBeforeStep({
+      effectiveTime: new Date(effectiveMs),
+      tickKind,
+      expectedCodes,
+      arrivedCodes: [...tickBars.keys()].sort(),
+      missingCodes: expectedCodes.filter((code) => !tickBars.has(code)),
+    });
   }
 
   private buildCrossSectionalPrewarmStrategiesByTick(): ReadonlyMap<

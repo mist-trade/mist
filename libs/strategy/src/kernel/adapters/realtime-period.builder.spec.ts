@@ -189,56 +189,6 @@ describe('RealtimePeriodBuilder（右标语义）', () => {
     const emitted = builder.accept(discardedTrigger, null);
     expect(emitted).toEqual([]);
   });
-
-  it('retains active (securityId, source) intraday and daily buckets on retainGroups and evicts unmanaged groups', () => {
-    const builder = new RealtimePeriodBuilder();
-    const periods = new Set([1, 5, 1440]);
-    for (let minute = 0; minute < 3; minute += 1) {
-      const barA = barAt(minute, { securityId: 1, volume: '1' });
-      const barB = barAt(minute, { securityId: 2, volume: '1' });
-      builder.accept(triggerOf(barA), barA, periods);
-      builder.accept(triggerOf(barB), barB, periods);
-    }
-
-    builder.retainGroups([{ securityId: 1, source: 'tdx', period: 5 }]);
-
-    let derivedA5m: StrategyBar | undefined;
-    let derivedB5m: StrategyBar | undefined;
-    for (let minute = 3; minute < 5; minute += 1) {
-      const barA = barAt(minute, { securityId: 1, volume: '1' });
-      const barB = barAt(minute, { securityId: 2, volume: '1' });
-      derivedA5m =
-        builder
-          .accept(triggerOf(barA), barA, periods)
-          .find((b) => b.period === 5) ?? derivedA5m;
-      derivedB5m =
-        builder
-          .accept(triggerOf(barB), barB, periods)
-          .find((b) => b.period === 5) ?? derivedB5m;
-    }
-
-    expect(derivedA5m).toBeDefined();
-    expect(derivedA5m?.type).toBe('complete');
-    expect(derivedA5m?.volume).toBe('5');
-
-    expect(derivedB5m).toBeDefined();
-    expect(derivedB5m?.type).toBe('incomplete');
-    expect(derivedB5m?.volume).toBe('2');
-
-    // Also verify dailyPending was retained for securityId=1 and evicted for securityId=2
-    const termA = afternoonBarAt(120, { securityId: 1, volume: '1' });
-    const termB = afternoonBarAt(120, { securityId: 2, volume: '1' });
-    const dailyA = builder
-      .accept(triggerOf(termA), termA, periods)
-      .find((b) => b.period === 1440);
-    const dailyB = builder
-      .accept(triggerOf(termB), termB, periods)
-      .find((b) => b.period === 1440);
-    expect(dailyA?.volume).toBe('6'); // minutes 0..4 + afternoon terminal
-    expect(dailyB?.volume).toBe('3'); // minutes 3..4 + afternoon terminal
-
-    builder.reset();
-  });
 });
 
 describe('RealtimePeriodBuilder（终端桶吸收）', () => {

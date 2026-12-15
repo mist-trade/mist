@@ -55,6 +55,7 @@ import { BacktestStartupService } from './backtest-startup.service';
           password: config.get<string>('mysql_server_password'),
           database: config.get<string>('mysql_server_database'),
           timezone: '+08:00',
+          dateStrings: ['DATE'],
           synchronize: false,
           logging: config.get<string>('NODE_ENV') !== 'production',
           entities: [...MIST_ENTITIES],

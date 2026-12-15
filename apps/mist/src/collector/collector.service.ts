@@ -1,6 +1,5 @@
 import { DataSource, Period, Security } from '@app/shared-data';
 import { getSecurityFormatCode } from '@app/utils';
-import { DataSourceSelectionService } from '../sources/services';
 import {
   BadRequestException,
   Injectable,
@@ -29,7 +28,6 @@ export class CollectorService {
     private readonly eastMoneySource: EastMoneySource,
     private readonly tdxSource: TdxSource,
     private readonly qmtSource: QmtSource,
-    private readonly dataSourceSelectionService: DataSourceSelectionService,
   ) {
     this.registerDataSources();
   }
@@ -38,14 +36,6 @@ export class CollectorService {
     this.sources.set(DataSource.EAST_MONEY, this.eastMoneySource);
     this.sources.set(DataSource.TDX, this.tdxSource);
     this.sources.set(DataSource.QMT, this.qmtSource);
-  }
-
-  /**
-   * Get data source for a security (方案B: Security-level configuration)
-   * Uses shared DataSourceSelectionService to avoid DRY violation
-   */
-  private async getSourceForSecurity(security: Security): Promise<DataSource> {
-    return this.dataSourceSelectionService.getDataSourceForSecurity(security);
   }
 
   private async saveFetchedKData(
@@ -151,32 +141,6 @@ export class CollectorService {
   }
 
   /**
-   * Save raw K-line data to database (for WebSocket streaming use).
-   *
-   * This method is optimized for real-time data streaming where data arrives
-   * incrementally and needs to be saved immediately.
-   *
-   * @param security - Security entity
-   * @param kLineData - Array of raw K-line data
-   * @param dataSource - Data source
-   * @param period - Time period
-   */
-  async saveRawKData(
-    security: Security,
-    kLineData: KData[],
-    dataSource: DataSource,
-    period: Period,
-  ): Promise<void> {
-    const sourceFetcher = this.sources.get(dataSource);
-    if (!sourceFetcher) {
-      throw new BadRequestException(
-        `Data source ${dataSource} is not available`,
-      );
-    }
-    await this.saveFetchedKData(sourceFetcher, kLineData, security, period);
-  }
-
-  /**
    * Find security by code.
    *
    * @param code - Security code
@@ -187,63 +151,5 @@ export class CollectorService {
       where: { code },
       relations: ['sourceConfigs'],
     });
-  }
-
-  async collectK(
-    stockCode: string,
-    period: Period,
-    startDate: Date,
-    endDate: Date,
-  ): Promise<void> {
-    // Validate security exists
-    const security = await this.securityRepository.findOne({
-      where: { code: stockCode },
-      relations: ['sourceConfigs'],
-    });
-
-    if (!security) {
-      throw new NotFoundException(`Security with code ${stockCode} not found`);
-    }
-
-    // Use configured data source instead of hardcoded EAST_MONEY
-    const dataSource = await this.getSourceForSecurity(security);
-    const sourceFetcher = this.sources.get(dataSource);
-    if (!sourceFetcher) {
-      throw new BadRequestException(
-        `Data source ${dataSource} is not available`,
-      );
-    }
-
-    // Check if period is supported
-    if (!sourceFetcher.isSupportedPeriod(period)) {
-      throw new BadRequestException(
-        `Period ${period} is not supported by data source ${dataSource}`,
-      );
-    }
-
-    // Fetch data from the source
-    const fetchParams: KFetchParams = {
-      code: stockCode,
-      formatCode: getSecurityFormatCode(security, dataSource),
-      period,
-      startDate,
-      endDate,
-    };
-
-    const kLineData = await sourceFetcher.fetchK(fetchParams);
-
-    if (kLineData.length === 0) {
-      this.logger.warn(
-        `No data returned for security ${stockCode}, period ${period}, from ${startDate} to ${endDate}`,
-      );
-      return;
-    }
-
-    // Save data to database
-    await this.saveFetchedKData(sourceFetcher, kLineData, security, period);
-
-    this.logger.log(
-      `Successfully collected ${kLineData.length} K-line records for ${stockCode}, period ${period}`,
-    );
   }
 }

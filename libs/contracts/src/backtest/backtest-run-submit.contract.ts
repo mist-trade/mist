@@ -64,9 +64,6 @@ export const BACKTEST_SAFE_FAILURE_CODES = [
   'BACKTEST_STARTUP_UNAVAILABLE',
 ] as const;
 
-export type BacktestSafeFailureCode =
-  (typeof BACKTEST_SAFE_FAILURE_CODES)[number];
-
 export const SAFE_FAILURE_CODES_SET = new Set<string>(
   BACKTEST_SAFE_FAILURE_CODES,
 );

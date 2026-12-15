@@ -1,9 +1,3 @@
-export enum PaTrendDirection {
-  Up = 'up',
-  Down = 'down',
-  None = 'none',
-}
-
 export enum FvgType {
   Bullish = 'bullish',
   Bearish = 'bearish',

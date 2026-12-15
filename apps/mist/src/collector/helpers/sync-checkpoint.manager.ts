@@ -229,8 +229,4 @@ export class SyncCheckpointManager implements OnModuleDestroy {
     }
     return false;
   }
-
-  public getAllCheckpoints(): Record<string, SecurityCheckpoint> {
-    return { ...this.ensureLoaded().checkpoints };
-  }
 }

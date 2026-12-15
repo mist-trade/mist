@@ -373,6 +373,10 @@ export class PortfolioEngine {
     return new Map(this.lotSizeBySecurity);
   }
 
+  getRebalancerForStrategy(strategyId: StrategyId): PortfolioRebalancer {
+    return this.rebalancerByStrategy.get(strategyId) ?? this.defaultRebalancer;
+  }
+
   getPendingNextBarBatchSnapshot(): PendingNextBarBatchSnapshot | null {
     if (this.pendingNextBarBatch === null) {
       return null;

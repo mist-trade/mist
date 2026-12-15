@@ -112,6 +112,11 @@ export function signalPortfolioProvidersForMode(
     CandleFinalizedBullMqWorker,
     SignalRealtimeStartupService,
   ],
+  exports: [
+    ...signalPortfolioProvidersForMode(
+      resolveRealtimeStrategyMode(process.env.REALTIME_STRATEGY_MODE),
+    ),
+  ],
 })
 export class SignalRealtimeModule {}
 

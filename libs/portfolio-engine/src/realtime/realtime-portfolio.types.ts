@@ -6,6 +6,7 @@ import type {
 } from '../broker/broker.types';
 import type { MultiAssetBroker } from '../broker/multi-asset-broker';
 import type {
+  EngineTickKind,
   PortfolioLedgerSnapshot,
   PortfolioRebalancer,
   PositionExitPlugin,
@@ -72,6 +73,14 @@ export interface RealtimeExternalContextTarget {
  * - 严格隔离交易标的池与纯上下文标的池；
  * - 强制锁定 `batchFastMode: false`（传入 `true` 构造期 fail-fast 抛错）。
  */
+export interface RealtimeBeforeStepInfo {
+  readonly effectiveTime: Date;
+  readonly tickKind: EngineTickKind;
+  readonly expectedCodes: readonly SecurityCode[];
+  readonly arrivedCodes: readonly SecurityCode[];
+  readonly missingCodes: readonly SecurityCode[];
+}
+
 export interface RealtimePortfolioRuntimeOptions {
   /** `[1/3B/4]` 注册策略列表（含 `DecisionFlowAlphaPlugin` / `CrossSectionalPlugin` / `optimizer` / `exitPlugins`）。 */
   readonly strategies: readonly RegisteredStrategyConfig[];
@@ -97,6 +106,8 @@ export interface RealtimePortfolioRuntimeOptions {
   readonly exitLockoutRule?: RiskLockoutRule;
   /** 可选预热期回调钩子：仅在 `hydrate()` 预热段 (`effectiveMs < activeFromEffectiveMs`) 触发，严禁触发交易。 */
   readonly onPrewarmBar?: (event: RealtimeBarEvent) => void | Promise<void>;
+  /** 可选步进前只读观测钩子：在提交引擎结算步前上报本切片预期/已到/缺失标的集合（G-03 齐套性门禁）。 */
+  readonly onBeforeStep?: (info: RealtimeBeforeStepInfo) => void;
   /** `[5/7]` 默认调仓器。 */
   readonly rebalancer?: PortfolioRebalancer;
   /** `[6/7]` 多标的撮合执行层。 */

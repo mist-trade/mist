@@ -1,4 +1,3 @@
-import type { StrategyRealtimeSource } from '@app/market-data';
 import type { DataSource, Period, StrategySignalKind } from '@app/shared-data';
 import type {
   CompiledPortfolioAssemblySpec,
@@ -25,6 +24,8 @@ export type SignalRegistryExecutionPlan = {
   readonly sourceKind: StoredDefinitionSourceKind;
   /** 外部通用组合装配声明（仅当 decision_flow 规则声明 portfolioAssemblyId 时存在） */
   readonly portfolioAssembly?: CompiledPortfolioAssemblySpec;
+  /** 可选切版账本对账起点（仅作启动对账过滤边界，不改变水合回放窗口） */
+  readonly ledgerEpoch?: string;
 };
 
 export interface SignalRegistryDefinition {
@@ -46,11 +47,3 @@ export interface SignalRegistrySnapshot {
   readonly generation: number;
   readonly definitions: ReadonlyMap<number, SignalRegistryDefinition>;
 }
-
-export type RealtimeStrategyExecutionPlan = SignalRegistryExecutionPlan & {
-  readonly definitionId: number;
-  readonly versionId: number;
-  readonly source: StrategyRealtimeSource;
-  readonly period: number;
-  readonly ruleSnapshot: Readonly<Record<string, unknown>>;
-};

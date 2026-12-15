@@ -16,7 +16,6 @@ import {
   type CanonicalSegmentRead,
   type CanonicalSegmentReader,
   type StrategyBar,
-  type StrategyMarketSource,
   type StrategyRealtimeSource,
 } from '@app/market-data';
 import {
@@ -71,6 +70,7 @@ import {
   STRATEGY_BAR_TYPE_COMPLETE,
   SUNDAY_DAY_INDEX,
 } from './realtime-portfolio.constants';
+import { stripSecurityIdFromBar } from './portfolio-host-options';
 import { RealtimePortfolioHostService } from './realtime-portfolio-host.service';
 import type {
   PortfolioFillReconciliationMismatch,
@@ -180,11 +180,13 @@ export class PortfolioHydrationService {
         activeFromEffectiveMs,
       });
 
+      const ledgerEpoch = this.host.getActiveLedgerEpoch?.() ?? null;
       const reconciliation = await this.reconcileFills(
         activeFromTradingDay,
         currentTradingDayIso,
         activeFromEffectiveMs,
         this.host.getAllFills(),
+        ledgerEpoch,
       );
 
       if (reconciliation.mismatchCount > 0) {
@@ -264,24 +266,47 @@ export class PortfolioHydrationService {
     currentTradingDayIso: string,
     activeFromEffectiveMs: number,
     runtimeFills: readonly BrokerFillRecord[],
+    ledgerEpoch?: {
+      readonly raw: string;
+      readonly epochMs: number;
+      readonly isDateOnly: boolean;
+    } | null,
   ): Promise<PortfolioFillReconciliationReport> {
-    const dbFills = await this.virtualFillRepository
+    const epoch =
+      ledgerEpoch === undefined
+        ? (this.host.getActiveLedgerEpoch?.() ?? null)
+        : ledgerEpoch;
+    const epochDay = epoch
+      ? formatShanghaiDateString(new Date(epoch.epochMs))
+      : null;
+    const fromDay =
+      epochDay && epochDay > activeFromTradingDay
+        ? epochDay
+        : activeFromTradingDay;
+    const fromMs = epoch
+      ? Math.max(activeFromEffectiveMs, epoch.epochMs)
+      : activeFromEffectiveMs;
+
+    const rawDbFills = await this.virtualFillRepository
       .createQueryBuilder(HYDRATION_VFE_ALIAS)
       .where(WHERE_VFE_PORTFOLIO_ID, { portfolioId: DEFAULT_PORTFOLIO_ID })
-      .andWhere(WHERE_VFE_FROM_DAY, { activeFromTradingDay })
+      .andWhere(WHERE_VFE_FROM_DAY, { activeFromTradingDay: fromDay })
       .andWhere(WHERE_VFE_TO_DAY, { currentTradingDay: currentTradingDayIso })
       .orderBy(ORDER_VFE_TRADING_DAY, SQL_ORDER_ASC)
       .addOrderBy(ORDER_VFE_ID, SQL_ORDER_ASC)
       .getMany();
 
-    const activeRuntimeFills = runtimeFills.filter(
-      (fill) => fill.effectiveTime.getTime() >= activeFromEffectiveMs,
-    );
+    const dbFills =
+      epoch && !epoch.isDateOnly && epochDay
+        ? rawDbFills.filter((fill) =>
+            isDbFillAtOrAfterLedgerEpoch(fill, epoch.epochMs, epochDay),
+          )
+        : rawDbFills;
 
     return compareVirtualFillsAgainstRuntime(
-      activeFromTradingDay,
+      fromDay,
       dbFills,
-      activeRuntimeFills,
+      runtimeFills.filter((fill) => fill.effectiveTime.getTime() >= fromMs),
     );
   }
 
@@ -302,7 +327,7 @@ export class PortfolioHydrationService {
       );
 
       for (const bar of bars) {
-        const cleanBar = stripSecurityId(bar, spec.securityCode);
+        const cleanBar = stripSecurityIdFromBar(bar, spec.securityCode);
         const barTimestampMs = cleanBar.timestamp.getTime();
         const key = buildRealtimeBarIdempotencyKey(
           spec.securityCode,
@@ -720,26 +745,6 @@ function buildIntradayMinuteBar(
   });
 }
 
-function stripSecurityId(
-  bar: StrategyBar,
-  securityCode: SecurityCode,
-): StrategyBar {
-  return Object.freeze({
-    securityCode,
-    source: bar.source as StrategyMarketSource,
-    period: bar.period,
-    timestamp: bar.timestamp,
-    open: bar.open,
-    high: bar.high,
-    low: bar.low,
-    close: bar.close,
-    volume: bar.volume,
-    amount: bar.amount,
-    type: bar.type,
-    ...(bar.isSuspended !== undefined ? { isSuspended: bar.isSuspended } : {}),
-  });
-}
-
 function shanghaiMidnightFromIso(dateIso: string): Date {
   return fromZonedTime(
     `${dateIso}${SHANGHAI_MIDNIGHT_SUFFIX}`,
@@ -790,4 +795,31 @@ function parsePositiveInteger(
   }
   const num = typeof raw === 'number' ? raw : Number(raw);
   return Number.isSafeInteger(num) && num > 0 ? num : fallback;
+}
+
+function isDbFillAtOrAfterLedgerEpoch(
+  fill: VirtualFillEventEntity,
+  epochMs: number,
+  epochDay: string,
+): boolean {
+  const day = normalizeVirtualFillTradingDay(fill.tradingDay);
+  if (day > epochDay) {
+    return true;
+  }
+  if (day < epochDay) {
+    return false;
+  }
+  const rawFillTime =
+    fill.instruction !== null &&
+    typeof fill.instruction === 'object' &&
+    'fillTime' in fill.instruction
+      ? (fill.instruction as { readonly fillTime?: unknown }).fillTime
+      : undefined;
+  if (typeof rawFillTime === 'string') {
+    const parsedMs = Date.parse(rawFillTime);
+    if (!Number.isNaN(parsedMs)) {
+      return parsedMs >= epochMs;
+    }
+  }
+  return false;
 }

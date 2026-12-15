@@ -45,9 +45,9 @@ describe('SignalRegistryService', () => {
     expect(repository.find).toHaveBeenCalledTimes(1);
     expect(registry.capture().generation).toBe(1);
     expect([...registry.capture().definitions.keys()]).toEqual([1]);
-    expect(registry.executionPlansFor(9, 'tdx')).toHaveLength(1);
-    expect(registry.executionPlansFor(10, 'tdx')).toEqual([]);
-    expect(registry.executionPlansFor(9, 'qmt')).toEqual([]);
+    const compiled = registry.capture().definitions.get(1);
+    expect(compiled?.securityIds.has(9)).toBe(true);
+    expect(compiled?.sources).toEqual([DataSource.TDX]);
     expect(health.snapshot().registry).toMatchObject({
       ready: true,
       generation: 1,
@@ -97,16 +97,18 @@ describe('SignalRegistryService', () => {
 
     await registry.onApplicationBootstrap();
 
-    const plans = registry.executionPlansFor(9, 'tdx');
-    expect(plans).toHaveLength(1);
-    const flow = plans[0].flow as unknown as Record<string, unknown>;
-    expect(plans[0]).toMatchObject({
+    const compiled = registry.capture().definitions.get(1);
+    expect(compiled).toBeDefined();
+    const flow = compiled!.executionPlan.flow as unknown as Record<
+      string,
+      unknown
+    >;
+    expect(compiled!.executionPlan).toMatchObject({
       kind: 'decision_flow',
-      definitionId: 1,
-      period: 30,
-      source: 'tdx',
       sourceKind: 'chan_bsp',
     });
+    expect(compiled!.periods).toEqual([Period.THIRTY_MIN]);
+    expect(compiled!.sources).toEqual([DataSource.TDX]);
     // 编译产物为 plugin.chan.bsp 门禁树，存量 chan_bsp 参数原样保留
     expect(flow.pluginId).toBe('plugin.chan.bsp');
     expect(flow.params).toMatchObject({
@@ -184,8 +186,9 @@ describe('SignalRegistryService', () => {
 
     // definition(1) targets ['000001.SZ']; Security.code is '000001' (plain).
     // Resolution must succeed and map to security id 9.
-    expect(registry.capture().definitions.get(1)).toBeDefined();
-    expect(registry.executionPlansFor(9, 'tdx')).toHaveLength(1);
+    const compiled = registry.capture().definitions.get(1);
+    expect(compiled).toBeDefined();
+    expect(compiled?.securityIds.has(9)).toBe(true);
   });
 
   it('filters surveillancePeriods strictly below evaluationPeriod across multi-period plans', async () => {
@@ -222,13 +225,10 @@ describe('SignalRegistryService', () => {
 
     await registry.onApplicationBootstrap();
 
-    const plans = registry.executionPlansFor(9, 'tdx');
-    expect(plans).toHaveLength(3);
-    expect(plans.find((p) => p.period === 5)?.surveillancePeriods).toEqual([]);
-    expect(plans.find((p) => p.period === 30)?.surveillancePeriods).toEqual([
-      5,
-    ]);
-    expect(plans.find((p) => p.period === 1440)?.surveillancePeriods).toEqual([
+    const compiled = registry.capture().definitions.get(1);
+    expect(compiled?.plansByPeriod?.[5]?.surveillancePeriods).toEqual([]);
+    expect(compiled?.plansByPeriod?.[30]?.surveillancePeriods).toEqual([5]);
+    expect(compiled?.plansByPeriod?.[1440]?.surveillancePeriods).toEqual([
       5, 30,
     ]);
   });
@@ -301,10 +301,9 @@ describe('SignalRegistryService', () => {
 
       await registry.onApplicationBootstrap();
 
-      const plans = registry.executionPlansFor(9, 'tdx');
-      expect(plans).toHaveLength(1);
-      expect(plans[0].surveillancePeriods).toEqual([5]);
-      expect(plans[0].externalContextRequirements).toEqual([
+      const compiled = registry.capture().definitions.get(1);
+      expect(compiled?.executionPlan.surveillancePeriods).toEqual([5]);
+      expect(compiled?.executionPlan.externalContextRequirements).toEqual([
         expect.objectContaining({
           securityCode: '000300.SH',
           securityId: 88,

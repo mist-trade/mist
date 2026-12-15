@@ -11,6 +11,7 @@
  */
 import { createHash } from 'node:crypto';
 import { isRecord, isRfc3339 } from '@app/utils';
+import type { AlertDeliveryGroupDescriptor } from './strategy-alert-delivery.contract';
 
 export const PORTFOLIO_ALERT_CONTRACT_VERSION = 1 as const;
 export const PORTFOLIO_ALERT_CONTEXT_KEY = 'portfolioAlert' as const;
@@ -70,7 +71,6 @@ export type PortfolioAlertSettlementSource =
 
 export const PORTFOLIO_ALERT_TICK_MARKET_CLOSE_1500 =
   'MARKET_CLOSE_1500' as const;
-export const PORTFOLIO_ALERT_TICK_BAR_CLOSE_5M = 'BAR_CLOSE_5M' as const;
 export const PORTFOLIO_ALERT_OVERNIGHT_GROUP_PREFIX =
   'overnight-auction' as const;
 
@@ -611,6 +611,103 @@ export function pickRepresentativePortfolioSecurityId(
   return minBuySecurityId ?? minAnySecurityId;
 }
 
+export interface OvernightAuctionGroupableItem<T> {
+  readonly item: T;
+  readonly definitionId: number;
+  readonly securityId: number;
+  readonly regularGroupKey: string;
+  readonly effectiveTime: Date;
+  readonly tradingDay: string;
+  readonly portfolioAlertRaw: unknown;
+}
+
+export interface AlertDeliveryBatchGroup<T> {
+  readonly groupKey: string;
+  readonly isOvernightAuction: boolean;
+  readonly descriptor: AlertDeliveryGroupDescriptor;
+  readonly members: readonly T[];
+}
+
+/**
+ * 统一跨标的隔夜集合竞价聚合同推分组纯函数（供 `LiveStrategyPersistenceService`
+ * 与 `PendingAlertDeliverySweepService` 共用，消除重复分组实现）：
+ * - 命中 `isOvernightAuctionIntentPayload` 的候选按 `(definitionId, effectiveTimeMs)` 跨标的聚合，
+ *   并通过 `pickRepresentativePortfolioSecurityId` 选取确定性代表 `securityId`；
+ * - 其余候选保持 `regularGroupKey` 分组语义。
+ */
+export function groupAlertDeliveriesWithOvernightAuction<T>(
+  items: readonly OvernightAuctionGroupableItem<T>[],
+): readonly AlertDeliveryBatchGroup<T>[] {
+  const overnightMap = new Map<
+    string,
+    {
+      effectiveTimeIso: string;
+      tradingDay: string;
+      members: T[];
+      decodedPairs: Array<{
+        securityId: number;
+        eventCategory?: PortfolioAlertEventCategory;
+      }>;
+    }
+  >();
+  const regularMap = new Map<
+    string,
+    { descriptor: AlertDeliveryGroupDescriptor; members: T[] }
+  >();
+
+  for (const e of items) {
+    const decoded = decodePortfolioAlertPayloadV1(e.portfolioAlertRaw);
+    if (decoded !== null && isOvernightAuctionIntentPayload(decoded)) {
+      const key = buildOvernightAuctionGroupKey(
+        e.definitionId,
+        e.effectiveTime.getTime(),
+      );
+      const g = overnightMap.get(key) ?? {
+        effectiveTimeIso: e.effectiveTime.toISOString(),
+        tradingDay: e.tradingDay,
+        members: [],
+        decodedPairs: [],
+      };
+      overnightMap.set(key, g);
+      g.members.push(e.item);
+      g.decodedPairs.push({
+        securityId: e.securityId,
+        eventCategory: decoded.eventCategory,
+      });
+    } else {
+      const g = regularMap.get(e.regularGroupKey) ?? {
+        descriptor: {
+          securityId: e.securityId,
+          effectiveTime: e.effectiveTime.toISOString(),
+          tradingDay: e.tradingDay,
+        },
+        members: [],
+      };
+      regularMap.set(e.regularGroupKey, g);
+      g.members.push(e.item);
+    }
+  }
+
+  return [
+    ...[...overnightMap].map(([groupKey, g]) => ({
+      groupKey,
+      isOvernightAuction: true,
+      descriptor: {
+        securityId: pickRepresentativePortfolioSecurityId(g.decodedPairs),
+        effectiveTime: g.effectiveTimeIso,
+        tradingDay: g.tradingDay,
+      },
+      members: g.members,
+    })),
+    ...[...regularMap].map(([groupKey, g]) => ({
+      groupKey,
+      isOvernightAuction: false,
+      descriptor: g.descriptor,
+      members: g.members,
+    })),
+  ];
+}
+
 export function isPortfolioRiskPriorityPayload(
   payload: PortfolioAlertPayloadV1,
 ): boolean {
@@ -623,9 +720,7 @@ export function isPortfolioRiskPriorityPayload(
 
 /**
  * Pure validator/decoder for `PortfolioAlertPayloadV1`.
- * Returns `null` (never throws) when missing or invalid, allowing consumers
- * in `apps/notification` to cleanly branch between the authoritative portfolio
- * path and the legacy compatibility fallback.
+ * Returns `null` (never throws) when missing or invalid so callers fail closed.
  */
 export function decodePortfolioAlertPayloadV1(
   raw: unknown,
