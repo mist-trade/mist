@@ -2405,5 +2405,148 @@ describe('PortfolioEngine [0] -> [7] end-to-end integration', () => {
       expect(sameBarStep.sellFills).toHaveLength(1);
       expect(sameBarStep.sellFills[0].shares).toBe(500);
     });
+
+    it('sizes next_bar_open PRO_RATA_SCALE buy orders using bar.open on bearish high-open 5m bar to prevent INSUFFICIENT_CASH rejection', async () => {
+      const code = '510300.SH';
+      const initialCashLi = 800_000_000n; // 800,000 yuan
+      const feeConfig = {
+        commissionRate: 0.0001,
+        minCommissionLi: 0n,
+        transferFeeRate: 0,
+      };
+      const slippageRatio = 0.0005;
+
+      const day1Close = new Date('2026-11-27T15:00:00+08:00');
+      const day2First5m = new Date('2026-11-30T09:35:00+08:00');
+
+      const entryPlugin: FactorPlugin = {
+        id: 'plugin.test.high-open-entry',
+        name: 'High Open Entry',
+        category: 'TACTICAL',
+        description: 'Trigger entry on day1 close',
+        version: '1.0.0',
+        evaluate: async (ctx) => {
+          if (ctx.timestamp.getTime() === day1Close.getTime()) {
+            return {
+              action: 'BUY',
+              reason: 'trigger_entry',
+            };
+          }
+          return {
+            action: 'NEUTRAL',
+            reason: 'idle',
+          };
+        },
+      };
+
+      const engine = new PortfolioEngine({
+        executionMode: 'next_bar_open',
+        ledgerOptions: {
+          cashPoolMode: 'SHARED_POOL',
+          initialCashLi,
+          strategyIds: ['s1'],
+        },
+        arbiter: new PriorityStrategyBudgetArbiter({
+          preemptionMode: 'PREEMPT_LIQUIDATE',
+          rules: [
+            {
+              strategyId: 's1',
+              priority: 100,
+              maxBudgetRatio: 1.0,
+            },
+          ],
+        }),
+        brokerOptions: {
+          executionMode: 'next_bar_open',
+          slippageRatio,
+          minSlippageLi: 1n,
+          lotSize: 100,
+          feeEnabled: true,
+          feeConfig,
+        },
+        strategies: [
+          {
+            strategyId: 's1',
+            schedule: {
+              strategyId: 's1',
+              decisionTicks: ['MARKET_CLOSE_1500'],
+              exitTicks: ['BAR_CLOSE_5M'],
+            },
+            universeCodes: [code],
+            timeSeriesPlugins: [{ plugin: entryPlugin }],
+            optimizer: new PassThroughEventOptimizer({
+              pluginPriority: ['plugin.test.high-open-entry'],
+            }),
+            rebalancer: new PriorityCappedAllocator({
+              cashShortfallPolicy: 'PRO_RATA_SCALE',
+              lotSize: 100,
+              allowFractionalShares: false,
+              cashBufferRatio: 1.0,
+              slippageRatio,
+              feeEnabled: true,
+              feeConfig,
+              allowPyramiding: false,
+            }),
+          },
+        ],
+      });
+
+      const step1 = await engine.step(
+        makeSlice({
+          effectiveTime: day1Close,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              code,
+              { open: 4.12, high: 4.14, low: 4.11, close: 4.13 },
+              day1Close,
+            ),
+          ],
+        }),
+      );
+      expect(step1.fills).toHaveLength(0);
+      expect(engine.hasPendingNextBarBatch()).toBe(true);
+
+      // Next trading day 09:35 5m bearish bar: open (4.145) > close (4.136).
+      // Previously, sizing with bar.close (4.136) produced 193,300 shares, whose open-price
+      // cost at 4.145 + 0.05% slippage exceeded 800,000 yuan and triggered INSUFFICIENT_CASH.
+      const closeSizedFillPriceLi = applySlippageLi(
+        yuanToLi(4.136),
+        ORDER_SIDES.BUY,
+        slippageRatio,
+      );
+      const openSizedFillPriceLi = applySlippageLi(
+        yuanToLi(4.145),
+        ORDER_SIDES.BUY,
+        slippageRatio,
+      );
+      const closeSizedShares =
+        Math.floor(Number(initialCashLi / closeSizedFillPriceLi) / 100) * 100;
+      expect(openSizedFillPriceLi * BigInt(closeSizedShares)).toBeGreaterThan(
+        initialCashLi,
+      );
+
+      const step2 = await engine.step(
+        makeSlice({
+          effectiveTime: day2First5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              code,
+              { open: 4.145, high: 4.146, low: 4.135, close: 4.136 },
+              day2First5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+
+      expect(step2.rejections).toHaveLength(0);
+      expect(step2.buyFills).toHaveLength(1);
+      expect(step2.buyFills[0].securityCode).toBe(code);
+      expect(step2.buyFills[0].priceLi).toBe(openSizedFillPriceLi);
+      expect(step2.buyFills[0].shares).toBeLessThan(closeSizedShares);
+      expect(step2.buyFills[0].shares).toBeGreaterThan(190_000);
+    });
   });
 });

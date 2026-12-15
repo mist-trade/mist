@@ -462,6 +462,8 @@ export interface PlanBuyOrdersInput {
   readonly slice: PanelSlice;
   readonly finalIntents: readonly TargetIntent[];
   readonly ledgerAfterSells: PortfolioLedgerSnapshot;
+  /** next_bar_open 次根开盘撮合阶段设为 true，使买单股数估算与权益基准与 Broker 开盘扣款价同口径 */
+  readonly useOpenPrice?: boolean;
 }
 
 export interface PortfolioRebalancer {

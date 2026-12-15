@@ -229,13 +229,14 @@ export function resolveMarkPriceLi(
 export function computeTotalPortfolioEquityLi(
   slice: PanelSlice,
   ledger: PortfolioLedgerSnapshot,
+  useOpenPrice = false,
 ): Li {
   let equityLi = ledger.totalPhysicalCashLi;
   for (const [code, phys] of ledger.physicalPositions) {
     if (phys.totalShares <= 0) {
       continue;
     }
-    const markLi = resolveMarkPriceLi(code, slice, ledger);
+    const markLi = resolveMarkPriceLi(code, slice, ledger, useOpenPrice);
     equityLi += markLi * BigInt(phys.totalShares);
   }
   return equityLi;
@@ -269,6 +270,7 @@ export function computeStrategyEquityLi(
   strategyId: StrategyId,
   slice: PanelSlice,
   ledger: PortfolioLedgerSnapshot,
+  useOpenPrice = false,
 ): Li {
   const { availableCashLi } = resolveCashBucketKeyForSnapshot(
     strategyId,
@@ -283,7 +285,12 @@ export function computeStrategyEquityLi(
     ) {
       continue;
     }
-    const markLi = resolveMarkPriceLi(logical.securityCode, slice, ledger);
+    const markLi = resolveMarkPriceLi(
+      logical.securityCode,
+      slice,
+      ledger,
+      useOpenPrice,
+    );
     equityLi += markLi * BigInt(logical.shares);
   }
   return equityLi;
@@ -294,19 +301,20 @@ export function resolveEquityBaseLi(
   slice: PanelSlice,
   ledger: PortfolioLedgerSnapshot,
   weightBase: EquityWeightBase,
+  useOpenPrice = false,
 ): Li {
   if (weightBase === 'PORTFOLIO_EQUITY') {
-    return computeTotalPortfolioEquityLi(slice, ledger);
+    return computeTotalPortfolioEquityLi(slice, ledger, useOpenPrice);
   }
   if (weightBase === 'STRATEGY_EQUITY') {
-    return computeStrategyEquityLi(strategyId, slice, ledger);
+    return computeStrategyEquityLi(strategyId, slice, ledger, useOpenPrice);
   }
   // AUTO: SHARED_POOL uses total portfolio equity; ISOLATED uses strategy equity
   const isSharedPool =
     ledger.availableCashByStrategyLi.has(SHARED_CASH_POOL_KEY);
   return isSharedPool
-    ? computeTotalPortfolioEquityLi(slice, ledger)
-    : computeStrategyEquityLi(strategyId, slice, ledger);
+    ? computeTotalPortfolioEquityLi(slice, ledger, useOpenPrice)
+    : computeStrategyEquityLi(strategyId, slice, ledger, useOpenPrice);
 }
 
 /**
@@ -1001,9 +1009,56 @@ export function allocateBuyCandidatesWithinRealCash(params: {
           ...(item.reason !== undefined ? { reason: item.reason } : {}),
         }),
       );
-    } else {
-      break;
+      continue;
     }
+
+    // 名义成交额本身未超现金，仅因计提交易规费导致 requiredCostLi 略超现金（如全仓 targetWeight=1.0）：
+    // 按 fee-inclusive 预算退让整手，避免因规费尾差整单误弃
+    const rawTurnoverLi = item.fillPriceLi * BigInt(item.desiredShares);
+    if (feeOptions.feeEnabled && rawTurnoverLi <= remainingCashLi) {
+      const feeAdjustedShares = computeMaxAffordableBuySharesLi({
+        budgetLi: remainingCashLi,
+        fillPriceLi: item.fillPriceLi,
+        maxShares: item.desiredShares,
+        securityCode: item.securityCode,
+        lotSize: feeOptions.lotSize,
+        allowFractionalShares: feeOptions.allowFractionalShares,
+        feeEnabled: feeOptions.feeEnabled,
+        feeConfig: feeOptions.feeConfig,
+      });
+      if (feeAdjustedShares > 0) {
+        const actualCostLi = computeBuyOrderTotalCostLi({
+          shares: feeAdjustedShares,
+          fillPriceLi: item.fillPriceLi,
+          securityCode: item.securityCode,
+          feeEnabled: feeOptions.feeEnabled,
+          feeConfig: feeOptions.feeConfig,
+        });
+        if (actualCostLi <= remainingCashLi) {
+          remainingCashLi -= actualCostLi;
+          orders.push(
+            Object.freeze({
+              strategyId: item.strategyId,
+              securityCode: item.securityCode,
+              side: 'BUY',
+              sizing: Object.freeze({
+                kind: 'EXACT_SHARES' as const,
+                shares: feeAdjustedShares,
+              }),
+              priorityScore: item.priorityScore,
+              intentSource: 'ALPHA',
+              ...(item.entryAnchors !== undefined
+                ? { entryAnchors: item.entryAnchors }
+                : {}),
+              ...(item.reason !== undefined ? { reason: item.reason } : {}),
+            }),
+          );
+          continue;
+        }
+      }
+    }
+
+    break;
   }
 
   return Object.freeze(orders);
@@ -1124,10 +1179,12 @@ export function planBucketedBuyOrders(params: {
       continue;
     }
 
+    const useOpenPrice = input.useOpenPrice === true;
     const refPriceLi = resolveMarkPriceLi(
       decision.securityCode,
       input.slice,
       input.ledgerAfterSells,
+      useOpenPrice,
     );
     if (refPriceLi <= 0n) {
       continue;
@@ -1138,6 +1195,7 @@ export function planBucketedBuyOrders(params: {
       input.slice,
       input.ledgerAfterSells,
       weightBase,
+      useOpenPrice,
     );
     if (equityBaseLi <= 0n) {
       continue;

@@ -1244,6 +1244,7 @@ export class PortfolioEngine {
           slice,
           oppositeIntents,
           ledgerBeforeSells,
+          true,
         );
         if (candidateBuys.length > 0) {
           const nettingResult = this.broker.executeInternalNetting({
@@ -1320,6 +1321,7 @@ export class PortfolioEngine {
           ledgerAfterSells,
           nettedBuySharesByKey,
           residualNettedBuyOrders,
+          useOpenPrice: true,
         });
         buyOrders.push(...dynamicBuys);
       }
@@ -1388,6 +1390,7 @@ export class PortfolioEngine {
     readonly ledgerAfterSells: PortfolioLedgerSnapshot;
     readonly nettedBuySharesByKey: ReadonlyMap<string, number>;
     readonly residualNettedBuyOrders: readonly OrderRequest[] | null;
+    readonly useOpenPrice?: boolean;
   }): readonly OrderRequest[] {
     const {
       slice,
@@ -1395,6 +1398,7 @@ export class PortfolioEngine {
       ledgerAfterSells,
       nettedBuySharesByKey,
       residualNettedBuyOrders,
+      useOpenPrice = false,
     } = params;
 
     if (nettedBuySharesByKey.size === 0) {
@@ -1402,6 +1406,7 @@ export class PortfolioEngine {
         slice,
         finalIntents,
         ledgerAfterSells,
+        useOpenPrice,
       );
     }
 
@@ -1419,6 +1424,7 @@ export class PortfolioEngine {
         slice,
         unnettedIntents,
         ledgerAfterSells,
+        useOpenPrice,
       ),
     ];
 
@@ -1601,6 +1607,7 @@ export class PortfolioEngine {
     slice: PanelSlice,
     finalIntents: readonly TargetIntent[],
     ledgerAfterSells: PortfolioLedgerSnapshot,
+    useOpenPrice = false,
   ): readonly OrderRequest[] {
     const grouped = this.groupIntentsByRebalancer(finalIntents);
     const orders: OrderRequest[] = [];
@@ -1610,6 +1617,7 @@ export class PortfolioEngine {
           slice,
           finalIntents: intents,
           ledgerAfterSells,
+          ...(useOpenPrice ? { useOpenPrice: true } : {}),
         }),
       );
     }

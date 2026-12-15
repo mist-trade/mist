@@ -811,6 +811,30 @@ export class RealtimePortfolioHostService
       }
     }
 
+    const expectedTradableCodesByPeriod: Record<
+      number,
+      readonly SecurityCode[]
+    > = {};
+    const sortedTradableCodes = Object.freeze([...tradableCodesSet].sort());
+    for (const rawPeriod of Object.keys(
+      assemblyResult.tradableWindowBudgets ?? {},
+    )) {
+      const p = Number(rawPeriod);
+      const budget = assemblyResult.tradableWindowBudgets?.[p];
+      if (
+        Number.isSafeInteger(p) &&
+        p > 0 &&
+        p !== DAILY_PERIOD &&
+        SUPPORTED_PERIOD_SET.has(p) &&
+        exitSurveillancePeriodSet.has(p) &&
+        budget !== undefined &&
+        Number.isFinite(budget) &&
+        budget >= 1
+      ) {
+        expectedTradableCodesByPeriod[p] = sortedTradableCodes;
+      }
+    }
+
     return this.finalizeRuntimeAssembly({
       strategies: wrappedStrategies,
       engineOptions: {
@@ -838,6 +862,13 @@ export class RealtimePortfolioHostService
       decisionPeriodSet,
       exitSurveillancePeriodSet,
       contextPeriodSet,
+      ...(Object.keys(expectedTradableCodesByPeriod).length > 0
+        ? {
+            expectedTradableCodesByPeriod: Object.freeze(
+              expectedTradableCodesByPeriod,
+            ),
+          }
+        : {}),
       collector,
       exitPrewarmBindings: (assemblyResult.exitPrewarmBindings ?? [])
         .filter((b) => typeof b.plugin?.onPrewarmBar === 'function')
@@ -857,6 +888,9 @@ export class RealtimePortfolioHostService
     readonly decisionPeriodSet: ReadonlySet<number>;
     readonly exitSurveillancePeriodSet: ReadonlySet<number>;
     readonly contextPeriodSet: Set<number>;
+    readonly expectedTradableCodesByPeriod?: Readonly<
+      Record<number, readonly SecurityCode[]>
+    >;
     readonly collector: ReturnType<typeof createStreamMetaCollector>;
     readonly exitPrewarmBindings: readonly ExitPrewarmBinding[];
   }): RealtimePortfolioRuntime {
@@ -933,6 +967,11 @@ export class RealtimePortfolioHostService
       decisionPeriods,
       ...(exitSurveillancePeriods.length ? { exitSurveillancePeriods } : {}),
       ...(contextPeriods.length ? { contextPeriods } : {}),
+      ...(params.expectedTradableCodesByPeriod
+        ? {
+            expectedTradableCodesByPeriod: params.expectedTradableCodesByPeriod,
+          }
+        : {}),
       windowBudgetBySecurityAndPeriod: collector.windowBudgetByStream,
       onPrewarmBar: exitPrewarmBindings.length
         ? (ev) =>

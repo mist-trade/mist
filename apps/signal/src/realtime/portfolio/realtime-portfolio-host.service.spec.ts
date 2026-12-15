@@ -22,6 +22,7 @@ import {
   PassThroughEventOptimizer,
   PortfolioLedger,
   PriorityCappedAllocator,
+  PriorityStrategyBudgetArbiter,
   TargetWeightDiffRebalancer,
   type BrokerFillRecord,
   type ContextBlackboardEvaluator,
@@ -2985,6 +2986,335 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
         expect(d4?.candidates.map((c) => c.signalType)).toEqual([
           'PORTFOLIO_SELL_INTENT',
         ]);
+      } finally {
+        assemblySpy.mockRestore();
+      }
+    });
+
+    it('registers all tradable codes on BAR_CLOSE_5M for portfolioAssembly with non-daily tradableWindowBudgets so 09:35 preemption sells defense ETF before buying offense ETF', async () => {
+      const offenseCode = '510300.SH';
+      const defenseCode = '511260.SH';
+      const defenseEvaluatedTicks: string[] = [];
+
+      const assemblySpy = jest
+        .spyOn(ExternalFactorPluginLoader, 'createPortfolioAssembly')
+        .mockImplementation((req) => {
+          const LedgerCtor = req.primitives
+            .PortfolioLedger as typeof PortfolioLedger;
+          const BrokerCtor = req.primitives
+            .MultiAssetBroker as typeof MultiAssetBroker;
+          const DiffRebalCtor = req.primitives
+            .TargetWeightDiffRebalancer as typeof TargetWeightDiffRebalancer;
+          const CappedAllocCtor = req.primitives
+            .PriorityCappedAllocator as typeof PriorityCappedAllocator;
+
+          const feeConfig = {
+            commissionRate: 0.0001,
+            minCommissionLi: 0n,
+            transferFeeRate: 0,
+          };
+
+          return {
+            t0SecurityCodes: [defenseCode],
+            tradableWindowBudgets: { 1440: 50, 5: 20 },
+            engineOptions: {
+              strategies: [
+                {
+                  strategyId: 'cys-cyc-dual-core',
+                  schedule: {
+                    strategyId: 'cys-cyc-dual-core',
+                    decisionTicks: ['MARKET_CLOSE_1500'],
+                    exitTicks: ['BAR_CLOSE_5M', 'MARKET_CLOSE_1500'],
+                  },
+                  universeCodes: [offenseCode],
+                  crossSectionalPlugin: {
+                    id: 'plugin.test.offense_preempt',
+                    evaluate: ({ slice }: { slice: PanelSlice }) => {
+                      const day = slice.effectiveTime
+                        .toISOString()
+                        .slice(0, 10);
+                      // Day 2 close triggers PreemptAll-95 BUY on 510300.SH
+                      if (day !== '2026-11-27') return [];
+                      return [
+                        {
+                          strategyId: 'cys-cyc-dual-core',
+                          securityCode: offenseCode,
+                          effectiveTime: slice.effectiveTime,
+                          source: 'ALPHA',
+                          mode: 'EVENT',
+                          targetWeight: 0.95,
+                          priorityScore: 100,
+                          reason: 'offense_preempt_entry',
+                        },
+                      ];
+                    },
+                  },
+                  optimizer: {
+                    optimize: (input: PortfolioOptimizerInput) =>
+                      input.alphaIntents.map((i) => ({
+                        strategyId: input.strategyId,
+                        securityCode: i.securityCode,
+                        mode: 'EVENT' as const,
+                        targetWeight: i.targetWeight ?? 0.95,
+                        priorityScore: i.priorityScore ?? 100,
+                        reason: i.reason,
+                      })),
+                  },
+                  rebalancer: new CappedAllocCtor({
+                    cashShortfallPolicy: 'PRO_RATA_SCALE',
+                    lotSize: 100,
+                    allowFractionalShares: false,
+                    cashBufferRatio: 1.0,
+                    slippageRatio: 0.0005,
+                    feeEnabled: true,
+                    feeConfig,
+                    allowPyramiding: false,
+                  }),
+                },
+                {
+                  strategyId: 'BearShield_PureBear5',
+                  schedule: {
+                    strategyId: 'BearShield_PureBear5',
+                    decisionTicks: ['MARKET_CLOSE_1500'],
+                    exitTicks: [],
+                  },
+                  universeCodes: [defenseCode],
+                  crossSectionalPlugin: {
+                    id: 'plugin.test.defense_daily_only',
+                    evaluate: ({ slice }: { slice: PanelSlice }) => {
+                      defenseEvaluatedTicks.push(slice.tickKind);
+                      return [
+                        {
+                          strategyId: 'BearShield_PureBear5',
+                          securityCode: defenseCode,
+                          effectiveTime: slice.effectiveTime,
+                          source: 'ALPHA',
+                          mode: 'WEIGHT',
+                          targetWeight: 0.25,
+                          priorityScore: 50,
+                          reason: 'defense_hold',
+                        },
+                      ];
+                    },
+                  },
+                  optimizer: {
+                    optimize: (input: PortfolioOptimizerInput) =>
+                      input.alphaIntents.map((i) => ({
+                        strategyId: input.strategyId,
+                        securityCode: i.securityCode,
+                        mode: 'WEIGHT' as const,
+                        targetWeight: i.targetWeight ?? 0.25,
+                        priorityScore: i.priorityScore ?? 50,
+                        reason: i.reason,
+                      })),
+                  },
+                  rebalancer: new DiffRebalCtor({
+                    cashShortfallPolicy: 'PRO_RATA_SCALE',
+                    lotSize: 100,
+                    rebalanceToleranceWeight: 0.05,
+                    bypassToleranceOnEntry: true,
+                    slippageRatio: 0.0005,
+                    feeEnabled: true,
+                    feeConfig,
+                  }),
+                },
+              ],
+              arbiter: new PriorityStrategyBudgetArbiter({
+                preemptionMode: 'PREEMPT_LIQUIDATE',
+                rules: [
+                  {
+                    strategyId: 'cys-cyc-dual-core',
+                    priority: 100,
+                    maxBudgetRatio: 0.95,
+                    exclusiveOnActive: true,
+                  },
+                  {
+                    strategyId: 'BearShield_PureBear5',
+                    priority: 50,
+                    maxBudgetRatio: 1.0,
+                  },
+                ],
+              }),
+              ledger: new LedgerCtor({
+                cashPoolMode: 'SHARED_POOL',
+                initialCashLi: req.runtimeOptions?.initialCashLi as bigint,
+                strategyIds: ['cys-cyc-dual-core', 'BearShield_PureBear5'],
+                t0SecurityCodes: [defenseCode],
+              }),
+              broker: new BrokerCtor({
+                executionMode: 'next_bar_open',
+                slippageRatio: 0.0005,
+                minSlippageLi: 1n,
+                lotSize: 100,
+                feeEnabled: true,
+                feeConfig,
+              }),
+              executionMode: 'next_bar_open',
+            },
+          };
+        });
+
+      try {
+        const config = new ConfigService({
+          REALTIME_STRATEGY_MODE: 'on',
+          REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 1_000_000,
+          REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+        });
+        const host = new RealtimePortfolioHostService(
+          config,
+          new SignalRuntimeMutex(),
+          new HealthStateService(),
+          makeMockSecurityRepo([
+            { id: 501, code: offenseCode },
+            { id: 502, code: defenseCode },
+          ]) as never,
+        );
+
+        const runtime = await host.assembleFromRegistry(
+          makeRegistrySnapshot([
+            makePortfolioAssemblyDefinition({
+              definitionId: 95,
+              versionId: 1,
+              assemblyId: 'synthetic.bear_shield_preempt.v1',
+              universe: [
+                { id: 501, code: offenseCode },
+                { id: 502, code: defenseCode },
+              ],
+            }),
+          ]),
+        );
+
+        const makeDailyEv = (
+          code: string,
+          day: string,
+          open: number,
+          close: number,
+        ) => {
+          const ts = new Date(`${day}T00:00:00.000+08:00`);
+          const eff = new Date(`${day}T15:01:00.000+08:00`).getTime();
+          return {
+            securityCode: code,
+            period: 1440,
+            barTimestampMs: ts.getTime(),
+            effectiveMs: eff,
+            bar: {
+              securityCode: code,
+              source: 'qmt' as const,
+              period: 1440,
+              timestamp: ts,
+              open,
+              high: Math.max(open, close),
+              low: Math.min(open, close),
+              close,
+              volume: '1000000',
+              amount: String(Math.round(close * 1_000_000)),
+              type: 'complete' as const,
+            },
+          };
+        };
+
+        const make5mEv = (
+          code: string,
+          shanghaiIso: string,
+          open: number,
+          close: number,
+        ) => {
+          const ts = new Date(shanghaiIso);
+          return {
+            securityCode: code,
+            period: 5,
+            barTimestampMs: ts.getTime(),
+            effectiveMs: ts.getTime(),
+            bar: {
+              securityCode: code,
+              source: 'qmt' as const,
+              period: 5,
+              timestamp: ts,
+              open,
+              high: Math.max(open, close),
+              low: Math.min(open, close),
+              close,
+              volume: '500000',
+              amount: String(Math.round(close * 500_000)),
+              type: 'complete' as const,
+            },
+          };
+        };
+
+        // Day 1 (11-26) close: defense buys 511260.SH (25%)
+        const d1Off = makeDailyEv(offenseCode, '2026-11-26', 4.1, 4.11);
+        const d1Def = makeDailyEv(defenseCode, '2026-11-26', 135.7, 135.8);
+        // Day 2 (11-27) 09:35 5m: defense BUY 511260.SH fills on 09:35 5m slice
+        const d2Off5m = make5mEv(
+          offenseCode,
+          '2026-11-27T09:35:00.000+08:00',
+          4.11,
+          4.12,
+        );
+        const d2Def5m = make5mEv(
+          defenseCode,
+          '2026-11-27T09:35:00.000+08:00',
+          135.8,
+          135.85,
+        );
+        // Day 2 (11-27) close: offense triggers PreemptAll-95 BUY 510300.SH, preempting defense 511260.SH
+        const d2Off = makeDailyEv(offenseCode, '2026-11-27', 4.11, 4.13);
+        const d2Def = makeDailyEv(defenseCode, '2026-11-27', 135.8, 135.82);
+        // Day 3 (11-30) 09:35 5m: both 510300.SH (open 4.145 > close 4.136) and 511260.SH arrive together
+        const d3Off5m = make5mEv(
+          offenseCode,
+          '2026-11-30T09:35:00.000+08:00',
+          4.145,
+          4.136,
+        );
+        const d3Def5m = make5mEv(
+          defenseCode,
+          '2026-11-30T09:35:00.000+08:00',
+          135.808,
+          135.931,
+        );
+
+        await host.hydrateRuntime({
+          activeFromEffectiveMs: d1Off.effectiveMs,
+          historicalEvents: [
+            d1Off,
+            d1Def,
+            d2Off5m,
+            d2Def5m,
+            d2Off,
+            d2Def,
+            d3Off5m,
+            d3Def5m,
+          ],
+        });
+
+        const fills = host.getAllFills();
+        const nov30OpenIso = new Date(
+          '2026-11-30T09:35:00.000+08:00',
+        ).toISOString();
+        const nov30Fills = fills.filter(
+          (f) => f.effectiveTime.toISOString() === nov30OpenIso,
+        );
+
+        // Both SELL 511260.SH and BUY 510300.SH execute atomically in the 11-30 09:35 5m slice (SELL first, then BUY)
+        expect(nov30Fills).toHaveLength(2);
+        expect(nov30Fills[0]).toMatchObject({
+          strategyId: 'BearShield_PureBear5',
+          securityCode: defenseCode,
+          side: 'SELL',
+        });
+        expect(nov30Fills[1]).toMatchObject({
+          strategyId: 'cys-cyc-dual-core',
+          securityCode: offenseCode,
+          side: 'BUY',
+        });
+        expect(nov30Fills[1].shares).toBeGreaterThan(200_000);
+        // Zero rejections (no INSUFFICIENT_CASH rejection)
+        expect(runtime?.getAllRejections()).toHaveLength(0);
+        // Defense leg stays asleep on BAR_CLOSE_5M (only evaluates on MARKET_CLOSE_1500)
+        expect(
+          defenseEvaluatedTicks.every((t) => t === 'MARKET_CLOSE_1500'),
+        ).toBe(true);
       } finally {
         assemblySpy.mockRestore();
       }
