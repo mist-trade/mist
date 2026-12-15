@@ -49,6 +49,7 @@ export type {
   RiskLockoutRegistry,
   RiskLockoutRule,
   SecurityCode,
+  SecurityLotSizeMap,
   SlotPreemptionPolicy,
   StrategyBudgetArbiter,
   StrategyBudgetArbiterInput,

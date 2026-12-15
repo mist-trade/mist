@@ -672,5 +672,88 @@ describe('Two-phase real-cash rebalancers ([5] & [7])', () => {
         shares: 1500,
       });
     });
+
+    it('S3-06: supports per-security lotSizeBySecurity (000001.SH=1 vs defense ETF=100) across rebalancers', () => {
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: 1_000_000_000n, // 1,000,000 yuan
+      });
+      const slice = makeSlice(
+        [makeBar('000001.SH', 3600.0, t1), makeBar('518880.SH', 6.12, t1)],
+        t1,
+      );
+      const lotSizeBySecurity = { '000001.SH': 1, '518880.SH': 100 };
+
+      const allInSizer = new AllInSingleAssetSizer({
+        bufferRatio: 0.95,
+        lotSize: 100,
+        lotSizeBySecurity,
+      });
+      const idxOrders = allInSizer.planBuyOrders({
+        slice,
+        finalIntents: [
+          {
+            strategyId: 'cys-cyc',
+            securityCode: '000001.SH',
+            effectiveTime: t1,
+            source: 'ALPHA',
+            mode: 'EVENT',
+            targetWeight: 1.0,
+            priorityScore: 100,
+            entryAnchors: anchor(3_600_000n),
+          },
+        ],
+        ledgerAfterSells: ledger.snapshot(t1),
+      });
+      expect(idxOrders).toHaveLength(1);
+      // 950,000 / 3,600 = 263 units (would fail or floor to 200 under scalar lotSize=100!)
+      expect(idxOrders[0].sizing).toEqual({
+        kind: 'CASH_BUFFER_RATIO',
+        bufferRatio: 0.95,
+        requestedQuantity: 263,
+      });
+
+      const weightDiff = new TargetWeightDiffRebalancer({
+        lotSize: 100,
+        lotSizeBySecurity,
+        feeEnabled: false,
+      });
+      const mixedBuys = weightDiff.planBuyOrders({
+        slice,
+        finalIntents: [
+          {
+            strategyId: 'mix',
+            securityCode: '000001.SH',
+            effectiveTime: t1,
+            source: 'ALPHA',
+            mode: 'WEIGHT',
+            targetWeight: 0.5,
+            priorityScore: 100,
+            entryAnchors: anchor(3_600_000n),
+          },
+          {
+            strategyId: 'mix',
+            securityCode: '518880.SH',
+            effectiveTime: t1,
+            source: 'ALPHA',
+            mode: 'WEIGHT',
+            targetWeight: 0.5,
+            priorityScore: 80,
+            entryAnchors: anchor(6120n),
+          },
+        ],
+        ledgerAfterSells: ledger.snapshot(t1),
+      });
+      const buyByCode = new Map(
+        mixedBuys.map((o) => [
+          o.securityCode,
+          o.sizing.kind === 'EXACT_SHARES' ? o.sizing.shares : 0,
+        ]),
+      );
+      // 500,000 / 3,600 = 138 units (odd lot=1)
+      expect(buyByCode.get('000001.SH')).toBe(138);
+      // 500,000 / 6.12 = 81,699 -> 81,600 (ETF lotSize=100)
+      expect(buyByCode.get('518880.SH')).toBe(81_600);
+    });
   });
 });

@@ -305,10 +305,10 @@ function assertAllNotificationsDeliveredViaSpy(
   expect(view.feishuRequests.length).toBeGreaterThanOrEqual(
     expectedMinAlertEvents,
   );
-  expect(view.barkRequests.length).toBeGreaterThanOrEqual(
-    expectedMinAlertEvents,
+  expect(view.barkRequests.length).toBeGreaterThanOrEqual(1);
+  expect(view.barkRequests.length).toBeLessThanOrEqual(
+    view.feishuRequests.length,
   );
-  expect(view.feishuRequests).toHaveLength(view.barkRequests.length);
   for (const req of view.feishuRequests) {
     expect(req.method).toBe('POST');
     expect(req.parsedBody['msg_type']).toBe('text');
@@ -696,7 +696,7 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
     expect(
       day1View.feishuRequests
         .map(extractFeishuText)
-        .some((t) => t.includes('【组合开仓意图】')),
+        .some((t) => t.includes('【次日 09:25 集合竞价执行指令】')),
     ).toBe(true);
 
     // Day 2: opening 09:35 bar open=21.10 -> overnight pendingNextBarBatch fills at 21.10!
@@ -744,7 +744,7 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
     expect(
       finalView.feishuRequests
         .map(extractFeishuText)
-        .some((t) => t.includes('【虚拟买入成交】')),
+        .some((t) => t.includes('【虚拟记账回执·隔夜竞价结算】')),
     ).toBe(true);
   });
 
@@ -1158,14 +1158,16 @@ describe('Stage 3 S3-B End-to-End Realtime Replay (apps/mist -> apps/signal -> a
         finalView.feishuRequests
           .map(extractFeishuText)
           .some(
-            (t) => t.includes('【虚拟卖出成交】') && t.includes('（顺延成交）'),
+            (t) =>
+              t.includes('【虚拟记账回执·隔夜竞价结算】') &&
+              t.includes('（顺延成交）'),
           ),
       ).toBe(true);
       expect(
         finalView.barkRequests.some((r) =>
           String(r.parsedBody['body'] ?? '').includes('[顺延]'),
         ),
-      ).toBe(true);
+      ).toBe(false);
     });
 
     it('Scenario 4B: defers one-word limit-down sell until board opens and rejects one-word limit-up buy with 0-li parity', async () => {

@@ -25,6 +25,7 @@ import {
   type PlanSellOrdersInput,
   type PortfolioLedgerSnapshot,
   type SecurityCode,
+  type SecurityLotSizeMap,
   type StrategyId,
   type TargetIntent,
   type TargetIntentMode,
@@ -96,6 +97,7 @@ export interface ConsolidatedIntentDecision {
 export interface BuySizingCandidate {
   readonly strategyId: StrategyId;
   readonly securityCode: SecurityCode;
+  readonly lotSize: number;
   readonly cashBucketKey: StrategyId;
   readonly desiredShares: number;
   readonly fillPriceLi: Li;
@@ -152,6 +154,49 @@ export function assertValidLotSize(lotSize: number): number {
     );
   }
   return lotSize;
+}
+
+/**
+ * 归一化按标的配置的 `lotSize` 映射（兼容 Map 与 Plain Object，并严格校验标的代码与正整数手数）。
+ */
+export function normalizeLotSizeBySecurity(
+  lotSizeBySecurity?:
+    | ReadonlyMap<SecurityCode, number>
+    | Readonly<Record<string, number>>,
+): ReadonlyMap<SecurityCode, number> {
+  if (lotSizeBySecurity === undefined) {
+    return new Map();
+  }
+  const normalized = new Map<SecurityCode, number>();
+  const entries =
+    lotSizeBySecurity instanceof Map
+      ? lotSizeBySecurity.entries()
+      : Object.entries(lotSizeBySecurity);
+  for (const [rawCode, rawLotSize] of entries) {
+    assertValidSecurityCode(rawCode);
+    normalized.set(rawCode, assertValidLotSize(rawLotSize));
+  }
+  return normalized;
+}
+
+/**
+ * 解析单标的生效 `lotSize`：按优先级依次查找覆写映射，未命中则回落默认 `lotSize`。
+ */
+export function resolveSecurityLotSize(
+  securityCode: SecurityCode,
+  defaultLotSize: number,
+  ...overrides: ReadonlyArray<SecurityLotSizeMap | undefined>
+): number {
+  for (const map of overrides) {
+    if (map === undefined) {
+      continue;
+    }
+    const matched = map.get(securityCode);
+    if (matched !== undefined) {
+      return assertValidLotSize(matched);
+    }
+  }
+  return defaultLotSize;
 }
 
 export function assertValidRatioInRange(
@@ -942,12 +987,13 @@ export function allocateBuyCandidatesWithinRealCash(params: {
         (usableCashLi * item.requiredCostLi) / totalRequiredLi;
       const effectiveBudgetLi =
         scaledBudgetLi < remainingCashLi ? scaledBudgetLi : remainingCashLi;
+      const itemLotSize = item.lotSize ?? feeOptions.lotSize;
       const scaledShares = computeMaxAffordableBuySharesLi({
         budgetLi: effectiveBudgetLi,
         fillPriceLi: item.fillPriceLi,
         maxShares: item.desiredShares,
         securityCode: item.securityCode,
-        lotSize: feeOptions.lotSize,
+        lotSize: itemLotSize,
         allowFractionalShares: feeOptions.allowFractionalShares,
         feeEnabled: feeOptions.feeEnabled,
         feeConfig: feeOptions.feeConfig,
@@ -1016,12 +1062,13 @@ export function allocateBuyCandidatesWithinRealCash(params: {
     // 按 fee-inclusive 预算退让整手，避免因规费尾差整单误弃
     const rawTurnoverLi = item.fillPriceLi * BigInt(item.desiredShares);
     if (feeOptions.feeEnabled && rawTurnoverLi <= remainingCashLi) {
+      const itemLotSize = item.lotSize ?? feeOptions.lotSize;
       const feeAdjustedShares = computeMaxAffordableBuySharesLi({
         budgetLi: remainingCashLi,
         fillPriceLi: item.fillPriceLi,
         maxShares: item.desiredShares,
         securityCode: item.securityCode,
-        lotSize: feeOptions.lotSize,
+        lotSize: itemLotSize,
         allowFractionalShares: feeOptions.allowFractionalShares,
         feeEnabled: feeOptions.feeEnabled,
         feeConfig: feeOptions.feeConfig,
@@ -1080,6 +1127,7 @@ export function estimateBuyFillPriceLi(
 export function planConsolidatedSellOrders(params: {
   readonly input: PlanSellOrdersInput;
   readonly lotSize: number;
+  readonly lotSizeBySecurity?: SecurityLotSizeMap;
   readonly allowFractionalShares: boolean;
   readonly weightBase: EquityWeightBase;
   readonly rebalanceToleranceWeight?: number;
@@ -1089,6 +1137,7 @@ export function planConsolidatedSellOrders(params: {
   const {
     input,
     lotSize,
+    lotSizeBySecurity,
     allowFractionalShares,
     weightBase,
     rebalanceToleranceWeight = 0,
@@ -1103,11 +1152,17 @@ export function planConsolidatedSellOrders(params: {
 
   const sellOrders: OrderRequest[] = [];
   for (const decision of decisions) {
+    const securityLotSize = resolveSecurityLotSize(
+      decision.securityCode,
+      lotSize,
+      input.lotSizeBySecurity,
+      lotSizeBySecurity,
+    );
     const order = buildSellOrderFromDecision({
       decision,
       slice: input.slice,
       ledger: input.ledger,
-      lotSize,
+      lotSize: securityLotSize,
       allowFractionalShares,
       weightBase,
       rebalanceToleranceWeight,
@@ -1133,6 +1188,7 @@ export function planBucketedBuyOrders(params: {
   readonly input: PlanBuyOrdersInput;
   readonly cashShortfallPolicy: CashShortfallPolicy;
   readonly lotSize: number;
+  readonly lotSizeBySecurity?: SecurityLotSizeMap;
   readonly allowFractionalShares: boolean;
   readonly cashBufferRatio: number;
   readonly slippageRatio: number;
@@ -1153,6 +1209,7 @@ export function planBucketedBuyOrders(params: {
     input,
     cashShortfallPolicy,
     lotSize,
+    lotSizeBySecurity,
     allowFractionalShares,
     cashBufferRatio,
     slippageRatio,
@@ -1222,10 +1279,16 @@ export function planBucketedBuyOrders(params: {
       continue;
     }
 
+    const securityLotSize = resolveSecurityLotSize(
+      decision.securityCode,
+      lotSize,
+      input.lotSizeBySecurity,
+      lotSizeBySecurity,
+    );
     const fillPriceLi = estimateBuyFillPriceLi(refPriceLi, slippageRatio);
     const desiredShares = floorSharesToLot(
       Number(rawBudgetLi / fillPriceLi),
-      lotSize,
+      securityLotSize,
       allowFractionalShares,
     );
     if (desiredShares <= 0) {
@@ -1250,6 +1313,7 @@ export function planBucketedBuyOrders(params: {
     list.push({
       strategyId: decision.strategyId,
       securityCode: decision.securityCode,
+      lotSize: securityLotSize,
       cashBucketKey: bucketKey,
       desiredShares,
       fillPriceLi,

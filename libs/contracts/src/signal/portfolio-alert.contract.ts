@@ -43,6 +43,37 @@ export type PortfolioAlertSide =
   | typeof PORTFOLIO_ALERT_SIDE_BUY
   | typeof PORTFOLIO_ALERT_SIDE_SELL;
 
+export const PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN =
+  'next_bar_open' as const;
+export const PORTFOLIO_ALERT_EXECUTION_MODE_SAME_BAR_CLOSE =
+  'same_bar_close' as const;
+export const PORTFOLIO_ALERT_EXECUTION_MODES = Object.freeze([
+  PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+  PORTFOLIO_ALERT_EXECUTION_MODE_SAME_BAR_CLOSE,
+] as const);
+export type PortfolioAlertExecutionMode =
+  (typeof PORTFOLIO_ALERT_EXECUTION_MODES)[number];
+
+export const PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION =
+  'overnight_auction' as const;
+export const PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_EXIT =
+  'intraday_exit' as const;
+export const PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_ENTRY =
+  'intraday_entry' as const;
+export const PORTFOLIO_ALERT_SETTLEMENT_SOURCES = Object.freeze([
+  PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
+  PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_EXIT,
+  PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_ENTRY,
+] as const);
+export type PortfolioAlertSettlementSource =
+  (typeof PORTFOLIO_ALERT_SETTLEMENT_SOURCES)[number];
+
+export const PORTFOLIO_ALERT_TICK_MARKET_CLOSE_1500 =
+  'MARKET_CLOSE_1500' as const;
+export const PORTFOLIO_ALERT_TICK_BAR_CLOSE_5M = 'BAR_CLOSE_5M' as const;
+export const PORTFOLIO_ALERT_OVERNIGHT_GROUP_PREFIX =
+  'overnight-auction' as const;
+
 /** `strategy_signals.signal_type` named constants (each strictly `<= 32` chars). */
 export const PORTFOLIO_SIGNAL_TYPE_BUY_INTENT = 'PORTFOLIO_BUY_INTENT' as const;
 export const PORTFOLIO_SIGNAL_TYPE_SELL_INTENT =
@@ -72,6 +103,11 @@ export interface PortfolioAlertIntentPayloadV1 {
   readonly urgentRiskCut?: boolean;
   readonly originPluginId?: string;
   readonly exitKind?: string;
+  readonly executionMode?: PortfolioAlertExecutionMode;
+  readonly estimatedShares?: number;
+  readonly estimatedCapitalRatio?: number;
+  readonly estimatedAmountLi?: string;
+  readonly signalIndexProxy?: boolean;
 }
 
 export interface PortfolioAlertFillPayloadV1 {
@@ -84,6 +120,8 @@ export interface PortfolioAlertFillPayloadV1 {
   readonly fillTime: string;
   readonly deferred?: boolean;
   readonly originReason?: string;
+  readonly executionMode?: PortfolioAlertExecutionMode;
+  readonly settlementSource?: PortfolioAlertSettlementSource;
   /** 入场锚点包（EntryAnchorEnvelope）；仅 BUY_FILL/SELL_FILL 落账本 instruction 列。 */
   readonly entryAnchors?: Readonly<Record<string, unknown>>;
 }
@@ -140,6 +178,13 @@ export interface PortfolioAlertDedupeKeyInputV1 {
 const VALID_CATEGORIES: ReadonlySet<string> = new Set(
   PORTFOLIO_ALERT_EVENT_CATEGORIES,
 );
+const VALID_EXECUTION_MODES: ReadonlySet<string> = new Set(
+  PORTFOLIO_ALERT_EXECUTION_MODES,
+);
+const VALID_SETTLEMENT_SOURCES: ReadonlySet<string> = new Set(
+  PORTFOLIO_ALERT_SETTLEMENT_SOURCES,
+);
+const GROUP_KEY_SEPARATOR = ':';
 const TRADING_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const NON_NEGATIVE_INT_STRING_PATTERN = /^\d+$/;
 const SIGNED_INT_STRING_PATTERN = /^-?\d+$/;
@@ -181,6 +226,18 @@ function isValidSide(value: unknown): value is PortfolioAlertSide {
 
 function isValidCategory(value: unknown): value is PortfolioAlertEventCategory {
   return typeof value === 'string' && VALID_CATEGORIES.has(value);
+}
+
+function isValidExecutionMode(
+  value: unknown,
+): value is PortfolioAlertExecutionMode {
+  return typeof value === 'string' && VALID_EXECUTION_MODES.has(value);
+}
+
+function isValidSettlementSource(
+  value: unknown,
+): value is PortfolioAlertSettlementSource {
+  return typeof value === 'string' && VALID_SETTLEMENT_SOURCES.has(value);
 }
 
 function isValidNonNegativeLiString(value: unknown): value is string {
@@ -275,6 +332,36 @@ function decodeIntent(raw: unknown): PortfolioAlertIntentPayloadV1 | null {
   if (raw.exitKind !== undefined && typeof raw.exitKind !== 'string') {
     return null;
   }
+  if (
+    raw.executionMode !== undefined &&
+    !isValidExecutionMode(raw.executionMode)
+  ) {
+    return null;
+  }
+  if (
+    raw.estimatedShares !== undefined &&
+    !isNonNegativeSafeInt(raw.estimatedShares)
+  ) {
+    return null;
+  }
+  if (
+    raw.estimatedCapitalRatio !== undefined &&
+    !isNonNegativeFiniteNumber(raw.estimatedCapitalRatio)
+  ) {
+    return null;
+  }
+  if (
+    raw.estimatedAmountLi !== undefined &&
+    !isValidNonNegativeLiString(raw.estimatedAmountLi)
+  ) {
+    return null;
+  }
+  if (
+    raw.signalIndexProxy !== undefined &&
+    typeof raw.signalIndexProxy !== 'boolean'
+  ) {
+    return null;
+  }
 
   return Object.freeze({
     side: raw.side,
@@ -296,6 +383,21 @@ function decodeIntent(raw: unknown): PortfolioAlertIntentPayloadV1 | null {
       ? { originPluginId: raw.originPluginId }
       : {}),
     ...(raw.exitKind !== undefined ? { exitKind: raw.exitKind } : {}),
+    ...(raw.executionMode !== undefined
+      ? { executionMode: raw.executionMode }
+      : {}),
+    ...(raw.estimatedShares !== undefined
+      ? { estimatedShares: raw.estimatedShares }
+      : {}),
+    ...(raw.estimatedCapitalRatio !== undefined
+      ? { estimatedCapitalRatio: raw.estimatedCapitalRatio }
+      : {}),
+    ...(raw.estimatedAmountLi !== undefined
+      ? { estimatedAmountLi: raw.estimatedAmountLi }
+      : {}),
+    ...(raw.signalIndexProxy !== undefined
+      ? { signalIndexProxy: raw.signalIndexProxy }
+      : {}),
   });
 }
 
@@ -320,6 +422,18 @@ function decodeFill(raw: unknown): PortfolioAlertFillPayloadV1 | null {
   if (raw.originReason !== undefined && typeof raw.originReason !== 'string') {
     return null;
   }
+  if (
+    raw.executionMode !== undefined &&
+    !isValidExecutionMode(raw.executionMode)
+  ) {
+    return null;
+  }
+  if (
+    raw.settlementSource !== undefined &&
+    !isValidSettlementSource(raw.settlementSource)
+  ) {
+    return null;
+  }
 
   let entryAnchors: Readonly<Record<string, unknown>> | undefined;
   if (raw.entryAnchors !== undefined) {
@@ -341,6 +455,12 @@ function decodeFill(raw: unknown): PortfolioAlertFillPayloadV1 | null {
     ...(raw.deferred !== undefined ? { deferred: raw.deferred } : {}),
     ...(raw.originReason !== undefined
       ? { originReason: raw.originReason }
+      : {}),
+    ...(raw.executionMode !== undefined
+      ? { executionMode: raw.executionMode }
+      : {}),
+    ...(raw.settlementSource !== undefined
+      ? { settlementSource: raw.settlementSource }
       : {}),
     ...(entryAnchors !== undefined ? { entryAnchors } : {}),
   });
@@ -421,6 +541,74 @@ export function isPortfolioFillCategory(
     category === PORTFOLIO_ALERT_CATEGORY_BUY_FILL ||
     category === PORTFOLIO_ALERT_CATEGORY_SELL_FILL
   );
+}
+
+/**
+ * 判断组合载荷是否为 T 日 15:00 收盘后生成的“次日 09:25 集合竞价预推指令”。
+ */
+export function isOvernightAuctionIntentPayload(
+  payload: PortfolioAlertPayloadV1,
+): boolean {
+  return (
+    payload.tickKind === PORTFOLIO_ALERT_TICK_MARKET_CLOSE_1500 &&
+    (payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_BUY_INTENT ||
+      payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_SELL_INTENT) &&
+    payload.intent?.executionMode ===
+      PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN
+  );
+}
+
+/**
+ * 判断组合载荷是否为次日 09:35 等隔夜批次结算成交回执（Bark 需降噪静默，仅飞书留痕/记账）。
+ */
+export function isOvernightAuctionSettlementFillPayload(
+  payload: PortfolioAlertPayloadV1,
+): boolean {
+  return (
+    isPortfolioFillCategory(payload.eventCategory) &&
+    payload.fill?.settlementSource ===
+      PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION
+  );
+}
+
+/**
+ * 构造 T 日 15:00 收盘隔夜调仓批次的跨标的统一投递分组键。
+ */
+export function buildOvernightAuctionGroupKey(
+  definitionId: number,
+  effectiveMs: number,
+): string {
+  return [
+    PORTFOLIO_ALERT_OVERNIGHT_GROUP_PREFIX,
+    definitionId,
+    effectiveMs,
+  ].join(GROUP_KEY_SEPARATOR);
+}
+
+/**
+ * 为跨标的聚合分组挑选确定性代表 `securityId`：优先取 `BUY_INTENT`（按最小 securityId），
+ * 无买单时取最小 `securityId`。
+ */
+export function pickRepresentativePortfolioSecurityId(
+  members: readonly {
+    readonly securityId: number;
+    readonly eventCategory?: PortfolioAlertEventCategory;
+  }[],
+): number {
+  let minBuySecurityId: number | null = null;
+  let minAnySecurityId = members[0].securityId;
+  for (const member of members) {
+    if (member.securityId < minAnySecurityId) {
+      minAnySecurityId = member.securityId;
+    }
+    if (
+      member.eventCategory === PORTFOLIO_ALERT_CATEGORY_BUY_INTENT &&
+      (minBuySecurityId === null || member.securityId < minBuySecurityId)
+    ) {
+      minBuySecurityId = member.securityId;
+    }
+  }
+  return minBuySecurityId ?? minAnySecurityId;
 }
 
 export function isPortfolioRiskPriorityPayload(

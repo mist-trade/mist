@@ -266,6 +266,30 @@ function compilePortfolioAssemblyDecisionFlow(
         'decision flow portfolioAssembly options must be a plain object',
       );
     }
+    if (rule.options.lotSizeBySecurity !== undefined) {
+      if (!isPlainRecord(rule.options.lotSizeBySecurity)) {
+        throw new StoredDefinitionCompileError(
+          ERROR_CODE_FLOW_INVALID,
+          'decision flow portfolioAssembly options.lotSizeBySecurity must be a plain object',
+        );
+      }
+      for (const [code, lotSize] of Object.entries(
+        rule.options.lotSizeBySecurity,
+      )) {
+        if (
+          typeof code !== 'string' ||
+          code.trim().length === 0 ||
+          typeof lotSize !== 'number' ||
+          !Number.isSafeInteger(lotSize) ||
+          lotSize <= 0
+        ) {
+          throw new StoredDefinitionCompileError(
+            ERROR_CODE_FLOW_INVALID,
+            `decision flow portfolioAssembly options.lotSizeBySecurity[${String(code)}] must be a positive safe integer`,
+          );
+        }
+      }
+    }
     normalizedOptions = rule.options;
   }
 

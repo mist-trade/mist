@@ -1,8 +1,12 @@
 import {
+  buildOvernightAuctionGroupKey,
   buildPortfolioAlertDedupeKeyV1,
   decodePortfolioAlertPayloadV1,
+  isOvernightAuctionIntentPayload,
+  isOvernightAuctionSettlementFillPayload,
   isPortfolioFillCategory,
   isPortfolioRiskPriorityPayload,
+  pickRepresentativePortfolioSecurityId,
   PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
   PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
   PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
@@ -11,6 +15,8 @@ import {
   PORTFOLIO_ALERT_CONTRACT_VERSION,
   PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH,
   PORTFOLIO_ALERT_EVENT_CATEGORIES,
+  PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+  PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
   PORTFOLIO_ALERT_SIGNAL_TYPE_MAX_LENGTH,
   PORTFOLIO_ID_MAX_LENGTH,
   DEFAULT_PORTFOLIO_ID,
@@ -546,6 +552,77 @@ describe('portfolio-alert.contract (V1)', () => {
           ordinal: -1,
         }),
       ).toThrow(TypeError);
+    });
+  });
+
+  describe('Batch S3-06 overnight auction preview & settlement helpers', () => {
+    it('decodes enriched intent & fill fields and classifies overnight auction events', () => {
+      const preview = decodePortfolioAlertPayloadV1({
+        contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+        securityCode: '000001.SH',
+        period: 1440,
+        tickKind: 'MARKET_CLOSE_1500',
+        effectiveTime: '2026-12-15T07:01:00.000Z',
+        tradingDay: '2026-12-15',
+        strategyId: 'cys-cyc-dual-core',
+        intent: {
+          side: 'BUY',
+          targetWeight: 0.95,
+          referencePrice: 3600,
+          executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+          estimatedShares: 263,
+          estimatedCapitalRatio: 0.9468,
+          estimatedAmountLi: '946800000',
+          signalIndexProxy: true,
+        },
+      });
+      expect(preview).not.toBeNull();
+      expect(isOvernightAuctionIntentPayload(preview!)).toBe(true);
+      expect(preview!.intent?.signalIndexProxy).toBe(true);
+      expect(preview!.intent?.estimatedShares).toBe(263);
+
+      const overnightFill = decodePortfolioAlertPayloadV1({
+        contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+        securityCode: '000001.SH',
+        period: 5,
+        tickKind: 'BAR_CLOSE_5M',
+        effectiveTime: '2026-12-16T01:35:00.000Z',
+        tradingDay: '2026-12-16',
+        strategyId: 'cys-cyc-dual-core',
+        fill: {
+          side: 'BUY',
+          quantity: 263,
+          priceLi: '3600000',
+          grossAmountLi: '946800000',
+          feesLi: '0',
+          netAmountLi: '-946800000',
+          fillTime: '2026-12-16T01:35:00.000Z',
+          executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+          settlementSource: PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
+        },
+      });
+      expect(overnightFill).not.toBeNull();
+      expect(isOvernightAuctionSettlementFillPayload(overnightFill!)).toBe(
+        true,
+      );
+
+      expect(buildOvernightAuctionGroupKey(26, 1797318000000)).toBe(
+        'overnight-auction:26:1797318000000',
+      );
+      expect(
+        pickRepresentativePortfolioSecurityId([
+          {
+            securityId: 501,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+          },
+          {
+            securityId: 401,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+          },
+        ]),
+      ).toBe(401);
     });
   });
 });

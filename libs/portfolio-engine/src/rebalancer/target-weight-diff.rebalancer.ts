@@ -5,6 +5,7 @@ import type {
   PlanBuyOrdersInput,
   PlanSellOrdersInput,
   PortfolioRebalancer,
+  SecurityLotSizeMap,
 } from '../contracts/types';
 import { InvalidRebalancerConfigError } from '../portfolio-engine.errors';
 import {
@@ -13,6 +14,7 @@ import {
   assertValidCashShortfallPolicy,
   assertValidLotSize,
   assertValidRatioInRange,
+  normalizeLotSizeBySecurity,
   planBucketedBuyOrders,
   planConsolidatedSellOrders,
   resolveEffectiveRebalanceToleranceWeight,
@@ -24,6 +26,10 @@ export interface TargetWeightDiffRebalancerOptions {
   readonly cashShortfallPolicy?: CashShortfallPolicy;
   /** 最小整手单位，默认 `100`。 */
   readonly lotSize?: number;
+  /** 按标的覆写最小整手单位（例如 `000001.SH` 配 `1`，ETF 配 `100`）。 */
+  readonly lotSizeBySecurity?:
+    | SecurityLotSizeMap
+    | Readonly<Record<string, number>>;
   /** 是否允许不足 100 股的单位份额，默认 `false`。 */
   readonly allowFractionalShares?: boolean;
   /** 再平衡权重缓冲容忍带 `[0, 1]`（例如 `0.02` 表示权重差 `<= 2%` 不调仓；清仓与 `RISK_EXIT` 始终绕过容忍带）。 */
@@ -56,6 +62,7 @@ export interface TargetWeightDiffRebalancerOptions {
 export class TargetWeightDiffRebalancer implements PortfolioRebalancer {
   readonly cashShortfallPolicy: CashShortfallPolicy;
   private readonly lotSize: number;
+  private readonly lotSizeBySecurity: SecurityLotSizeMap;
   private readonly allowFractionalShares: boolean;
   private readonly rebalanceToleranceWeight: number;
   private readonly rebalanceToleranceRelativeRatio?: number;
@@ -73,6 +80,9 @@ export class TargetWeightDiffRebalancer implements PortfolioRebalancer {
     );
     this.lotSize = assertValidLotSize(
       options.lotSize ?? DEFAULT_REBALANCER_LOT_SIZE,
+    );
+    this.lotSizeBySecurity = normalizeLotSizeBySecurity(
+      options.lotSizeBySecurity,
     );
     this.allowFractionalShares = options.allowFractionalShares === true;
     this.rebalanceToleranceWeight = assertValidRatioInRange(
@@ -124,6 +134,7 @@ export class TargetWeightDiffRebalancer implements PortfolioRebalancer {
     return planConsolidatedSellOrders({
       input,
       lotSize: this.lotSize,
+      lotSizeBySecurity: this.lotSizeBySecurity,
       allowFractionalShares: this.allowFractionalShares,
       weightBase: this.weightBase,
       rebalanceToleranceWeight: this.rebalanceToleranceWeight,
@@ -137,6 +148,7 @@ export class TargetWeightDiffRebalancer implements PortfolioRebalancer {
       input,
       cashShortfallPolicy: this.cashShortfallPolicy,
       lotSize: this.lotSize,
+      lotSizeBySecurity: this.lotSizeBySecurity,
       allowFractionalShares: this.allowFractionalShares,
       cashBufferRatio: this.cashBufferRatio,
       slippageRatio: this.slippageRatio,

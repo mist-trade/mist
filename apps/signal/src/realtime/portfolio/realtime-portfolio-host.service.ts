@@ -16,12 +16,17 @@ import {
   PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
   PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
   PORTFOLIO_ALERT_CONTRACT_VERSION,
+  PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_ENTRY,
+  PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_EXIT,
+  PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
   PORTFOLIO_ALERT_SIDE_BUY,
   PORTFOLIO_ALERT_SIDE_SELL,
   portfolioSignalTypeForCategory,
   type PortfolioAlertAccountSnapshotV1,
   type PortfolioAlertEventCategory,
+  type PortfolioAlertExecutionMode,
   type PortfolioAlertPayloadV1,
+  type PortfolioAlertSettlementSource,
   type PortfolioAlertSide,
 } from '@app/contracts';
 import {
@@ -29,7 +34,10 @@ import {
   type RealtimeStrategyMode,
 } from '@app/config';
 import {
+  CanonicalDataError,
+  resolveSegments,
   SecurityIdentityMap,
+  type SplicePolicy,
   type StrategyBar,
   type StrategyMarketSource,
   type StrategyRealtimeSource,
@@ -78,6 +86,7 @@ import {
   type RegisteredStrategyConfig,
   type RiskLockoutRule,
   type SecurityCode,
+  type SecurityLotSizeMap,
   type StrategyId,
   type TargetIntent,
 } from '@app/portfolio-engine';
@@ -85,6 +94,7 @@ import { Security } from '@app/shared-data';
 import type { ShadowStrategyCandidate } from '@app/signal';
 import {
   availabilityKey,
+  CanonicalPolicyLoader,
   collectVirtualExitBindings,
   ensureStandardPluginsRegistered,
   ExternalFactorPluginLoader,
@@ -175,6 +185,9 @@ const LEDGER_CASH_POOL_SHARED = 'SHARED_POOL' as const;
 const AUDIT_LOG_CODE_SHADOW_STEP = 'portfolio_shadow_step';
 const AUDIT_LOG_CODE_LIVE_STEP = 'portfolio_live_step';
 const A_SHARE_QUALIFIED_CODE_PATTERN = /^\d{6}\.(?:SH|SZ|BJ)$/;
+const BROAD_INDEX_PROXY_CODES: ReadonlySet<string> = new Set(['000001.SH']);
+const CAPITAL_RATIO_MIN = 0;
+const CAPITAL_RATIO_MAX = 1;
 const PORTFOLIO_ASSEMBLY_PRIMITIVES = Object.freeze({
   PortfolioLedger,
   MultiAssetBroker,
@@ -225,6 +238,13 @@ interface StepCaptureState {
   readonly directPlannedBuyKeys: Set<string>;
 }
 
+interface PlannedOrderPreview {
+  readonly side: PortfolioAlertSide;
+  readonly estimatedShares?: number;
+  readonly estimatedAmountLi?: bigint;
+  readonly estimatedCapitalRatio?: number;
+}
+
 /**
  * `apps/signal` 实时组合运行时宿主服务：
  * - 严格在 `apps/signal` 边界持有 `SecurityIdentityMap`，执行 `securityId <-> securityCode` 翻译；
@@ -249,6 +269,10 @@ export class RealtimePortfolioHostService
     RegisteredStrategyMetadata
   >();
   private readonly pendingEffectiveMsQueue = new Set<number>();
+  private readonly authoritativeRealtimeSourcesBySecurity = new Map<
+    SecurityCode,
+    ReadonlySet<StrategyRealtimeSource>
+  >();
 
   private runtime: RealtimePortfolioRuntime | null = null;
   private lockoutRegistry: InMemoryRiskLockoutRegistry | null = null;
@@ -345,6 +369,7 @@ export class RealtimePortfolioHostService
   ): Promise<RealtimePortfolioRuntime | null> {
     this.clearFlushTimer();
     this.pendingEffectiveMsQueue.clear();
+    this.authoritativeRealtimeSourcesBySecurity.clear();
     this.strategyMetaById.clear();
     this.lockoutRegistry = null;
     this.priorDeferredSellKeys.clear();
@@ -656,16 +681,67 @@ export class RealtimePortfolioHostService
     ]);
     const universeCodes = this.resolveDefinitionUniverseCodes(definition);
     const initialCashLi = yuanToLi(this.seedCapitalYuan);
+    const configuredLotSizeBySecurity = parseLotSizeBySecurityOption(
+      assemblyOptions?.lotSizeBySecurity,
+    );
+    if (
+      assemblyOptions?.offenseSecurityCode !== undefined &&
+      (typeof assemblyOptions.offenseSecurityCode !== 'string' ||
+        assemblyOptions.offenseSecurityCode.trim().length === 0)
+    ) {
+      throw new Error(
+        `External portfolio assembly '${assemblyId}' has invalid options.offenseSecurityCode: ${JSON.stringify(assemblyOptions.offenseSecurityCode)}`,
+      );
+    }
+    const configuredOffenseSecurityCode =
+      typeof assemblyOptions?.offenseSecurityCode === 'string'
+        ? assemblyOptions.offenseSecurityCode.trim()
+        : undefined;
+    const effectiveAssemblyOptions =
+      configuredOffenseSecurityCode !== undefined &&
+      assemblyOptions !== undefined
+        ? Object.freeze({
+            ...assemblyOptions,
+            offenseSecurityCode: configuredOffenseSecurityCode,
+          })
+        : assemblyOptions;
+    const configuredSourcesBySecurity = parseSourcesBySecurityOption(
+      assemblyOptions?.sourcesBySecurity,
+    );
+
+    const runtimeSecurityMetadata: Record<
+      SecurityCode,
+      BrokerSecurityMetadata
+    > = {};
+    for (const [code, meta] of Object.entries(securityMetadata)) {
+      const lotSize = configuredLotSizeBySecurity.get(code);
+      runtimeSecurityMetadata[code] =
+        lotSize !== undefined ? { ...meta, lotSize } : meta;
+    }
+    for (const [code, lotSize] of configuredLotSizeBySecurity) {
+      if (runtimeSecurityMetadata[code] === undefined) {
+        runtimeSecurityMetadata[code] = { lotSize };
+      }
+    }
 
     const assemblyResult = ExternalFactorPluginLoader.createPortfolioAssembly({
       assemblyId,
-      ...(assemblyOptions !== undefined ? { options: assemblyOptions } : {}),
+      ...(effectiveAssemblyOptions !== undefined
+        ? { options: effectiveAssemblyOptions }
+        : {}),
       primitives: PORTFOLIO_ASSEMBLY_PRIMITIVES,
       runtimeOptions: Object.freeze({
         initialCashLi,
         enableSkipTickFastPath: true,
         batchFastMode: false,
-        securityMetadata,
+        securityMetadata: runtimeSecurityMetadata,
+        ...(configuredLotSizeBySecurity.size > 0
+          ? {
+              lotSizeBySecurity: Object.fromEntries(
+                configuredLotSizeBySecurity,
+              ),
+            }
+          : {}),
         t0SecurityCodes: this.t0SecurityCodes,
         universeCodes,
         executionMode: DEFAULT_BROKER_EXECUTION_MODE,
@@ -687,6 +763,29 @@ export class RealtimePortfolioHostService
       throw new Error(
         `External portfolio assembly '${assemblyId}' returned empty or invalid engineOptions.strategies`,
       );
+    }
+    const effectiveLotSizeBySecurity = mergeLotSizeMaps(
+      parseLotSizeBySecurityOption(assemblyResult.lotSizeBySecurity),
+      parseLotSizeBySecurityOption(rawEngineOptions.lotSizeBySecurity),
+      configuredLotSizeBySecurity,
+    );
+
+    const exitPrewarmBindings = assemblyResult.exitPrewarmBindings ?? [];
+    const contextEvaluators: readonly ContextBlackboardEvaluator[] =
+      options?.contextEvaluatorsOverride ??
+      rawEngineOptions.contextEvaluators ??
+      [];
+    if (configuredOffenseSecurityCode !== undefined) {
+      assertAssemblyIncludesOffenseSecurity({
+        assemblyId,
+        offenseSecurityCode: configuredOffenseSecurityCode,
+        strategies: rawStrategies,
+        exitPrewarmBindings,
+        contextEvaluators:
+          options?.contextEvaluatorsOverride === undefined
+            ? contextEvaluators
+            : [],
+      });
     }
     const strategies: readonly RegisteredStrategyConfig[] = rawStrategies;
 
@@ -760,10 +859,6 @@ export class RealtimePortfolioHostService
       if (decisionPeriodSet.size === 0) decisionPeriodSet.add(DAILY_PERIOD);
     }
 
-    const contextEvaluators =
-      options?.contextEvaluatorsOverride ??
-      rawEngineOptions.contextEvaluators ??
-      [];
     for (const rawPeriod of Object.keys(
       assemblyResult.tradableWindowBudgets ?? {},
     )) {
@@ -785,8 +880,24 @@ export class RealtimePortfolioHostService
       ...exitSurveillancePeriodSet,
       ...contextPeriodSet,
     ]);
+    const canonicalPolicy =
+      defSources.length > 1 || configuredSourcesBySecurity.size > 0
+        ? tryLoadCanonicalPolicySafe()
+        : null;
     for (const code of tradableCodesSet) {
-      collector.recordSecuritySources(code, defSources);
+      const authoritativeSources = resolveAuthoritativeSecuritySources(
+        code,
+        defSources,
+        configuredSourcesBySecurity,
+        canonicalPolicy,
+      );
+      collector.recordSecuritySources(code, authoritativeSources.allSources);
+      if (authoritativeSources.pinnedRealtimeSources !== null) {
+        this.authoritativeRealtimeSourcesBySecurity.set(
+          code,
+          authoritativeSources.pinnedRealtimeSources,
+        );
+      }
       for (const period of allPeriods) {
         const explicit = assemblyResult.tradableWindowBudgets?.[period];
         const budget =
@@ -802,11 +913,23 @@ export class RealtimePortfolioHostService
       const code =
         typeof t?.securityCode === 'string' ? t.securityCode.trim() : '';
       if (code && Number.isSafeInteger(t.period) && t.period > 0) {
+        const authoritativeSources = resolveAuthoritativeSecuritySources(
+          code,
+          defSources,
+          configuredSourcesBySecurity,
+          canonicalPolicy,
+        );
+        if (authoritativeSources.pinnedRealtimeSources !== null) {
+          this.authoritativeRealtimeSourcesBySecurity.set(
+            code,
+            authoritativeSources.pinnedRealtimeSources,
+          );
+        }
         collector.recordExternalTarget(
           code,
           t.period,
           t.windowBudget,
-          defSources,
+          authoritativeSources.allSources,
         );
       }
     }
@@ -869,8 +992,11 @@ export class RealtimePortfolioHostService
             ),
           }
         : {}),
+      ...(effectiveLotSizeBySecurity.size > 0
+        ? { lotSizeBySecurity: effectiveLotSizeBySecurity }
+        : {}),
       collector,
-      exitPrewarmBindings: (assemblyResult.exitPrewarmBindings ?? [])
+      exitPrewarmBindings: exitPrewarmBindings
         .filter((b) => typeof b.plugin?.onPrewarmBar === 'function')
         .map((b) => ({
           strategyId: b.strategyId,
@@ -884,6 +1010,7 @@ export class RealtimePortfolioHostService
     readonly strategies: readonly RegisteredStrategyConfig[];
     readonly engineOptions: Partial<PortfolioEngineOptions>;
     readonly t0SecurityCodes: readonly SecurityCode[];
+    readonly lotSizeBySecurity?: SecurityLotSizeMap;
     readonly tradableCodesSet: ReadonlySet<SecurityCode>;
     readonly decisionPeriodSet: ReadonlySet<number>;
     readonly exitSurveillancePeriodSet: ReadonlySet<number>;
@@ -958,6 +1085,9 @@ export class RealtimePortfolioHostService
         : eo.brokerOptions
           ? { brokerOptions: eo.brokerOptions }
           : {}),
+      ...(params.lotSizeBySecurity && params.lotSizeBySecurity.size > 0
+        ? { lotSizeBySecurity: params.lotSizeBySecurity }
+        : {}),
       executionMode: eo.executionMode ?? DEFAULT_BROKER_EXECUTION_MODE,
       enableSkipTickFastPath: true,
       batchFastMode: false,
@@ -1186,6 +1316,15 @@ export class RealtimePortfolioHostService
       input.sealedBar,
     );
     if (!securityCode) {
+      return null;
+    }
+
+    const allowedSources =
+      this.authoritativeRealtimeSourcesBySecurity.get(securityCode);
+    if (
+      allowedSources !== undefined &&
+      !allowedSources.has(input.trigger.source)
+    ) {
       return null;
     }
 
@@ -1761,65 +1900,156 @@ export class RealtimePortfolioHostService
     );
   }
 
-  private resolvePlannedWeightOrderSidesForStep(
+  private resolvePlannedOrderPreviewsForStep(
     step: PortfolioStepResult,
     captured: StepCaptureState,
-  ): ReadonlyMap<string, PortfolioAlertSide> {
+  ): ReadonlyMap<string, PlannedOrderPreview> {
     const ms = step.effectiveTime.getTime();
-    const sideByKey = new Map<string, PortfolioAlertSide>();
-    const addSide = (
-      o: Pick<OrderRequest, 'strategyId' | 'securityCode'>,
+    const previewByKey = new Map<string, PlannedOrderPreview>();
+    const addPreview = (
+      o: OrderRequest,
       side: PortfolioAlertSide,
-    ) => {
+      slice?: PlanSellOrdersInput['slice'],
+      ledger?: PortfolioLedgerSnapshot,
+      totalEquityLi?: bigint,
+    ): void => {
       const k = `${o.strategyId}:${o.securityCode}`;
-      if (side === PORTFOLIO_ALERT_SIDE_SELL || !sideByKey.has(k))
-        sideByKey.set(k, side);
+      if (side === PORTFOLIO_ALERT_SIDE_BUY && previewByKey.has(k)) {
+        return;
+      }
+      const rawShares =
+        o.sizing.kind === 'EXACT_SHARES'
+          ? o.sizing.shares
+          : o.sizing.requestedQuantity;
+      const estimatedShares =
+        Number.isSafeInteger(rawShares) && rawShares > 0
+          ? rawShares
+          : undefined;
+      let estimatedAmountLi: bigint | undefined;
+      let estimatedCapitalRatio: number | undefined;
+      if (
+        estimatedShares !== undefined &&
+        slice !== undefined &&
+        ledger !== undefined
+      ) {
+        const refPriceLi = resolveSliceMarkPriceLi(
+          o.securityCode,
+          slice,
+          ledger,
+        );
+        if (refPriceLi > 0n) {
+          estimatedAmountLi = refPriceLi * BigInt(estimatedShares);
+          if (totalEquityLi !== undefined && totalEquityLi > 0n) {
+            estimatedCapitalRatio = Math.min(
+              CAPITAL_RATIO_MAX,
+              Math.max(
+                CAPITAL_RATIO_MIN,
+                Number(estimatedAmountLi) / Number(totalEquityLi),
+              ),
+            );
+          }
+        }
+      }
+      previewByKey.set(k, {
+        side,
+        ...(estimatedShares !== undefined ? { estimatedShares } : {}),
+        ...(estimatedAmountLi !== undefined ? { estimatedAmountLi } : {}),
+        ...(estimatedCapitalRatio !== undefined
+          ? { estimatedCapitalRatio }
+          : {}),
+      });
     };
+
     const stepCaptures = captured.sellPlans.filter((c) => c.effectiveMs === ms);
+    const baseSlice = stepCaptures[0]?.input.slice;
+    const baseLedger = stepCaptures[0]?.input.ledger;
+    const baseEquityLi =
+      baseSlice !== undefined && baseLedger !== undefined
+        ? computePreviewTotalEquityLi(baseSlice, baseLedger)
+        : undefined;
     const allSells = stepCaptures.flatMap((c) => c.sellOrders);
-    allSells.forEach((o) => addSide(o, PORTFOLIO_ALERT_SIDE_SELL));
+    allSells.forEach((o) =>
+      addPreview(
+        o,
+        PORTFOLIO_ALERT_SIDE_SELL,
+        baseSlice,
+        baseLedger,
+        baseEquityLi,
+      ),
+    );
+
+    if (
+      this.runtime?.executionMode === 'next_bar_open' &&
+      stepCaptures.length > 0 &&
+      baseSlice !== undefined &&
+      baseLedger !== undefined
+    ) {
+      const previewLedger = buildPreviewLedgerAfterSells(
+        baseLedger,
+        baseSlice,
+        allSells,
+      );
+      const lotSizeBySecurity = this.runtime.getLotSizeBySecurity();
+      for (const c of stepCaptures) {
+        const hasPendingPositiveIntent = c.input.finalIntents.some(
+          (i) =>
+            i.source !== INTENT_SOURCE_RISK_EXIT &&
+            !i.urgentRiskCut &&
+            i.effectiveTime.getTime() === ms &&
+            !previewByKey.has(`${i.strategyId}:${i.securityCode}`) &&
+            ((i.targetWeight !== undefined && i.targetWeight > 0) ||
+              i.priorityScore !== undefined),
+        );
+        if (!hasPendingPositiveIntent) {
+          continue;
+        }
+        const plannedBuys = c.rebalancer.planBuyOrders({
+          slice: c.input.slice,
+          finalIntents: c.input.finalIntents,
+          ledgerAfterSells: previewLedger,
+          ...(lotSizeBySecurity.size > 0 ? { lotSizeBySecurity } : {}),
+        });
+        for (const o of plannedBuys) {
+          addPreview(
+            o,
+            PORTFOLIO_ALERT_SIDE_BUY,
+            c.input.slice,
+            previewLedger,
+            baseEquityLi,
+          );
+        }
+      }
+    } else if (this.runtime?.executionMode === 'same_bar_close') {
+      step.sellOrders.forEach((o) =>
+        addPreview(
+          o,
+          PORTFOLIO_ALERT_SIDE_SELL,
+          baseSlice,
+          baseLedger,
+          baseEquityLi,
+        ),
+      );
+      step.buyOrders.forEach((o) =>
+        addPreview(
+          o,
+          PORTFOLIO_ALERT_SIDE_BUY,
+          baseSlice,
+          baseLedger,
+          baseEquityLi,
+        ),
+      );
+    }
 
     const prefix = `${ms}:`;
     for (const fullKey of captured.directPlannedBuyKeys) {
       if (fullKey.startsWith(prefix)) {
         const pairKey = fullKey.slice(prefix.length);
-        if (!sideByKey.has(pairKey))
-          sideByKey.set(pairKey, PORTFOLIO_ALERT_SIDE_BUY);
+        if (!previewByKey.has(pairKey)) {
+          previewByKey.set(pairKey, { side: PORTFOLIO_ALERT_SIDE_BUY });
+        }
       }
     }
-
-    if (
-      this.runtime?.executionMode === 'next_bar_open' &&
-      stepCaptures.length > 0
-    ) {
-      const previewLedger = buildPreviewLedgerAfterSells(
-        stepCaptures[0].input.ledger,
-        stepCaptures[0].input.slice,
-        allSells,
-      );
-      for (const c of stepCaptures) {
-        const hasPendingBuyWeight = c.input.finalIntents.some(
-          (i) =>
-            i.mode === 'WEIGHT' &&
-            i.source !== INTENT_SOURCE_RISK_EXIT &&
-            !i.urgentRiskCut &&
-            i.effectiveTime.getTime() === ms &&
-            !sideByKey.has(`${i.strategyId}:${i.securityCode}`),
-        );
-        if (!hasPendingBuyWeight) continue;
-        c.rebalancer
-          .planBuyOrders({
-            slice: c.input.slice,
-            finalIntents: c.input.finalIntents,
-            ledgerAfterSells: previewLedger,
-          })
-          .forEach((o) => addSide(o, PORTFOLIO_ALERT_SIDE_BUY));
-      }
-    } else if (this.runtime?.executionMode === 'same_bar_close') {
-      step.sellOrders.forEach((o) => addSide(o, PORTFOLIO_ALERT_SIDE_SELL));
-      step.buyOrders.forEach((o) => addSide(o, PORTFOLIO_ALERT_SIDE_BUY));
-    }
-    return sideByKey;
+    return previewByKey;
   }
 
   private mapStepsToCandidates(
@@ -1844,15 +2074,10 @@ export class RealtimePortfolioHostService
         );
         if (c !== null) candidates.push(c);
       }
-      const hasWeight = step.finalIntents.some(
-        (i) =>
-          i.mode === 'WEIGHT' &&
-          i.source !== INTENT_SOURCE_RISK_EXIT &&
-          !i.urgentRiskCut,
-      );
-      const plannedSides = hasWeight
-        ? this.resolvePlannedWeightOrderSidesForStep(step, captured)
-        : undefined;
+      const plannedPreviews =
+        step.finalIntents.length > 0
+          ? this.resolvePlannedOrderPreviewsForStep(step, captured)
+          : undefined;
       for (const intent of step.finalIntents) {
         const c = this.mapIntentToCandidate(
           step,
@@ -1860,7 +2085,7 @@ export class RealtimePortfolioHostService
           captured.alphaSignals,
           captured.exitSignals,
           captured.barCloseByKey,
-          plannedSides,
+          plannedPreviews,
           triggerSource,
           nextOrdinal,
         );
@@ -1913,6 +2138,16 @@ export class RealtimePortfolioHostService
       fill.securityCode,
     );
     const wasDeferred = !isBuy && this.priorDeferredSellKeys.has(deferredKey);
+    const executionMode: PortfolioAlertExecutionMode | undefined =
+      this.runtime?.executionMode;
+    const isOvernightSettlement =
+      step.overnightSettlementOrderIds?.has(fill.orderId) === true;
+    const settlementSource: PortfolioAlertSettlementSource =
+      isOvernightSettlement
+        ? PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION
+        : !isBuy
+          ? PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_EXIT
+          : PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_ENTRY;
 
     const accountSnapshot = buildPortfolioAccountSnapshot(
       step,
@@ -1956,6 +2191,8 @@ export class RealtimePortfolioHostService
         fillTime: fill.effectiveTime.toISOString(),
         ...(wasDeferred ? { deferred: true } : {}),
         ...(fill.reason !== undefined ? { originReason: fill.reason } : {}),
+        ...(executionMode !== undefined ? { executionMode } : {}),
+        settlementSource,
         ...(entryAnchors !== undefined ? { entryAnchors } : {}),
       }),
       accountSnapshot,
@@ -2021,7 +2258,7 @@ export class RealtimePortfolioHostService
     alphaSignals: readonly DecisionFlowCapturedSignal[],
     exitSignals: readonly PortfolioExitSignalEvent[],
     barCloseByKey: ReadonlyMap<string, number>,
-    plannedWeightSideByKey: ReadonlyMap<string, PortfolioAlertSide> | undefined,
+    plannedPreviewByKey: ReadonlyMap<string, PlannedOrderPreview> | undefined,
     triggerSource: StrategyRealtimeSource | undefined,
     nextOrdinal: (tupleKey: string) => number,
   ): ShadowStrategyCandidate | null {
@@ -2048,18 +2285,18 @@ export class RealtimePortfolioHostService
         ev.effectiveTime.getTime() === stepEffectiveMs,
     );
 
+    const preview = plannedPreviewByKey?.get(
+      `${intent.strategyId}:${intent.securityCode}`,
+    );
     const isRiskExit =
       intent.source === INTENT_SOURCE_RISK_EXIT ||
       intent.urgentRiskCut === true;
     let isSellIntent: boolean;
     if (!isRiskExit && intent.mode === 'WEIGHT') {
-      const plannedSide = plannedWeightSideByKey?.get(
-        `${intent.strategyId}:${intent.securityCode}`,
-      );
-      if (plannedSide === undefined) {
+      if (preview === undefined) {
         return null;
       }
-      isSellIntent = plannedSide === PORTFOLIO_ALERT_SIDE_SELL;
+      isSellIntent = preview.side === PORTFOLIO_ALERT_SIDE_SELL;
     } else {
       isSellIntent =
         !isRiskExit &&
@@ -2137,6 +2374,9 @@ export class RealtimePortfolioHostService
       step,
       intent.securityCode,
     );
+    const executionMode: PortfolioAlertExecutionMode | undefined =
+      this.runtime?.executionMode;
+    const isSignalIndexProxy = BROAD_INDEX_PROXY_CODES.has(intent.securityCode);
 
     const portfolioAlert: PortfolioAlertPayloadV1 = Object.freeze({
       contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
@@ -2168,6 +2408,17 @@ export class RealtimePortfolioHostService
           ? { originPluginId: resolvedOriginPluginId }
           : {}),
         ...(isRiskExit ? { exitKind: resolvedExitKind } : {}),
+        ...(executionMode !== undefined ? { executionMode } : {}),
+        ...(preview?.estimatedShares !== undefined
+          ? { estimatedShares: preview.estimatedShares }
+          : {}),
+        ...(preview?.estimatedCapitalRatio !== undefined
+          ? { estimatedCapitalRatio: preview.estimatedCapitalRatio }
+          : {}),
+        ...(preview?.estimatedAmountLi !== undefined
+          ? { estimatedAmountLi: preview.estimatedAmountLi.toString() }
+          : {}),
+        ...(isSignalIndexProxy ? { signalIndexProxy: true } : {}),
       }),
       ...(isRiskExit
         ? {
@@ -2727,4 +2978,246 @@ function parseT0SecurityCodes(raw: unknown): readonly SecurityCode[] {
     }
   }
   return Object.freeze(codes);
+}
+
+function parseLotSizeBySecurityOption(raw: unknown): Map<SecurityCode, number> {
+  const result = new Map<SecurityCode, number>();
+  if (raw === undefined || raw === null) {
+    return result;
+  }
+  const entries: Iterable<[string, unknown]> =
+    raw instanceof Map
+      ? raw.entries()
+      : typeof raw === 'object' && !Array.isArray(raw)
+        ? Object.entries(raw as Record<string, unknown>)
+        : [];
+  for (const [rawCode, rawLot] of entries) {
+    const code = rawCode.trim();
+    if (!code) {
+      continue;
+    }
+    if (
+      typeof rawLot === 'number' &&
+      Number.isSafeInteger(rawLot) &&
+      rawLot > 0
+    ) {
+      result.set(code, rawLot);
+    }
+  }
+  return result;
+}
+
+function mergeLotSizeMaps(
+  ...maps: readonly Map<SecurityCode, number>[]
+): SecurityLotSizeMap {
+  const merged = new Map<SecurityCode, number>();
+  for (const map of maps) {
+    for (const [code, lotSize] of map) {
+      merged.set(code, lotSize);
+    }
+  }
+  return merged;
+}
+
+function parseSourcesBySecurityOption(
+  raw: unknown,
+): ReadonlyMap<SecurityCode, readonly StrategyMarketSource[]> {
+  const result = new Map<SecurityCode, readonly StrategyMarketSource[]>();
+  if (
+    raw === undefined ||
+    raw === null ||
+    typeof raw !== 'object' ||
+    Array.isArray(raw)
+  ) {
+    return result;
+  }
+  for (const [rawCode, rawSources] of Object.entries(
+    raw as Record<string, unknown>,
+  )) {
+    const code = rawCode.trim();
+    if (!code) {
+      continue;
+    }
+    const list = Array.isArray(rawSources)
+      ? rawSources
+      : typeof rawSources === 'string'
+        ? [rawSources]
+        : [];
+    const normalized = list
+      .map((s) => (typeof s === 'string' ? s.trim() : ''))
+      .filter(Boolean) as StrategyMarketSource[];
+    if (normalized.length > 0) {
+      result.set(code, Object.freeze(normalized));
+    }
+  }
+  return result;
+}
+
+function tryLoadCanonicalPolicySafe(): SplicePolicy | null {
+  try {
+    if (typeof CanonicalPolicyLoader?.load !== 'function') {
+      return null;
+    }
+    return CanonicalPolicyLoader.load();
+  } catch (error) {
+    if (error instanceof CanonicalDataError) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+function resolveAuthoritativeSecuritySources(
+  securityCode: SecurityCode,
+  defSources: readonly StrategyMarketSource[],
+  configuredBySecurity: ReadonlyMap<
+    SecurityCode,
+    readonly StrategyMarketSource[]
+  >,
+  canonicalPolicy: SplicePolicy | null,
+): {
+  readonly allSources: readonly StrategyMarketSource[];
+  readonly pinnedRealtimeSources: ReadonlySet<StrategyRealtimeSource> | null;
+} {
+  const explicit = configuredBySecurity.get(securityCode);
+  if (explicit !== undefined && explicit.length > 0) {
+    const rt = explicit.filter(
+      (s): s is StrategyRealtimeSource =>
+        s === REALTIME_SOURCE_TDX || s === REALTIME_SOURCE_QMT,
+    );
+    return {
+      allSources: explicit,
+      pinnedRealtimeSources: rt.length > 0 ? new Set(rt) : null,
+    };
+  }
+
+  if (canonicalPolicy !== null && defSources.length > 1) {
+    try {
+      const segments = resolveSegments(
+        canonicalPolicy,
+        securityCode,
+        DAILY_PERIOD,
+      );
+      const rawTailSource = segments[segments.length - 1]?.source;
+      const tailSource =
+        rawTailSource !== undefined
+          ? (String(rawTailSource) as StrategyMarketSource)
+          : undefined;
+      if (tailSource !== undefined && defSources.includes(tailSource)) {
+        const pinnedRt =
+          tailSource === REALTIME_SOURCE_TDX ||
+          tailSource === REALTIME_SOURCE_QMT
+            ? new Set<StrategyRealtimeSource>([tailSource])
+            : null;
+        return {
+          allSources: [tailSource],
+          pinnedRealtimeSources: pinnedRt,
+        };
+      }
+    } catch (error) {
+      if (!(error instanceof CanonicalDataError)) {
+        throw error;
+      }
+    }
+  }
+
+  return {
+    allSources: defSources,
+    pinnedRealtimeSources: null,
+  };
+}
+
+function assertAssemblyIncludesOffenseSecurity(params: {
+  readonly assemblyId: string;
+  readonly offenseSecurityCode: SecurityCode;
+  readonly strategies: readonly RegisteredStrategyConfig[];
+  readonly exitPrewarmBindings: readonly {
+    readonly strategyId: string;
+    readonly universeCodes: readonly string[];
+  }[];
+  readonly contextEvaluators: readonly ContextBlackboardEvaluator[];
+}): void {
+  const {
+    assemblyId,
+    offenseSecurityCode,
+    strategies,
+    exitPrewarmBindings,
+    contextEvaluators,
+  } = params;
+
+  const strategyHasOffense = strategies.some((cfg) =>
+    cfg.universeCodes?.includes(offenseSecurityCode),
+  );
+  if (!strategyHasOffense) {
+    const resolvedUniverse = strategies.flatMap(
+      (cfg) => cfg.universeCodes ?? [],
+    );
+    throw new Error(
+      `External portfolio assembly '${assemblyId}' offenseSecurityCode '${offenseSecurityCode}' mismatch: engineOptions.strategies universeCodes=[${resolvedUniverse.join(', ')}] does not contain '${offenseSecurityCode}' (check private plugin sync)`,
+    );
+  }
+
+  if (
+    exitPrewarmBindings.length > 0 &&
+    !exitPrewarmBindings.some((binding) =>
+      binding.universeCodes.includes(offenseSecurityCode),
+    )
+  ) {
+    const resolvedBindings = exitPrewarmBindings.flatMap(
+      (b) => b.universeCodes,
+    );
+    throw new Error(
+      `External portfolio assembly '${assemblyId}' offenseSecurityCode '${offenseSecurityCode}' mismatch: exitPrewarmBindings universeCodes=[${resolvedBindings.join(', ')}] does not contain '${offenseSecurityCode}' (check private plugin sync)`,
+    );
+  }
+
+  const scopedEvaluators = contextEvaluators.filter((ev) => {
+    const candidate = ev as ContextBlackboardEvaluator & {
+      readonly securityCodes?: unknown;
+    };
+    return Array.isArray(candidate.securityCodes);
+  });
+  if (
+    scopedEvaluators.length > 0 &&
+    !scopedEvaluators.some((ev) => {
+      const codes = (
+        ev as ContextBlackboardEvaluator & {
+          readonly securityCodes: readonly unknown[];
+        }
+      ).securityCodes;
+      return codes.includes(offenseSecurityCode);
+    })
+  ) {
+    throw new Error(
+      `External portfolio assembly '${assemblyId}' offenseSecurityCode '${offenseSecurityCode}' mismatch: contextEvaluators securityCodes do not contain '${offenseSecurityCode}' (check private plugin sync)`,
+    );
+  }
+}
+
+function resolveSliceMarkPriceLi(
+  securityCode: SecurityCode,
+  slice: PlanSellOrdersInput['slice'],
+  ledger: PortfolioLedgerSnapshot,
+): bigint {
+  const bar = slice.barsBySecurity.get(securityCode);
+  if (bar !== undefined && Number.isFinite(bar.close) && bar.close > 0) {
+    return yuanToLi(bar.close);
+  }
+  const phys = ledger.physicalPositions.get(securityCode);
+  return phys !== undefined && phys.lastPriceLi > 0n ? phys.lastPriceLi : 0n;
+}
+
+function computePreviewTotalEquityLi(
+  slice: PlanSellOrdersInput['slice'],
+  ledger: PortfolioLedgerSnapshot,
+): bigint {
+  let equityLi = ledger.totalPhysicalCashLi;
+  for (const [securityCode, pos] of ledger.physicalPositions) {
+    if (pos.totalShares <= 0) {
+      continue;
+    }
+    const markLi = resolveSliceMarkPriceLi(securityCode, slice, ledger);
+    equityLi += markLi * BigInt(pos.totalShares);
+  }
+  return equityLi;
 }

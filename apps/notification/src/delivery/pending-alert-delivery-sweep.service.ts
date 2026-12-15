@@ -12,7 +12,15 @@ import {
 import { groupKeyOf } from '@app/strategy';
 import { formatShanghaiDateString } from '@app/timezone';
 import { toErrorMessage } from '@app/utils';
-import type { AlertDeliveryGroupDescriptor } from '@app/contracts';
+import {
+  buildOvernightAuctionGroupKey,
+  decodePortfolioAlertPayloadV1,
+  isOvernightAuctionIntentPayload,
+  pickRepresentativePortfolioSecurityId,
+  PORTFOLIO_ALERT_CONTEXT_KEY,
+  type AlertDeliveryGroupDescriptor,
+  type PortfolioAlertEventCategory,
+} from '@app/contracts';
 import {
   CHANNEL_ADAPTERS,
   type ChannelAdapter,
@@ -213,7 +221,14 @@ export class PendingAlertDeliverySweepService {
 
     const groups = new Map<
       string,
-      { descriptor: AlertDeliveryGroupDescriptor; ids: number[] }
+      {
+        descriptor: AlertDeliveryGroupDescriptor;
+        ids: number[];
+        overnightMembers?: Array<{
+          readonly securityId: number;
+          readonly eventCategory?: PortfolioAlertEventCategory;
+        }>;
+      }
     >();
     let recovered = 0;
     for (const event of candidates) {
@@ -224,7 +239,18 @@ export class PendingAlertDeliverySweepService {
         );
         continue;
       }
-      const { key, effectiveTime } = groupKeyOf(signal);
+      const { key: regularKey, effectiveTime } = groupKeyOf(signal);
+      const decoded = decodePortfolioAlertPayloadV1(
+        signal.contextSnapshot?.[PORTFOLIO_ALERT_CONTEXT_KEY],
+      );
+      const isOvernightIntent =
+        decoded !== null && isOvernightAuctionIntentPayload(decoded);
+      const key = isOvernightIntent
+        ? buildOvernightAuctionGroupKey(
+            signal.strategyDefinitionId,
+            effectiveTime.getTime(),
+          )
+        : regularKey;
       let group = groups.get(key);
       if (!group) {
         group = {
@@ -234,21 +260,36 @@ export class PendingAlertDeliverySweepService {
             tradingDay: formatShanghaiDateString(effectiveTime),
           },
           ids: [],
+          ...(isOvernightIntent ? { overnightMembers: [] } : {}),
         };
         groups.set(key, group);
       }
       group.ids.push(event.id);
+      if (isOvernightIntent && group.overnightMembers !== undefined) {
+        group.overnightMembers.push({
+          securityId: signal.securityId,
+          eventCategory: decoded.eventCategory,
+        });
+      }
       recovered += 1;
     }
 
     const sweepSlot = Math.floor(
       this.clock.now().getTime() / PENDING_SWEEP_INTERVAL_MS,
     );
-    for (const { descriptor, ids } of groups.values()) {
-      await this.queue.enqueueSweepFanout(descriptor, ids, sweepSlot);
+    for (const { descriptor, ids, overnightMembers } of groups.values()) {
+      const resolvedDescriptor =
+        overnightMembers && overnightMembers.length > 0
+          ? {
+              ...descriptor,
+              securityId:
+                pickRepresentativePortfolioSecurityId(overnightMembers),
+            }
+          : descriptor;
+      await this.queue.enqueueSweepFanout(resolvedDescriptor, ids, sweepSlot);
       this.logger.log(
-        `sweep re-enqueued group fanout securityId=${descriptor.securityId} ` +
-          `effectiveTime=${descriptor.effectiveTime} events=[${ids.join(',')}]`,
+        `sweep re-enqueued group fanout securityId=${resolvedDescriptor.securityId} ` +
+          `effectiveTime=${resolvedDescriptor.effectiveTime} events=[${ids.join(',')}]`,
       );
     }
     return recovered;

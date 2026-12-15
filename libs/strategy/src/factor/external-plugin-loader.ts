@@ -73,6 +73,7 @@ export interface ExternalPortfolioAssemblyExitPrewarmBinding {
 export interface ExternalPortfolioAssemblyResult {
   readonly engineOptions: Readonly<Record<string, unknown>>;
   readonly t0SecurityCodes?: readonly string[];
+  readonly lotSizeBySecurity?: Readonly<Record<string, number>>;
   readonly externalContextTargets?: readonly ExternalPortfolioAssemblyExternalContextTarget[];
   readonly tradableWindowBudgets?: Readonly<Record<number, number>>;
   readonly exitPrewarmBindings?: readonly ExternalPortfolioAssemblyExitPrewarmBinding[];
@@ -215,6 +216,26 @@ export function isExternalPortfolioAssemblyResult(
       !cand.t0SecurityCodes.every((code) => typeof code === 'string'))
   ) {
     return false;
+  }
+  if (cand.lotSizeBySecurity !== undefined) {
+    if (
+      cand.lotSizeBySecurity === null ||
+      typeof cand.lotSizeBySecurity !== 'object' ||
+      Array.isArray(cand.lotSizeBySecurity)
+    ) {
+      return false;
+    }
+    for (const [key, val] of Object.entries(cand.lotSizeBySecurity)) {
+      if (
+        typeof key !== 'string' ||
+        key.trim().length === 0 ||
+        typeof val !== 'number' ||
+        !Number.isSafeInteger(val) ||
+        val <= 0
+      ) {
+        return false;
+      }
+    }
   }
   if (
     cand.externalContextTargets !== undefined &&

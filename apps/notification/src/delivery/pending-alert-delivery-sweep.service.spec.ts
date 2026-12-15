@@ -1,5 +1,12 @@
 import { StrategyAlertDelivery } from '@app/shared-data';
 import {
+  PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+  PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+  PORTFOLIO_ALERT_CONTEXT_KEY,
+  PORTFOLIO_ALERT_CONTRACT_VERSION,
+  PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+} from '@app/contracts';
+import {
   PendingAlertDeliverySweepService,
   PENDING_SWEEP_INTERVAL_MS,
   PENDING_SWEEP_STALENESS_MS,
@@ -243,5 +250,90 @@ describe('PendingAlertDeliverySweepService', () => {
     const slot1 = queue.enqueueSweepFanout.mock.calls[0][2] as number;
     const slot2 = queue.enqueueSweepFanout.mock.calls[1][2] as number;
     expect(slot2).toBe(slot1 + 1);
+  });
+
+  it('S3-06: re-enqueues stranded MARKET_CLOSE_1500 overnight auction intents as a single cross-security group', async () => {
+    const stale = new Date(Date.now() - PENDING_SWEEP_STALENESS_MS - 10_000);
+    const qb = createQueryBuilder([
+      pendingEvent(301, stale, 51),
+      pendingEvent(302, stale, 52),
+    ]);
+    const alertEvents = {
+      createQueryBuilder: jest.fn().mockReturnValue(qb),
+    };
+    const dailySignalTime = new Date('2026-12-15T00:00:00.000+08:00');
+    const signals = {
+      find: jest.fn().mockResolvedValue([
+        {
+          id: 51,
+          strategyDefinitionId: 26,
+          securityId: 502,
+          period: 1440,
+          signalTime: dailySignalTime,
+          contextSnapshot: {
+            [PORTFOLIO_ALERT_CONTEXT_KEY]: {
+              contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+              eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+              securityCode: '518880.SH',
+              period: 1440,
+              tickKind: 'MARKET_CLOSE_1500',
+              effectiveTime: '2026-12-15T15:01:00.000+08:00',
+              tradingDay: '2026-12-15',
+              strategyId: 'BearShield_PureBear5',
+              intent: {
+                side: 'SELL',
+                targetWeight: 0,
+                executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+              },
+            },
+          },
+        },
+        {
+          id: 52,
+          strategyDefinitionId: 26,
+          securityId: 401,
+          period: 1440,
+          signalTime: dailySignalTime,
+          contextSnapshot: {
+            [PORTFOLIO_ALERT_CONTEXT_KEY]: {
+              contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+              eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+              securityCode: '000001.SH',
+              period: 1440,
+              tickKind: 'MARKET_CLOSE_1500',
+              effectiveTime: '2026-12-15T15:01:00.000+08:00',
+              tradingDay: '2026-12-15',
+              strategyId: 'cys-cyc-dual-core',
+              intent: {
+                side: 'BUY',
+                targetWeight: 0.95,
+                executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+                signalIndexProxy: true,
+              },
+            },
+          },
+        },
+      ]),
+    };
+    const queue = {
+      enqueueSweepFanout: jest.fn().mockResolvedValue(undefined),
+    };
+    const service = new PendingAlertDeliverySweepService(
+      alertEvents as never,
+      signals as never,
+      queue as never,
+    );
+
+    await service.sweep();
+    expect(queue.enqueueSweepFanout).toHaveBeenCalledTimes(1);
+    expect(queue.enqueueSweepFanout).toHaveBeenCalledWith(
+      {
+        securityId: 401,
+        effectiveTime: '2026-12-15T07:01:00.000Z',
+        tradingDay: '2026-12-15',
+      },
+      [301, 302],
+      expect.any(Number),
+    );
   });
 });

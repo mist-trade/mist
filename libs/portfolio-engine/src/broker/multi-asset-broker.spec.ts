@@ -1182,4 +1182,75 @@ describe('MultiAssetBroker ([6] & [7])', () => {
     expect(deferredSellD2.fills[0].priceLi).toBe(10250n);
     expect(deferredSellD2.deferredSells).toHaveLength(0);
   });
+
+  it('S3-06: enforces per-security lotSizeBySecurity (000001.SH lotSize=1 vs defense ETF lotSize=100)', () => {
+    const ledger = new PortfolioLedger({
+      cashPoolMode: 'SHARED_POOL',
+      initialCashLi: 1_000_000_000n,
+    });
+    const broker = new MultiAssetBroker({
+      executionMode: 'next_bar_open',
+      lotSize: 100,
+      lotSizeBySecurity: { '000001.SH': 1, '518880.SH': 100 },
+      feeEnabled: false,
+      enforcePriceLimits: false,
+    });
+
+    const slice = makeSlice(
+      [
+        makeBar(
+          '000001.SH',
+          { open: 3600, high: 3610, low: 3590, close: 3605 },
+          day1,
+        ),
+        makeBar(
+          '518880.SH',
+          { open: 6.0, high: 6.1, low: 5.9, close: 6.05 },
+          day1,
+        ),
+      ],
+      day1,
+    );
+
+    const buyRes = broker.executeBuys({
+      slice,
+      orders: [
+        {
+          strategyId: 'offense',
+          securityCode: '000001.SH',
+          side: 'BUY',
+          sizing: { kind: 'EXACT_SHARES', shares: 263 },
+          priorityScore: 100,
+          entryAnchors: anchor(3_600_000n),
+        },
+        {
+          strategyId: 'defense',
+          securityCode: '518880.SH',
+          side: 'BUY',
+          sizing: { kind: 'EXACT_SHARES', shares: 150 },
+          priorityScore: 50,
+          entryAnchors: anchor(6000n),
+        },
+        {
+          strategyId: 'defense-under-lot',
+          securityCode: '518880.SH',
+          side: 'BUY',
+          sizing: { kind: 'EXACT_SHARES', shares: 50 },
+          priorityScore: 40,
+          entryAnchors: anchor(6000n),
+        },
+      ],
+      ledger,
+    });
+
+    expect(buyRes.fills).toHaveLength(2);
+    expect(
+      buyRes.fills.find((f) => f.securityCode === '000001.SH')?.shares,
+    ).toBe(263);
+    expect(
+      buyRes.fills.find((f) => f.securityCode === '518880.SH')?.shares,
+    ).toBe(100);
+    expect(buyRes.rejections).toHaveLength(1);
+    expect(buyRes.rejections[0].reason).toBe('INVALID_LOT_SIZE');
+  });
 });

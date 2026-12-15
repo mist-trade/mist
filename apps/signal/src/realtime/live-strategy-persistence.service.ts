@@ -2,8 +2,11 @@ import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import {
   DEFAULT_PORTFOLIO_ID,
   PORTFOLIO_ALERT_CONTEXT_KEY,
+  buildOvernightAuctionGroupKey,
   decodePortfolioAlertPayloadV1,
+  isOvernightAuctionIntentPayload,
   isPortfolioFillCategory,
+  pickRepresentativePortfolioSecurityId,
 } from '@app/contracts';
 import {
   DataSource as MarketDataSource,
@@ -230,7 +233,81 @@ export class LiveStrategyPersistenceService {
     const created = results.filter((r) => r.alertEventId !== null);
     if (created.length === 0) return;
 
-    const groups = groupSignals(created, (result) => result.candidate);
+    const overnightResults: LiveStrategyPersistenceResult[] = [];
+    const regularResults: LiveStrategyPersistenceResult[] = [];
+
+    for (const result of created) {
+      const decoded = decodePortfolioAlertPayloadV1(
+        result.candidate.contextSnapshot?.[PORTFOLIO_ALERT_CONTEXT_KEY],
+      );
+      if (decoded !== null && isOvernightAuctionIntentPayload(decoded)) {
+        overnightResults.push(result);
+      } else {
+        regularResults.push(result);
+      }
+    }
+
+    const overnightGroups = new Map<
+      string,
+      {
+        descriptor: { effectiveTime: Date; tradingDay: string };
+        members: LiveStrategyPersistenceResult[];
+      }
+    >();
+    for (const result of overnightResults) {
+      const singleGroup = groupSignals([result], (r) => r.candidate)
+        .values()
+        .next().value!;
+      const key = buildOvernightAuctionGroupKey(
+        result.candidate.definitionId,
+        singleGroup.descriptor.effectiveTime.getTime(),
+      );
+      let entry = overnightGroups.get(key);
+      if (entry === undefined) {
+        entry = {
+          descriptor: {
+            effectiveTime: singleGroup.descriptor.effectiveTime,
+            tradingDay: singleGroup.descriptor.tradingDay,
+          },
+          members: [],
+        };
+        overnightGroups.set(key, entry);
+      }
+      entry.members.push(result);
+    }
+
+    for (const { descriptor, members } of overnightGroups.values()) {
+      const decodedPairs = members.map((member) => ({
+        securityId: member.candidate.securityId,
+        eventCategory: decodePortfolioAlertPayloadV1(
+          member.candidate.contextSnapshot?.[PORTFOLIO_ALERT_CONTEXT_KEY],
+        )?.eventCategory,
+      }));
+      const representativeSecurityId =
+        pickRepresentativePortfolioSecurityId(decodedPairs);
+      const ids = members.map((member) => member.alertEventId as number);
+      try {
+        await this.deliveryHandoff.publishGroup(
+          {
+            securityId: representativeSecurityId,
+            effectiveTime: descriptor.effectiveTime.toISOString(),
+            tradingDay: descriptor.tradingDay,
+          },
+          ids,
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.logger.warn(
+          `Failed to enqueue overnight auction grouped alert delivery for securityId=${representativeSecurityId} ` +
+            `effectiveTime=${descriptor.effectiveTime.toISOString()} events=[${ids.join(',')}] ` +
+            `(rows already committed; events stay PENDING for later sweep): ${message}`,
+        );
+      }
+    }
+
+    if (regularResults.length === 0) return;
+
+    const groups = groupSignals(regularResults, (result) => result.candidate);
 
     for (const { descriptor, members } of groups.values()) {
       const ids = members.map((member) => member.alertEventId as number);

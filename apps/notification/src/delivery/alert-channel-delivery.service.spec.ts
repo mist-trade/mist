@@ -5,6 +5,9 @@ import {
   PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
   PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
   PORTFOLIO_ALERT_CONTRACT_VERSION,
+  PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+  PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_EXIT,
+  PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
   type AlertDeliveryChannel,
   type PortfolioAlertPayloadV1,
 } from '@app/contracts';
@@ -919,6 +922,159 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
       expect(alertEvents.update).toHaveBeenCalledWith(303, {
         status: StrategyAlertStatus.FAILED,
       });
+    });
+
+    it('S3-06: suppresses Bark HTTP push on overnight_auction 09:35 fills while keeping Feishu P2_OPS receipt and Bark P0_URGENT on intraday exit', async () => {
+      const barkAdapter: ChannelAdapter = {
+        channel: NotificationChannel.BARK,
+        send: jest.fn().mockResolvedValue({
+          status: 'sent',
+          providerMessageId: 'bark-ok',
+        }),
+      };
+      const feishuOpsAdapter: ChannelAdapter = {
+        channel: NotificationChannel.FEISHU,
+        send: jest.fn().mockResolvedValue({
+          status: 'sent',
+          providerMessageId: 'feishu-ops-ok',
+        }),
+      };
+      const barkService = new AlertChannelDeliveryService(
+        alertEvents as never,
+        signals as never,
+        securities as never,
+        deliveries as never,
+        strategyDefinitions as never,
+        [barkAdapter, feishuOpsAdapter],
+        counters,
+      );
+
+      const overnightFillPayload: PortfolioAlertPayloadV1 = {
+        contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+        securityCode: '000001.SH',
+        period: 5,
+        tickKind: 'BAR_CLOSE_5M',
+        effectiveTime: '2026-12-16T01:35:00.000Z',
+        tradingDay: '2026-12-16',
+        strategyId: 'cys-cyc-dual-core',
+        fill: {
+          side: 'BUY',
+          quantity: 263,
+          priceLi: '3600000',
+          grossAmountLi: '946800000',
+          feesLi: '0',
+          netAmountLi: '-946800000',
+          fillTime: '2026-12-16T01:35:00.000Z',
+          executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+          settlementSource: PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
+        },
+      };
+      const overnightSignal = makeSignal({ id: 801 }, overnightFillPayload);
+      deliveries.find.mockImplementation(
+        (opts: { where?: { channel?: NotificationChannel } }) => {
+          if (opts?.where?.channel === NotificationChannel.BARK) {
+            return Promise.resolve([
+              delivery({
+                id: 81,
+                strategyAlertEventId: 401,
+                channel: NotificationChannel.BARK,
+                status: StrategyAlertDeliveryStatus.PENDING,
+              }),
+            ]);
+          }
+          if (opts?.where?.channel === NotificationChannel.FEISHU) {
+            return Promise.resolve([
+              delivery({
+                id: 82,
+                strategyAlertEventId: 401,
+                channel: NotificationChannel.FEISHU,
+                status: StrategyAlertDeliveryStatus.PENDING,
+              }),
+            ]);
+          }
+          return Promise.resolve([
+            {
+              channel: NotificationChannel.BARK,
+              status: StrategyAlertDeliveryStatus.SENT,
+            },
+            {
+              channel: NotificationChannel.FEISHU,
+              status: StrategyAlertDeliveryStatus.SENT,
+            },
+          ]);
+        },
+      );
+      alertEvents.find.mockResolvedValue([{ id: 401, strategySignalId: 801 }]);
+      signals.find.mockResolvedValue([overnightSignal]);
+      securities.find.mockResolvedValue([
+        { id: 9, code: '000001.SH', name: '上证指数' },
+      ]);
+      strategyDefinitions.find.mockResolvedValue([
+        { id: 3, name: 'Strategy 26' },
+      ]);
+
+      await barkService.run(groupJob('bark', [401]), 0, 5);
+      // Bark HTTP send MUST be skipped completely!
+      expect(barkAdapter.send).not.toHaveBeenCalled();
+      expect(deliveries.update).toHaveBeenCalledWith(
+        81,
+        expect.objectContaining({
+          status: StrategyAlertDeliveryStatus.SENT,
+          providerMessageId: 'suppressed:overnight_settlement',
+        }),
+      );
+
+      // Feishu receives low-priority P2_OPS accounting receipt
+      await barkService.run(groupJob('feishu', [401]), 0, 5);
+      expect(feishuOpsAdapter.send).toHaveBeenCalledTimes(1);
+      expect(feishuOpsAdapter.send).toHaveBeenCalledWith(
+        expect.objectContaining({ severity: 'P2_OPS' }),
+      );
+      expect(alertEvents.update).toHaveBeenCalledWith(401, {
+        status: StrategyAlertStatus.DELIVERED,
+      });
+
+      // Intraday 5m stop-loss exit MUST still push immediately to Bark!
+      const intradayExitFill: PortfolioAlertPayloadV1 = {
+        contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+        securityCode: '000001.SH',
+        period: 5,
+        tickKind: 'BAR_CLOSE_5M',
+        effectiveTime: '2026-12-16T02:15:00.000Z',
+        tradingDay: '2026-12-16',
+        strategyId: 'cys-cyc-dual-core',
+        fill: {
+          side: 'SELL',
+          quantity: 263,
+          priceLi: '3540000',
+          grossAmountLi: '931020000',
+          feesLi: '0',
+          netAmountLi: '931020000',
+          fillTime: '2026-12-16T02:15:00.000Z',
+          originReason: 'INTRADAY_5M_L0_STOP',
+          executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+          settlementSource: PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_EXIT,
+        },
+      };
+      const intradaySig = makeSignal({ id: 802 }, intradayExitFill);
+      alertEvents.find.mockResolvedValue([{ id: 402, strategySignalId: 802 }]);
+      signals.find.mockResolvedValue([intradaySig]);
+      deliveries.find.mockResolvedValue([
+        delivery({
+          id: 83,
+          strategyAlertEventId: 402,
+          channel: NotificationChannel.BARK,
+          status: StrategyAlertDeliveryStatus.PENDING,
+        }),
+      ]);
+
+      await barkService.run(groupJob('bark', [402]), 0, 5);
+      expect(barkAdapter.send).toHaveBeenCalledTimes(1);
+      expect(barkAdapter.send).toHaveBeenCalledWith(
+        expect.objectContaining({ severity: 'P0_URGENT' }),
+      );
     });
   });
 });

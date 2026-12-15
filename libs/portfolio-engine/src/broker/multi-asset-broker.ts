@@ -29,6 +29,7 @@ import {
   type OrderRequest,
   type PanelSlice,
   type SecurityCode,
+  type SecurityLotSizeMap,
 } from '../contracts/types';
 import type { InternalNettingReceipt } from '../ledger/ledger.types';
 import type { PortfolioLedger } from '../ledger/portfolio-ledger';
@@ -158,6 +159,7 @@ export class MultiAssetBroker {
   private readonly dailyPreCloseMap = new Map<SecurityCode, number>();
   private readonly lastBarCloseMap = new Map<SecurityCode, number>();
   private readonly lastBarDayMap = new Map<SecurityCode, string>();
+  private readonly lotSizeBySecurity = new Map<SecurityCode, number>();
   private readonly deferredSellByKey = new Map<string, DeferredSellOrder>();
   private orderSequence = 0;
 
@@ -225,6 +227,10 @@ export class MultiAssetBroker {
     }
     this.priceLimitToleranceRatio = tolerance;
 
+    if (options.lotSizeBySecurity !== undefined) {
+      this.setLotSizeBySecurity(options.lotSizeBySecurity);
+    }
+
     if (options.securityMetadata !== undefined) {
       const entries: [SecurityCode, BrokerSecurityMetadata][] =
         options.securityMetadata instanceof Map
@@ -236,12 +242,46 @@ export class MultiAssetBroker {
     }
   }
 
+  getLotSizeForSecurity(securityCode: SecurityCode): number {
+    return this.lotSizeBySecurity.get(securityCode) ?? this.lotSize;
+  }
+
+  getLotSizeBySecurity(): SecurityLotSizeMap {
+    return new Map(this.lotSizeBySecurity);
+  }
+
+  setLotSizeBySecurity(
+    lotSizeBySecurity: SecurityLotSizeMap | Readonly<Record<string, number>>,
+  ): void {
+    const entries: Iterable<[string, number]> =
+      lotSizeBySecurity instanceof Map
+        ? lotSizeBySecurity.entries()
+        : Object.entries(lotSizeBySecurity);
+    for (const [rawCode, rawLotSize] of entries) {
+      assertValidSecurityCode(rawCode);
+      if (!Number.isSafeInteger(rawLotSize) || rawLotSize <= 0) {
+        throw new InvalidBrokerOrderError(
+          `lotSize for ${rawCode} must be a positive safe integer, got ${String(rawLotSize)}`,
+        );
+      }
+      this.lotSizeBySecurity.set(rawCode, rawLotSize);
+    }
+  }
+
   registerSecurity(
     securityCode: SecurityCode,
     metadata: BrokerSecurityMetadata,
   ): void {
     assertValidSecurityCode(securityCode);
     this.securityMetaMap.set(securityCode, Object.freeze({ ...metadata }));
+    if (metadata.lotSize !== undefined) {
+      if (!Number.isSafeInteger(metadata.lotSize) || metadata.lotSize <= 0) {
+        throw new InvalidBrokerOrderError(
+          `lotSize for ${securityCode} must be a positive safe integer, got ${String(metadata.lotSize)}`,
+        );
+      }
+      this.lotSizeBySecurity.set(securityCode, metadata.lotSize);
+    }
     if (
       metadata.preClose !== undefined &&
       Number.isFinite(metadata.preClose) &&
@@ -375,11 +415,6 @@ export class MultiAssetBroker {
       return Math.max(0, order.sizing.requestedQuantity);
     });
 
-    const effectiveLot = resolveEffectiveLotSize(
-      this.lotSize,
-      this.allowFractionalShares,
-    );
-
     const candidateCodes = new Set<SecurityCode>();
     for (const s of sortedSells) {
       candidateCodes.add(s.securityCode);
@@ -390,6 +425,10 @@ export class MultiAssetBroker {
     );
 
     for (const securityCode of sortedCodes) {
+      const effectiveLot = resolveEffectiveLotSize(
+        this.getLotSizeForSecurity(securityCode),
+        this.allowFractionalShares,
+      );
       const bar = input.slice.barsBySecurity.get(securityCode);
       if (!bar || bar.isSuspended === true) {
         continue;
@@ -664,6 +703,7 @@ export class MultiAssetBroker {
         continue;
       }
 
+      const securityLotSize = this.getLotSizeForSecurity(order.securityCode);
       const rawShares =
         order.sizing.kind === 'EXACT_SHARES'
           ? order.sizing.shares
@@ -674,7 +714,7 @@ export class MultiAssetBroker {
         ? cappedShares
         : floorSharesToLot(
             cappedShares,
-            this.lotSize,
+            securityLotSize,
             this.allowFractionalShares,
           );
 
@@ -684,7 +724,7 @@ export class MultiAssetBroker {
             input.ledger,
             order,
             'INVALID_LOT_SIZE',
-            `Sell quantity ${rawShares} floors below lotSize ${this.lotSize}`,
+            `Sell quantity ${rawShares} floors below lotSize ${securityLotSize}`,
             input.slice.effectiveTime,
           ),
         );
@@ -1032,6 +1072,7 @@ export class MultiAssetBroker {
         continue;
       }
 
+      const securityLotSize = this.getLotSizeForSecurity(order.securityCode);
       const availableCashLi = input.ledger.getAvailableCashLi(order.strategyId);
       let buyShares = 0;
 
@@ -1044,7 +1085,7 @@ export class MultiAssetBroker {
           fillPriceLi,
           requestedQuantity: order.sizing.requestedQuantity,
           cashAllocationRatio: order.sizing.bufferRatio,
-          lotSize: this.lotSize,
+          lotSize: securityLotSize,
           securityCode: order.securityCode,
           feeEnabled: this.feeEnabled,
           feeConfig: this.feeConfig,
@@ -1066,7 +1107,7 @@ export class MultiAssetBroker {
       } else {
         buyShares = floorSharesToLot(
           order.sizing.shares,
-          this.lotSize,
+          securityLotSize,
           this.allowFractionalShares,
         );
         if (buyShares <= 0) {
@@ -1075,7 +1116,7 @@ export class MultiAssetBroker {
               input.ledger,
               order,
               'INVALID_LOT_SIZE',
-              `Buy quantity ${order.sizing.shares} floors below lotSize ${this.lotSize}`,
+              `Buy quantity ${order.sizing.shares} floors below lotSize ${securityLotSize}`,
               input.slice.effectiveTime,
             ),
           );

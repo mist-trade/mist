@@ -2547,6 +2547,180 @@ describe('PortfolioEngine [0] -> [7] end-to-end integration', () => {
       expect(step2.buyFills[0].priceLi).toBe(openSizedFillPriceLi);
       expect(step2.buyFills[0].shares).toBeLessThan(closeSizedShares);
       expect(step2.buyFills[0].shares).toBeGreaterThan(190_000);
+      expect(
+        step2.overnightSettlementOrderIds?.has(step2.buyFills[0].orderId),
+      ).toBe(true);
+    });
+
+    it('S3-06: propagates lotSizeBySecurity for 000001.SH=1 and marks overnight vs same-day settlement orderIds', async () => {
+      const codeIdx = '000001.SH';
+      const initialCashLi = 1_000_000_000n;
+      const day1Close = new Date('2026-12-14T15:00:00.000+08:00');
+      const day2Open5m = new Date('2026-12-15T09:35:00.000+08:00');
+      const day2Mid5m = new Date('2026-12-15T10:15:00.000+08:00');
+      const day2Next5m = new Date('2026-12-15T10:20:00.000+08:00');
+
+      let emittedEntry = false;
+      const engine = new PortfolioEngine({
+        executionMode: 'next_bar_open',
+        t0SecurityCodes: [codeIdx],
+        lotSizeBySecurity: { [codeIdx]: 1 },
+        ledgerOptions: {
+          cashPoolMode: 'SHARED_POOL',
+          initialCashLi,
+          strategyIds: ['offense'],
+        },
+        arbiter: new PriorityStrategyBudgetArbiter({
+          preemptionMode: 'PREEMPT_LIQUIDATE',
+          rules: [
+            { strategyId: 'offense', priority: 100, maxBudgetRatio: 0.95 },
+          ],
+        }),
+        brokerOptions: {
+          executionMode: 'next_bar_open',
+          slippageRatio: 0,
+          lotSize: 100,
+          feeEnabled: false,
+          enforcePriceLimits: false,
+        },
+        rebalancer: new AllInSingleAssetSizer({
+          bufferRatio: 0.95,
+          lotSize: 100,
+        }),
+        strategies: [
+          {
+            strategyId: 'offense',
+            schedule: {
+              strategyId: 'offense',
+              decisionTicks: ['MARKET_CLOSE_1500'],
+              exitTicks: ['BAR_CLOSE_5M'],
+            },
+            universeCodes: [codeIdx],
+            timeSeriesPlugins: [
+              {
+                plugin: {
+                  id: 'plugin.b1.entry',
+                  name: 'B1 Entry',
+                  category: 'TECHNICAL',
+                  version: '1.0.0',
+                  description: 'B1 odd-lot entry test',
+                  evaluate: async () => {
+                    if (emittedEntry) {
+                      return { action: 'NEUTRAL', reason: 'done' };
+                    }
+                    emittedEntry = true;
+                    return { action: 'BUY', reason: 'b1_entry_signal' };
+                  },
+                },
+              },
+            ],
+            optimizer: new PassThroughEventOptimizer({
+              pluginPriority: ['plugin.b1.entry'],
+            }),
+            exitPlugins: [
+              {
+                id: 'plugin.intraday.cut',
+                evaluateExit: ({ slice, position }) => {
+                  if (
+                    slice.effectiveTime.getTime() === day2Mid5m.getTime() &&
+                    position.logicalShares > 0
+                  ) {
+                    return {
+                      overrideIntent: {
+                        strategyId: position.strategyId,
+                        securityCode: position.securityCode,
+                        effectiveTime: slice.effectiveTime,
+                        source: 'RISK_EXIT',
+                        mode: 'EVENT',
+                        targetWeight: 0,
+                        urgentRiskCut: true,
+                        reason: 'L0_5M_HARD_STOP',
+                      },
+                    };
+                  }
+                  return {};
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      const stepClose = await engine.step(
+        makeSlice({
+          effectiveTime: day1Close,
+          tickKind: 'MARKET_CLOSE_1500',
+          bars: [
+            makeBar(
+              codeIdx,
+              { open: 3580, high: 3610, low: 3570, close: 3600 },
+              day1Close,
+            ),
+          ],
+        }),
+      );
+      expect(stepClose.fills).toHaveLength(0);
+      expect(engine.hasPendingNextBarBatch()).toBe(true);
+
+      const stepOpen5m = await engine.step(
+        makeSlice({
+          effectiveTime: day2Open5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              codeIdx,
+              { open: 3600, high: 3605, low: 3595, close: 3602 },
+              day2Open5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      expect(stepOpen5m.rejections).toHaveLength(0);
+      expect(stepOpen5m.buyFills).toHaveLength(1);
+      // floor(950,000 / 3,600) = 263 (odd lot under lotSize=1)
+      expect(stepOpen5m.buyFills[0].shares).toBe(263);
+      expect(
+        stepOpen5m.overnightSettlementOrderIds?.has(
+          stepOpen5m.buyFills[0].orderId,
+        ),
+      ).toBe(true);
+
+      const stepStopTrig = await engine.step(
+        makeSlice({
+          effectiveTime: day2Mid5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              codeIdx,
+              { open: 3590, high: 3592, low: 3540, close: 3545 },
+              day2Mid5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      expect(stepStopTrig.finalIntents).toHaveLength(1);
+      expect(stepStopTrig.finalIntents[0].urgentRiskCut).toBe(true);
+
+      const stepStopFill = await engine.step(
+        makeSlice({
+          effectiveTime: day2Next5m,
+          tickKind: 'BAR_CLOSE_5M',
+          bars: [
+            makeBar(
+              codeIdx,
+              { open: 3542, high: 3545, low: 3530, close: 3535 },
+              day2Next5m,
+              { period: 5 },
+            ),
+          ],
+        }),
+      );
+      expect(stepStopFill.sellFills).toHaveLength(1);
+      expect(stepStopFill.sellFills[0].shares).toBe(263);
+      // Same-day intraday stop fill is NOT marked overnightSettlementOrderIds
+      expect(stepStopFill.overnightSettlementOrderIds).toBeUndefined();
     });
   });
 });

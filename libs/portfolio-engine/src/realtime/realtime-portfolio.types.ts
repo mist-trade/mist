@@ -11,6 +11,7 @@ import type {
   PositionExitPlugin,
   RiskLockoutRule,
   SecurityCode,
+  SecurityLotSizeMap,
   StrategyBudgetArbiter,
 } from '../contracts/types';
 import type {
@@ -102,6 +103,10 @@ export interface RealtimePortfolioRuntimeOptions {
   readonly broker?: MultiAssetBroker;
   /** `[6/7]` 默认撮合层构造参数。 */
   readonly brokerOptions?: MultiAssetBrokerOptions;
+  /** 按标的覆写最小交易手数（如 `000001.SH` 配 `1`，ETF 默认 `100`）。 */
+  readonly lotSizeBySecurity?:
+    | SecurityLotSizeMap
+    | Readonly<Record<string, number>>;
   /** 撮合口径（`same_bar_close` 或 `next_bar_open`）。 */
   readonly executionMode?: BrokerExecutionMode;
   /** 5m 空仓切片快进开关（默认 `true`，允许显式关闭）。 */

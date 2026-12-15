@@ -1,5 +1,11 @@
 import { QueryFailedError } from 'typeorm';
-import { PORTFOLIO_ALERT_CONTEXT_KEY } from '@app/contracts';
+import {
+  PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+  PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+  PORTFOLIO_ALERT_CONTEXT_KEY,
+  PORTFOLIO_ALERT_CONTRACT_VERSION,
+  PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+} from '@app/contracts';
 import {
   isUniqueConstraintViolation,
   VirtualFillEventEntity,
@@ -229,6 +235,88 @@ describe('LiveStrategyPersistenceService', () => {
         },
       ]);
       expect(publishGroup).not.toHaveBeenCalled();
+    });
+
+    it('S3-06: collapses cross-security MARKET_CLOSE_1500 overnight auction intents into a single fanout group using BUY representative securityId', async () => {
+      const publishGroup = jest.fn().mockResolvedValue(undefined);
+      const service = new LiveStrategyPersistenceService(
+        { transaction: jest.fn() } as never,
+        { publishGroup } as never,
+      );
+
+      const signalTime = new Date('2026-12-15T00:00:00.000+08:00');
+      const sellDefense = {
+        ...candidate(),
+        definitionId: 26,
+        versionId: 2,
+        securityId: 502,
+        period: 1440,
+        signalKind: 'exit' as const,
+        signalTime,
+        signalType: 'PORTFOLIO_SELL_INTENT',
+        contextSnapshot: {
+          [PORTFOLIO_ALERT_CONTEXT_KEY]: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+            securityCode: '518880.SH',
+            period: 1440,
+            tickKind: 'MARKET_CLOSE_1500',
+            effectiveTime: '2026-12-15T15:01:00.000+08:00',
+            tradingDay: '2026-12-15',
+            strategyId: 'BearShield_PureBear5',
+            intent: {
+              side: 'SELL',
+              targetWeight: 0,
+              executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+              estimatedShares: 163_000,
+            },
+          },
+        },
+      };
+      const buyOffense = {
+        ...candidate(),
+        definitionId: 26,
+        versionId: 2,
+        securityId: 401,
+        period: 1440,
+        signalKind: 'entry' as const,
+        signalTime,
+        signalType: 'PORTFOLIO_BUY_INTENT',
+        contextSnapshot: {
+          [PORTFOLIO_ALERT_CONTEXT_KEY]: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+            securityCode: '000001.SH',
+            period: 1440,
+            tickKind: 'MARKET_CLOSE_1500',
+            effectiveTime: '2026-12-15T15:01:00.000+08:00',
+            tradingDay: '2026-12-15',
+            strategyId: 'cys-cyc-dual-core',
+            intent: {
+              side: 'BUY',
+              targetWeight: 0.95,
+              executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+              estimatedShares: 263,
+              signalIndexProxy: true,
+            },
+          },
+        },
+      };
+
+      await service.publishGroupedDeliveries([
+        { candidate: sellDefense, outcome: 'created', alertEventId: 201 },
+        { candidate: buyOffense, outcome: 'created', alertEventId: 202 },
+      ]);
+
+      expect(publishGroup).toHaveBeenCalledTimes(1);
+      expect(publishGroup).toHaveBeenCalledWith(
+        {
+          securityId: 401,
+          effectiveTime: '2026-12-15T07:01:00.000Z',
+          tradingDay: '2026-12-15',
+        },
+        [201, 202],
+      );
     });
   });
 

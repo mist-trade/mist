@@ -5,6 +5,7 @@ import type {
   PlanBuyOrdersInput,
   PlanSellOrdersInput,
   PortfolioRebalancer,
+  SecurityLotSizeMap,
 } from '../contracts/types';
 import { InvalidRebalancerConfigError } from '../portfolio-engine.errors';
 import {
@@ -12,6 +13,7 @@ import {
   assertValidCashShortfallPolicy,
   assertValidLotSize,
   assertValidRatioInRange,
+  normalizeLotSizeBySecurity,
   planBucketedBuyOrders,
   planConsolidatedSellOrders,
   type EquityWeightBase,
@@ -22,6 +24,10 @@ export interface PriorityCappedAllocatorOptions {
   readonly cashShortfallPolicy?: CashShortfallPolicy;
   /** 最小整手单位，默认 `100`。 */
   readonly lotSize?: number;
+  /** 按标的覆写最小整手单位（例如 `000001.SH` 配 `1`，ETF 配 `100`）。 */
+  readonly lotSizeBySecurity?:
+    | SecurityLotSizeMap
+    | Readonly<Record<string, number>>;
   /** 是否允许不足 100 股的单位份额，默认 `false`。 */
   readonly allowFractionalShares?: boolean;
   /** 可用现金预留比例 `(0, 1]`，默认 `1.0`。 */
@@ -49,6 +55,7 @@ export interface PriorityCappedAllocatorOptions {
 export class PriorityCappedAllocator implements PortfolioRebalancer {
   readonly cashShortfallPolicy: CashShortfallPolicy;
   private readonly lotSize: number;
+  private readonly lotSizeBySecurity: SecurityLotSizeMap;
   private readonly allowFractionalShares: boolean;
   private readonly cashBufferRatio: number;
   private readonly maxNotionalPerOrderLi?: Li;
@@ -64,6 +71,9 @@ export class PriorityCappedAllocator implements PortfolioRebalancer {
     );
     this.lotSize = assertValidLotSize(
       options.lotSize ?? DEFAULT_REBALANCER_LOT_SIZE,
+    );
+    this.lotSizeBySecurity = normalizeLotSizeBySecurity(
+      options.lotSizeBySecurity,
     );
     this.allowFractionalShares = options.allowFractionalShares === true;
     this.cashBufferRatio = assertValidRatioInRange(
@@ -99,6 +109,7 @@ export class PriorityCappedAllocator implements PortfolioRebalancer {
     return planConsolidatedSellOrders({
       input,
       lotSize: this.lotSize,
+      lotSizeBySecurity: this.lotSizeBySecurity,
       allowFractionalShares: this.allowFractionalShares,
       weightBase: this.weightBase,
     });
@@ -109,6 +120,7 @@ export class PriorityCappedAllocator implements PortfolioRebalancer {
       input,
       cashShortfallPolicy: this.cashShortfallPolicy,
       lotSize: this.lotSize,
+      lotSizeBySecurity: this.lotSizeBySecurity,
       allowFractionalShares: this.allowFractionalShares,
       cashBufferRatio: this.cashBufferRatio,
       slippageRatio: this.slippageRatio,

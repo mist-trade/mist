@@ -66,7 +66,7 @@ aktools*
 
 #test
 test-results
-scripts
+/scripts
 
 #git worktrees
 .worktrees

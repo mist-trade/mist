@@ -10,6 +10,7 @@ import type {
   PanelSlice,
   PortfolioOrderSide,
   SecurityCode,
+  SecurityLotSizeMap,
   StrategyId,
 } from '../contracts/types';
 import type { InternalNettingReceipt } from '../ledger/ledger.types';
@@ -42,6 +43,7 @@ export type BrokerDeferReason =
 export interface BrokerSecurityMetadata {
   readonly name?: string;
   readonly preClose?: number;
+  readonly lotSize?: number;
 }
 
 export interface MultiAssetBrokerOptions {
@@ -55,6 +57,10 @@ export interface MultiAssetBrokerOptions {
   readonly minSlippageLi?: Li;
   /** 最小整手股数，默认 `100`（ETF 与股票统一校验）。 */
   readonly lotSize?: number;
+  /** 按标的覆写最小整手股数（例如 `000001.SH` 配 `1`，ETF 配 `100`）。 */
+  readonly lotSizeBySecurity?:
+    | SecurityLotSizeMap
+    | Readonly<Record<string, number>>;
   /** 是否允许不足 100 股的单位份额（宽基指数回归对齐），默认 `false`。 */
   readonly allowFractionalShares?: boolean;
   /** 是否计提交易规费（佣金/过户费/印花税），默认 `true`。 */

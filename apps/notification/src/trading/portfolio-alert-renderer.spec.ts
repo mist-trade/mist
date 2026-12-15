@@ -5,19 +5,27 @@ import {
   PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
   PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
   PORTFOLIO_ALERT_CONTRACT_VERSION,
+  PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+  PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
   type PortfolioAlertPayloadV1,
 } from '@app/contracts';
 import {
+  AUCTION_ORDER_HINT,
+  BROAD_INDEX_AUCTION_NOTE,
   formatPeriod,
   formatYuan,
+  OVERNIGHT_RECEIPT_NO_CHASE_NOTE,
   PORTFOLIO_BARK_GROUP_RISK,
   PORTFOLIO_BARK_GROUP_TRADE,
   PORTFOLIO_BARK_LEVEL_TIME_SENSITIVE,
+  PORTFOLIO_LABEL_AUCTION_PREVIEW,
   PORTFOLIO_LABEL_BUY_FILL,
   PORTFOLIO_LABEL_BUY_INTENT,
+  PORTFOLIO_LABEL_OVERNIGHT_FILL_RECEIPT,
   PORTFOLIO_LABEL_RISK_EXIT,
   PORTFOLIO_LABEL_SELL_FILL,
   PORTFOLIO_LABEL_SELL_INTENT,
+  PORTFOLIO_SEVERITY_OPS,
   renderPortfolioBarkMessage,
   renderPortfolioFeishuMessage,
 } from './portfolio-alert-renderer';
@@ -234,5 +242,115 @@ describe('portfolio-alert-renderer (Feishu & Bark)', () => {
     expect(formatYuan(59_684n)).toBe('59.684');
     expect(formatYuan(-199_006_684n)).toBe('-199,006.684');
     expect(formatYuan(12_500n)).toBe('12.5');
+  });
+
+  it('S3-06: renders overnight auction preview (sell defense -> buy 000001.SH) and P2_OPS overnight receipt', () => {
+    const sellDefense: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+      securityCode: '518880.SH',
+      period: 1440,
+      tickKind: 'MARKET_CLOSE_1500',
+      effectiveTime: '2026-12-15T07:01:00.000Z',
+      tradingDay: '2026-12-15',
+      strategyId: 'BearShield_PureBear5',
+      intent: {
+        side: 'SELL',
+        targetWeight: 0,
+        referencePrice: 6.1,
+        reason: 'PREEMPT_LIQUIDATE',
+        executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+        estimatedShares: 163_000,
+        estimatedCapitalRatio: 0.9943,
+        estimatedAmountLi: '994300000',
+      },
+    };
+    const buyOffense: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+      securityCode: '000001.SH',
+      period: 1440,
+      tickKind: 'MARKET_CLOSE_1500',
+      effectiveTime: '2026-12-15T07:01:00.000Z',
+      tradingDay: '2026-12-15',
+      strategyId: 'cys-cyc-dual-core',
+      intent: {
+        side: 'BUY',
+        targetWeight: 0.95,
+        referencePrice: 3600,
+        reason: 'cyc_breakthrough',
+        executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+        estimatedShares: 263,
+        estimatedCapitalRatio: 0.9468,
+        estimatedAmountLi: '946800000',
+        signalIndexProxy: true,
+      },
+      accountSnapshot: {
+        totalPhysicalCashLi: '5700000',
+        positionShares: 0,
+        totalNavLi: '1000000000',
+        tradingDay: '2026-12-15',
+      },
+    };
+
+    const feishuAuction = renderPortfolioFeishuMessage([
+      { payload: buyOffense, securityName: '上证指数' },
+      { payload: sellDefense, securityName: '黄金ETF' },
+    ]);
+    expect(feishuAuction.title).toContain(PORTFOLIO_LABEL_AUCTION_PREVIEW);
+    expect(feishuAuction.text).toContain(AUCTION_ORDER_HINT);
+    expect(feishuAuction.text).toContain('一、先卖防御释放资金');
+    expect(feishuAuction.text).toContain('518880.SH 黄金ETF');
+    expect(feishuAuction.text).toContain('参考股数 163,000股');
+    expect(feishuAuction.text).toContain('二、再买目标标的');
+    expect(feishuAuction.text).toContain('000001.SH 上证指数');
+    expect(feishuAuction.text).toContain(BROAD_INDEX_AUCTION_NOTE);
+    expect(feishuAuction.text).toContain('预计资金比例 94.7%');
+    expect(feishuAuction.text.indexOf('518880.SH')).toBeLessThan(
+      feishuAuction.text.indexOf('000001.SH'),
+    );
+
+    const barkAuction = renderPortfolioBarkMessage([
+      { payload: buyOffense, securityName: '上证指数' },
+      { payload: sellDefense, securityName: '黄金ETF' },
+    ]);
+    expect(barkAuction.title).toContain(PORTFOLIO_LABEL_AUCTION_PREVIEW);
+    expect(barkAuction.text.split('\n').length).toBeLessThanOrEqual(4);
+    expect(barkAuction.text).toContain('先卖 518880.SH');
+    expect(barkAuction.text).toContain('再买 000001.SH');
+
+    const overnightFillReceipt = renderPortfolioFeishuMessage([
+      {
+        payload: {
+          contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+          eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+          securityCode: '000001.SH',
+          period: 5,
+          tickKind: 'BAR_CLOSE_5M',
+          effectiveTime: '2026-12-16T01:35:00.000Z',
+          tradingDay: '2026-12-16',
+          strategyId: 'cys-cyc-dual-core',
+          fill: {
+            side: 'BUY',
+            quantity: 263,
+            priceLi: '3600000',
+            grossAmountLi: '946800000',
+            feesLi: '0',
+            netAmountLi: '-946800000',
+            fillTime: '2026-12-16T01:35:00.000Z',
+            executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+            settlementSource: PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
+          },
+        },
+        securityName: '上证指数',
+      },
+    ]);
+    expect(overnightFillReceipt.severity).toBe(PORTFOLIO_SEVERITY_OPS);
+    expect(overnightFillReceipt.title).toContain(
+      PORTFOLIO_LABEL_OVERNIGHT_FILL_RECEIPT,
+    );
+    expect(overnightFillReceipt.text).toContain(
+      OVERNIGHT_RECEIPT_NO_CHASE_NOTE,
+    );
   });
 });

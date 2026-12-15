@@ -450,12 +450,16 @@ export interface OrderRequest {
 
 export type CashShortfallPolicy = 'PRO_RATA_SCALE' | 'PRIORITY_TRUNCATE';
 
+export type SecurityLotSizeMap = ReadonlyMap<SecurityCode, number>;
+
 export interface PlanSellOrdersInput {
   readonly slice: PanelSlice;
   readonly finalIntents: readonly TargetIntent[];
   readonly ledger: PortfolioLedgerSnapshot;
   /** next_bar_open 日终结转次日开盘执行时设为 true，按次日 T+1 解冻后全量可卖份额核算卖单 */
   readonly assumePostDayCloseUnlocked?: boolean;
+  /** 按标的覆写最小交易手数（如指数虚拟标的 000001.SH 配 lotSize=1，ETF 默认 100） */
+  readonly lotSizeBySecurity?: SecurityLotSizeMap;
 }
 
 export interface PlanBuyOrdersInput {
@@ -464,6 +468,8 @@ export interface PlanBuyOrdersInput {
   readonly ledgerAfterSells: PortfolioLedgerSnapshot;
   /** next_bar_open 次根开盘撮合阶段设为 true，使买单股数估算与权益基准与 Broker 开盘扣款价同口径 */
   readonly useOpenPrice?: boolean;
+  /** 按标的覆写最小交易手数（如指数虚拟标的 000001.SH 配 lotSize=1，ETF 默认 100） */
+  readonly lotSizeBySecurity?: SecurityLotSizeMap;
 }
 
 export interface PortfolioRebalancer {

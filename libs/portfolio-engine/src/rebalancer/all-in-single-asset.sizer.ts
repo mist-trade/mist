@@ -10,6 +10,7 @@ import type {
   PlanBuyOrdersInput,
   PlanSellOrdersInput,
   PortfolioRebalancer,
+  SecurityLotSizeMap,
 } from '../contracts/types';
 import {
   DEFAULT_REBALANCER_LOT_SIZE,
@@ -18,9 +19,11 @@ import {
   buildSellOrderFromDecision,
   compareOrderRequestsDeterministic,
   consolidateIntentsByKey,
+  normalizeLotSizeBySecurity,
   resolveCashBucketKeyForSnapshot,
   resolveEffectiveLotSize,
   resolveMarkPriceLi,
+  resolveSecurityLotSize,
 } from './rebalancer-shared';
 
 export interface AllInSingleAssetSizerOptions {
@@ -28,6 +31,10 @@ export interface AllInSingleAssetSizerOptions {
   readonly bufferRatio?: number;
   /** 最小整手单位，默认 `100`。 */
   readonly lotSize?: number;
+  /** 按标的覆写最小整手单位（例如 `000001.SH` 配 `1`，ETF 配 `100`）。 */
+  readonly lotSizeBySecurity?:
+    | SecurityLotSizeMap
+    | Readonly<Record<string, number>>;
   /** 是否允许不足 100 股的单位份额（指数净值对账场景），默认 `false`。 */
   readonly allowFractionalShares?: boolean;
   /** 可选宏观体制快照（透传至 `createAllInWithBuffer` 保留 `ELEVATED_RISK` 减半语义）。 */
@@ -49,6 +56,7 @@ export class AllInSingleAssetSizer implements PortfolioRebalancer {
   readonly cashShortfallPolicy: CashShortfallPolicy = 'PRIORITY_TRUNCATE';
   readonly bufferRatio: number;
   private readonly lotSize: number;
+  private readonly lotSizeBySecurity: SecurityLotSizeMap;
   private readonly allowFractionalShares: boolean;
   private readonly macroRegime?: MacroRegimeSnapshot;
   private readonly allowPyramiding: boolean;
@@ -73,6 +81,9 @@ export class AllInSingleAssetSizer implements PortfolioRebalancer {
     this.lotSize = assertValidLotSize(
       options.lotSize ?? DEFAULT_REBALANCER_LOT_SIZE,
     );
+    this.lotSizeBySecurity = normalizeLotSizeBySecurity(
+      options.lotSizeBySecurity,
+    );
     this.allowFractionalShares = options.allowFractionalShares === true;
     this.macroRegime = options.macroRegime;
     this.allowPyramiding = options.allowPyramiding === true;
@@ -90,11 +101,17 @@ export class AllInSingleAssetSizer implements PortfolioRebalancer {
       if (decision.kind !== 'EXIT') {
         continue;
       }
+      const securityLotSize = resolveSecurityLotSize(
+        decision.securityCode,
+        this.lotSize,
+        input.lotSizeBySecurity,
+        this.lotSizeBySecurity,
+      );
       const order = buildSellOrderFromDecision({
         decision,
         slice: input.slice,
         ledger: input.ledger,
-        lotSize: this.lotSize,
+        lotSize: securityLotSize,
         allowFractionalShares: this.allowFractionalShares,
         weightBase: 'AUTO',
         rebalanceToleranceWeight: 0,
@@ -135,15 +152,20 @@ export class AllInSingleAssetSizer implements PortfolioRebalancer {
             : 0;
       });
 
-    const effectiveLot = resolveEffectiveLotSize(
-      this.lotSize,
-      this.allowFractionalShares,
-    );
     const sizer = createAllInWithBuffer(this.bufferRatio);
     const remainingCashByBucket = new Map<string, bigint>();
     const buyOrders: OrderRequest[] = [];
 
     for (const decision of positiveDecisions) {
+      const effectiveLot = resolveEffectiveLotSize(
+        resolveSecurityLotSize(
+          decision.securityCode,
+          this.lotSize,
+          input.lotSizeBySecurity,
+          this.lotSizeBySecurity,
+        ),
+        this.allowFractionalShares,
+      );
       const existingLogical = input.ledgerAfterSells.logicalPositions.get(
         decision.encodedKey,
       );

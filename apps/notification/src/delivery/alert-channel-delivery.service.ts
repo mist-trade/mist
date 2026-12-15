@@ -15,6 +15,7 @@ import { PERIOD_MINUTES } from '@app/constants';
 import { toErrorMessage } from '@app/utils';
 import {
   decodePortfolioAlertPayloadV1,
+  isOvernightAuctionSettlementFillPayload,
   PORTFOLIO_ALERT_CONTEXT_KEY,
   type AlertDeliveryChannel,
   type AlertDeliveryChannelJobV2,
@@ -56,6 +57,11 @@ const CHANNEL_QQ = 'qq';
 const CHANNEL_WECHAT = 'wechat';
 const CHANNEL_FEISHU = 'feishu';
 const CHANNEL_BARK = 'bark';
+const SEVERITY_P2_OPS = 'P2_OPS';
+const ERROR_CODE_FEISHU_WEBHOOK_MISSING = 'FEISHU_WEBHOOK_MISSING';
+const PROVIDER_ID_SUPPRESSED_OVERNIGHT_BARK = 'suppressed:overnight_settlement';
+const PROVIDER_ID_SUPPRESSED_FEISHU_OPS_UNCONFIGURED =
+  'suppressed:feishu_ops_unconfigured';
 
 /**
  * 组合告警载荷缺失或非法时的永久性契约错误码（fail-closed，严禁回退重算或伪造写成交）。
@@ -71,7 +77,8 @@ interface AlertEvidenceItem {
 }
 
 interface PreparedPortfolioDelivery {
-  readonly channelMessage: ChannelMessage;
+  readonly channelMessage?: ChannelMessage;
+  readonly suppressedProviderId?: string;
   readonly diagnostics: Omit<DeliveryLatencyDiagnostics, 'httpMs'>;
 }
 
@@ -263,15 +270,61 @@ export class AlertChannelDeliveryService {
       }
 
       const prepared = preparedOutcome.delivery;
+      if (prepared.suppressedProviderId !== undefined) {
+        const sentAt = this.clock.now();
+        for (const row of activeWork) {
+          await this.deliveries.update(row.id, {
+            status: StrategyAlertDeliveryStatus.SENT,
+            attemptCount: row.attemptCount + 1,
+            providerMessageId: prepared.suppressedProviderId,
+            sentAt,
+            lastError: null,
+          });
+        }
+        this.counters.recordAttempt(channel);
+        this.counters.recordSent(channel);
+        for (const row of activeWork) {
+          await this.reconcile(row.strategyAlertEventId);
+        }
+        this.logger.log(
+          `suppressed group channel=${channel} reason=${prepared.suppressedProviderId} events=[${alertEventIds.join(',')}]`,
+        );
+        return;
+      }
+
+      const channelMessage = prepared.channelMessage!;
       const sendStartedAtMs = this.clock.now().getTime();
       let result: ChannelSendResult;
       try {
-        result = await adapter.send(prepared.channelMessage);
+        result = await adapter.send(channelMessage);
       } catch (error) {
         result = {
           status: SEND_STATUS_TRANSIENT_FAILURE,
           error: toErrorMessage(error),
         };
+      }
+      if (
+        channel === NotificationChannel.FEISHU &&
+        channelMessage.severity === SEVERITY_P2_OPS &&
+        result.status === SEND_STATUS_PERMANENT_FAILURE &&
+        result.errorCode === ERROR_CODE_FEISHU_WEBHOOK_MISSING
+      ) {
+        const sentAt = this.clock.now();
+        for (const row of activeWork) {
+          await this.deliveries.update(row.id, {
+            status: StrategyAlertDeliveryStatus.SENT,
+            attemptCount: row.attemptCount + 1,
+            providerMessageId: PROVIDER_ID_SUPPRESSED_FEISHU_OPS_UNCONFIGURED,
+            sentAt,
+            lastError: null,
+          });
+        }
+        this.counters.recordAttempt(channel);
+        this.counters.recordSent(channel);
+        for (const row of activeWork) {
+          await this.reconcile(row.strategyAlertEventId);
+        }
+        return;
       }
       const httpMs = Math.max(0, this.clock.now().getTime() - sendStartedAtMs);
       const diagLogFields = formatDiagnosticsLogFields({
@@ -434,7 +487,25 @@ export class AlertChannelDeliveryService {
 
     let channelMessage: ChannelMessage;
     if (channel === NotificationChannel.BARK) {
-      const rendered = renderPortfolioBarkMessage(renderItems);
+      const barkEligibleItems = portfolioDecoded
+        .filter(
+          ({ payload }) => !isOvernightAuctionSettlementFillPayload(payload),
+        )
+        .map(({ item, payload }) => ({
+          payload,
+          securityName: item.security?.name,
+          strategyName: item.strategyDefinition?.name,
+        }));
+      if (barkEligibleItems.length === 0) {
+        return {
+          ok: true,
+          delivery: {
+            suppressedProviderId: PROVIDER_ID_SUPPRESSED_OVERNIGHT_BARK,
+            diagnostics,
+          },
+        };
+      }
+      const rendered = renderPortfolioBarkMessage(barkEligibleItems);
       channelMessage = {
         title: rendered.title,
         text: rendered.text,

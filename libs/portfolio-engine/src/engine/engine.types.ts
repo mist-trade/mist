@@ -23,6 +23,7 @@ import type {
   PositionExitPlugin,
   RiskLockoutRule,
   SecurityCode,
+  SecurityLotSizeMap,
   StrategyBudgetArbiter,
   StrategyBudgetDirective,
   StrategyId,
@@ -100,6 +101,10 @@ export interface PortfolioEngineOptions {
   readonly rebalancer?: PortfolioRebalancer;
   readonly broker?: MultiAssetBroker;
   readonly brokerOptions?: MultiAssetBrokerOptions;
+  /** 按标的覆写最小交易手数（如 `000001.SH` 配 `1`，ETF 默认 `100`）；未传入独立 `broker` 时同时透传至默认 Broker 与各调仓器。 */
+  readonly lotSizeBySecurity?:
+    | SecurityLotSizeMap
+    | Readonly<Record<string, number>>;
   /** 是否将 T+1 冻结拦截的卖单自动顺延至次一可卖 Bar（默认 `false` 透传至默认 Broker）。 */
   readonly deferT1LockedSells?: boolean;
   /** 覆盖撮合口径（默认取 `broker.executionMode` 或 `'same_bar_close'`）。 */
@@ -128,6 +133,13 @@ export interface DailyNavPointLi {
   readonly realizedPnlLi: Li;
 }
 
+export interface PendingNextBarBatchSnapshot {
+  readonly signalTime: Date;
+  readonly finalIntents: readonly TargetIntent[];
+  readonly sellOrders: readonly OrderRequest[];
+  readonly presizedCashBufferBuys: readonly OrderRequest[];
+}
+
 export interface PortfolioStepResult {
   readonly effectiveTime: Date;
   readonly tickKind: EngineTickKind;
@@ -142,6 +154,8 @@ export interface PortfolioStepResult {
   readonly sellFills: readonly BrokerFillRecord[];
   readonly buyFills: readonly BrokerFillRecord[];
   readonly fills: readonly BrokerFillRecord[];
+  /** 当前步中由隔夜（跨交易日挂起）next_bar_open / 顺延批次结算成交的 orderId 集合。 */
+  readonly overnightSettlementOrderIds?: ReadonlySet<string>;
   readonly rejections: readonly BrokerRejectionRecord[];
   readonly deferredSells: readonly DeferredSellOrder[];
   readonly ledgerSnapshot: PortfolioLedgerSnapshot;

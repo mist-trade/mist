@@ -21,9 +21,11 @@ import {
   type PortfolioLedgerSnapshot,
   type PositionExitPlugin,
   type SecurityCode,
+  type SecurityLotSizeMap,
 } from '../contracts/types';
 import type {
   DailyNavPointLi,
+  PendingNextBarBatchSnapshot,
   PortfolioStepResult,
   RegisteredStrategyConfig,
 } from '../engine/engine.types';
@@ -652,6 +654,9 @@ export class RealtimePortfolioRuntime {
       ...(options.broker !== undefined ? { broker: options.broker } : {}),
       ...(options.brokerOptions !== undefined
         ? { brokerOptions: options.brokerOptions }
+        : {}),
+      ...(options.lotSizeBySecurity !== undefined
+        ? { lotSizeBySecurity: options.lotSizeBySecurity }
         : {}),
       ...(options.executionMode !== undefined
         ? { executionMode: options.executionMode }
@@ -1560,6 +1565,14 @@ export class RealtimePortfolioRuntime {
 
   getDailyNav(): readonly DailyNavPointLi[] {
     return this.engine.getDailyNavSeries();
+  }
+
+  getLotSizeBySecurity(): SecurityLotSizeMap {
+    return this.engine.getLotSizeBySecurity();
+  }
+
+  getPendingNextBarBatchSnapshot(): PendingNextBarBatchSnapshot | null {
+    return this.engine.getPendingNextBarBatchSnapshot();
   }
 
   getIdempotencyCacheStats(): {

@@ -32,6 +32,7 @@ import {
   type PortfolioLedgerSnapshot,
   type PortfolioRebalancer,
   type SecurityCode,
+  type SecurityLotSizeMap,
   type StrategyBudgetArbiter,
   type StrategyBudgetDirective,
   type StrategyId,
@@ -55,11 +56,13 @@ import {
   computeTotalPortfolioEquityLi,
   formatShanghaiTradingDay,
   isAtOrAfterShanghai1500,
+  normalizeLotSizeBySecurity,
 } from '../rebalancer/rebalancer-shared';
 import { TargetWeightDiffRebalancer } from '../rebalancer/target-weight-diff.rebalancer';
 import type {
   ContextBlackboardEvaluator,
   DailyNavPointLi,
+  PendingNextBarBatchSnapshot,
   PortfolioEngineOptions,
   PortfolioRunResult,
   PortfolioStepResult,
@@ -81,6 +84,7 @@ interface ExecutionRoundOutput {
   readonly nettingFills: readonly InternalNettingReceipt[];
   readonly sellFills: readonly BrokerFillRecord[];
   readonly buyFills: readonly BrokerFillRecord[];
+  readonly overnightSettlementOrderIds: ReadonlySet<string>;
   readonly rejections: readonly BrokerRejectionRecord[];
   readonly deferredSells: readonly DeferredSellOrder[];
 }
@@ -96,6 +100,7 @@ const EMPTY_REJECTIONS: readonly BrokerRejectionRecord[] = Object.freeze([]);
 const EMPTY_DIRECTIVES: ReadonlyMap<StrategyId, StrategyBudgetDirective> =
   new Map<StrategyId, StrategyBudgetDirective>();
 const EMPTY_SECURITY_SET: ReadonlySet<SecurityCode> = new Set<SecurityCode>();
+const EMPTY_ORDER_ID_SET: ReadonlySet<string> = new Set<string>();
 const EMPTY_LOCKED_MIN_WEIGHTS: ReadonlyMap<SecurityCode, number> = new Map<
   SecurityCode,
   number
@@ -170,6 +175,7 @@ export class PortfolioEngine {
   private lastSettledTradingDay: string | null = null;
   private readonly intradayTickCodesOnCurrentDay = new Set<SecurityCode>();
   private readonly t0SecurityCodes: ReadonlySet<SecurityCode>;
+  private readonly lotSizeBySecurity: SecurityLotSizeMap;
   private pendingNextBarBatch: PendingNextBarBatch | null = null;
   private skippedTickCount = 0;
 
@@ -276,7 +282,37 @@ export class PortfolioEngine {
 
     if (options.broker) {
       this.broker = options.broker;
+      if (
+        options.lotSizeBySecurity !== undefined &&
+        typeof this.broker.setLotSizeBySecurity === 'function'
+      ) {
+        this.broker.setLotSizeBySecurity(options.lotSizeBySecurity);
+      }
+      const mergedLots = new Map<SecurityCode, number>(
+        typeof this.broker.getLotSizeBySecurity === 'function'
+          ? this.broker.getLotSizeBySecurity()
+          : [],
+      );
+      if (options.lotSizeBySecurity !== undefined) {
+        for (const [code, lot] of normalizeLotSizeBySecurity(
+          options.lotSizeBySecurity,
+        )) {
+          mergedLots.set(code, lot);
+        }
+      }
+      this.lotSizeBySecurity = mergedLots;
     } else {
+      const mergedLots = new Map<SecurityCode, number>(
+        normalizeLotSizeBySecurity(options.brokerOptions?.lotSizeBySecurity),
+      );
+      if (options.lotSizeBySecurity !== undefined) {
+        for (const [code, lot] of normalizeLotSizeBySecurity(
+          options.lotSizeBySecurity,
+        )) {
+          mergedLots.set(code, lot);
+        }
+      }
+      this.lotSizeBySecurity = mergedLots;
       this.broker = new MultiAssetBroker({
         nettingMode: this.ledger.nettingMode,
         ...(options.executionMode !== undefined
@@ -286,6 +322,7 @@ export class PortfolioEngine {
           ? { deferT1LockedSells: options.deferT1LockedSells }
           : {}),
         ...options.brokerOptions,
+        ...(mergedLots.size > 0 ? { lotSizeBySecurity: mergedLots } : {}),
       });
     }
 
@@ -330,6 +367,22 @@ export class PortfolioEngine {
 
   hasPendingNextBarBatch(): boolean {
     return this.pendingNextBarBatch !== null;
+  }
+
+  getLotSizeBySecurity(): SecurityLotSizeMap {
+    return new Map(this.lotSizeBySecurity);
+  }
+
+  getPendingNextBarBatchSnapshot(): PendingNextBarBatchSnapshot | null {
+    if (this.pendingNextBarBatch === null) {
+      return null;
+    }
+    return Object.freeze({
+      signalTime: new Date(this.pendingNextBarBatch.signalTime.getTime()),
+      finalIntents: this.pendingNextBarBatch.finalIntents,
+      sellOrders: this.pendingNextBarBatch.sellOrders,
+      presizedCashBufferBuys: this.pendingNextBarBatch.presizedCashBufferBuys,
+    });
   }
 
   getFills(): readonly BrokerFillRecord[] {
@@ -485,6 +538,7 @@ export class PortfolioEngine {
     const stepSellFills: BrokerFillRecord[] = [];
     const stepBuyFills: BrokerFillRecord[] = [];
     const stepRejections: BrokerRejectionRecord[] = [];
+    const stepOvernightSettlementOrderIds = new Set<string>();
 
     // next_bar_open 模式：按当前切片实际携带行情 Bar 的标的分区结算待执行委托；
     // 未携带 Bar 的纯日线标的（如 09:35 5m 切片中的日线买单）保留在 pendingNextBarBatch 中，
@@ -525,6 +579,9 @@ export class PortfolioEngine {
         stepSellFills.push(...openExec.sellFills);
         stepBuyFills.push(...openExec.buyFills);
         stepRejections.push(...openExec.rejections);
+        for (const orderId of openExec.overnightSettlementOrderIds) {
+          stepOvernightSettlementOrderIds.add(orderId);
+        }
       }
     }
 
@@ -848,6 +905,9 @@ export class PortfolioEngine {
       buyFills:
         stepBuyFills.length === 0 ? EMPTY_FILLS : Object.freeze(stepBuyFills),
       fills: allStepFills,
+      ...(stepOvernightSettlementOrderIds.size > 0
+        ? { overnightSettlementOrderIds: stepOvernightSettlementOrderIds }
+        : {}),
       rejections:
         stepRejections.length === 0
           ? EMPTY_REJECTIONS
@@ -1205,6 +1265,7 @@ export class PortfolioEngine {
       nettingFills,
       sellFills: sellResult.fills,
       buyFills: buyResult.fills,
+      overnightSettlementOrderIds: EMPTY_ORDER_ID_SET,
       rejections: [...sellResult.rejections, ...buyResult.rejections],
       deferredSells: sellResult.deferredSells,
     };
@@ -1336,12 +1397,35 @@ export class PortfolioEngine {
       executionModeOverride: 'next_bar_open',
     });
 
+    const settlementDay = formatShanghaiTradingDay(slice.effectiveTime);
+    const overnightSettlementOrderIds = new Set<string>();
+    const markOvernightIfPriorDay = (
+      fills: readonly BrokerFillRecord[],
+    ): void => {
+      if (pending === null) {
+        return;
+      }
+      for (const fill of fills) {
+        const key = encodeStrategySecurityKey({
+          strategyId: fill.strategyId,
+          securityCode: fill.securityCode,
+        });
+        const queuedAt = pending.signalTimeByKey.get(key) ?? pending.signalTime;
+        if (formatShanghaiTradingDay(queuedAt) < settlementDay) {
+          overnightSettlementOrderIds.add(fill.orderId);
+        }
+      }
+    };
+    markOvernightIfPriorDay(sellResult.fills);
+    markOvernightIfPriorDay(buyResult.fills);
+
     return {
       sellOrders: plannedSellOrders,
       buyOrders: Object.freeze(buyOrders),
       nettingFills,
       sellFills: sellResult.fills,
       buyFills: buyResult.fills,
+      overnightSettlementOrderIds,
       rejections: [...sellResult.rejections, ...buyResult.rejections],
       deferredSells: sellResult.deferredSells,
     };
@@ -1460,6 +1544,9 @@ export class PortfolioEngine {
           ledger,
           ...(assumePostDayCloseUnlocked
             ? { assumePostDayCloseUnlocked: true }
+            : {}),
+          ...(this.lotSizeBySecurity.size > 0
+            ? { lotSizeBySecurity: this.lotSizeBySecurity }
             : {}),
         }),
       );
@@ -1618,6 +1705,9 @@ export class PortfolioEngine {
           finalIntents: intents,
           ledgerAfterSells,
           ...(useOpenPrice ? { useOpenPrice: true } : {}),
+          ...(this.lotSizeBySecurity.size > 0
+            ? { lotSizeBySecurity: this.lotSizeBySecurity }
+            : {}),
         }),
       );
     }

@@ -28,6 +28,7 @@ import {
   type ContextBlackboardEvaluator,
   type PanelSlice,
   type PortfolioOptimizerInput,
+  type PositionExitEvaluationInput,
   type StrategyBudgetArbiter,
   type StrategyBudgetDirective,
 } from '@app/portfolio-engine';
@@ -69,6 +70,113 @@ import type {
   RealtimePortfolioFlushOutput,
 } from './realtime-portfolio-host.types';
 import { SIGNAL_CLOCK, type SignalClock } from './signal-clock';
+
+function createInMemorySignalDb() {
+  const signals: StrategySignal[] = [];
+  const alerts: StrategyAlertEvent[] = [];
+  const virtualFills: VirtualFillEventEntity[] = [];
+  let nextSignalId = 1;
+  let nextAlertId = 1;
+
+  const makeDupError = () => {
+    const driver = Object.assign(
+      new Error(
+        "Duplicate entry for key 'strategy_alert_events.uq_strategy_alert_events_dedupe_key'",
+      ),
+      {
+        code: 'ER_DUP_ENTRY',
+        errno: 1062,
+        sqlMessage:
+          "Duplicate entry for key 'strategy_alert_events.uq_strategy_alert_events_dedupe_key'",
+      },
+    );
+    return new QueryFailedError('INSERT', [], driver);
+  };
+
+  const dataSource = {
+    transaction: async <T>(
+      op: (manager: unknown) => Promise<T>,
+    ): Promise<T> => {
+      const snapSignals = [...signals];
+      const snapAlerts = [...alerts];
+      const snapVirtualFills = [...virtualFills];
+      const savepoints = new Map<
+        string,
+        {
+          readonly sLen: number;
+          readonly aLen: number;
+          readonly vLen: number;
+        }
+      >();
+      const manager = {
+        query: async (sql: string) => {
+          const trimmed = sql.trim();
+          if (trimmed.startsWith('SAVEPOINT ')) {
+            savepoints.set(trimmed.slice('SAVEPOINT '.length), {
+              sLen: signals.length,
+              aLen: alerts.length,
+              vLen: virtualFills.length,
+            });
+          } else if (trimmed.startsWith('ROLLBACK TO SAVEPOINT ')) {
+            const sp = savepoints.get(
+              trimmed.slice('ROLLBACK TO SAVEPOINT '.length),
+            );
+            if (sp) {
+              signals.length = sp.sLen;
+              alerts.length = sp.aLen;
+              virtualFills.length = sp.vLen;
+            }
+          } else if (trimmed.startsWith('RELEASE SAVEPOINT ')) {
+            savepoints.delete(trimmed.slice('RELEASE SAVEPOINT '.length));
+          }
+          return [];
+        },
+        create: <E extends object>(Cls: new () => E, plain: Partial<E>): E =>
+          Object.assign(new Cls(), plain),
+        save: async <E extends object>(
+          Cls: new () => E,
+          entity: E,
+        ): Promise<E> => {
+          if (Cls === (StrategySignal as unknown)) {
+            const sig = entity as unknown as StrategySignal;
+            sig.id = nextSignalId++;
+            signals.push(sig);
+            return entity;
+          }
+          if (Cls === (StrategyAlertEvent as unknown)) {
+            const alert = entity as unknown as StrategyAlertEvent;
+            if (alerts.some((a) => a.dedupeKey === alert.dedupeKey)) {
+              throw makeDupError();
+            }
+            alert.id = nextAlertId++;
+            alerts.push(alert);
+            return entity;
+          }
+          if (Cls === (VirtualFillEventEntity as unknown)) {
+            const vfe = entity as unknown as VirtualFillEventEntity;
+            vfe.id = String(virtualFills.length + 1);
+            virtualFills.push(vfe);
+            return entity;
+          }
+          throw new Error('unsupported entity');
+        },
+      };
+      try {
+        return await op(manager);
+      } catch (error) {
+        signals.length = 0;
+        signals.push(...snapSignals);
+        alerts.length = 0;
+        alerts.push(...snapAlerts);
+        virtualFills.length = 0;
+        virtualFills.push(...snapVirtualFills);
+        throw error;
+      }
+    },
+  };
+
+  return { signals, alerts, virtualFills, dataSource };
+}
 
 function makeClosedRecord(
   open: number,
@@ -1870,115 +1978,6 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
 
   /* ─── 7. S3-C 组合结构化告警落库、确定性幂等键与防重复派发 ─── */
   describe('7. S3-C structured PortfolioAlertPayloadV1 persistence, deterministic dedupe_key, and restart dedup', () => {
-    function createInMemorySignalDb() {
-      const signals: StrategySignal[] = [];
-      const alerts: StrategyAlertEvent[] = [];
-      const virtualFills: VirtualFillEventEntity[] = [];
-      let nextSignalId = 1;
-      let nextAlertId = 1;
-
-      const makeDupError = () => {
-        const driver = Object.assign(
-          new Error(
-            "Duplicate entry for key 'strategy_alert_events.uq_strategy_alert_events_dedupe_key'",
-          ),
-          {
-            code: 'ER_DUP_ENTRY',
-            errno: 1062,
-            sqlMessage:
-              "Duplicate entry for key 'strategy_alert_events.uq_strategy_alert_events_dedupe_key'",
-          },
-        );
-        return new QueryFailedError('INSERT', [], driver);
-      };
-
-      const dataSource = {
-        transaction: async <T>(
-          op: (manager: unknown) => Promise<T>,
-        ): Promise<T> => {
-          const snapSignals = [...signals];
-          const snapAlerts = [...alerts];
-          const snapVirtualFills = [...virtualFills];
-          const savepoints = new Map<
-            string,
-            {
-              readonly sLen: number;
-              readonly aLen: number;
-              readonly vLen: number;
-            }
-          >();
-          const manager = {
-            query: async (sql: string) => {
-              const trimmed = sql.trim();
-              if (trimmed.startsWith('SAVEPOINT ')) {
-                savepoints.set(trimmed.slice('SAVEPOINT '.length), {
-                  sLen: signals.length,
-                  aLen: alerts.length,
-                  vLen: virtualFills.length,
-                });
-              } else if (trimmed.startsWith('ROLLBACK TO SAVEPOINT ')) {
-                const sp = savepoints.get(
-                  trimmed.slice('ROLLBACK TO SAVEPOINT '.length),
-                );
-                if (sp) {
-                  signals.length = sp.sLen;
-                  alerts.length = sp.aLen;
-                  virtualFills.length = sp.vLen;
-                }
-              } else if (trimmed.startsWith('RELEASE SAVEPOINT ')) {
-                savepoints.delete(trimmed.slice('RELEASE SAVEPOINT '.length));
-              }
-              return [];
-            },
-            create: <E extends object>(
-              Cls: new () => E,
-              plain: Partial<E>,
-            ): E => Object.assign(new Cls(), plain),
-            save: async <E extends object>(
-              Cls: new () => E,
-              entity: E,
-            ): Promise<E> => {
-              if (Cls === (StrategySignal as unknown)) {
-                const sig = entity as unknown as StrategySignal;
-                sig.id = nextSignalId++;
-                signals.push(sig);
-                return entity;
-              }
-              if (Cls === (StrategyAlertEvent as unknown)) {
-                const alert = entity as unknown as StrategyAlertEvent;
-                if (alerts.some((a) => a.dedupeKey === alert.dedupeKey)) {
-                  throw makeDupError();
-                }
-                alert.id = nextAlertId++;
-                alerts.push(alert);
-                return entity;
-              }
-              if (Cls === (VirtualFillEventEntity as unknown)) {
-                const vfe = entity as unknown as VirtualFillEventEntity;
-                vfe.id = String(virtualFills.length + 1);
-                virtualFills.push(vfe);
-                return entity;
-              }
-              throw new Error('unsupported entity');
-            },
-          };
-          try {
-            return await op(manager);
-          } catch (error) {
-            signals.length = 0;
-            signals.push(...snapSignals);
-            alerts.length = 0;
-            alerts.push(...snapAlerts);
-            virtualFills.length = 0;
-            virtualFills.push(...snapVirtualFills);
-            throw error;
-          }
-        },
-      };
-
-      return { signals, alerts, virtualFills, dataSource };
-    }
-
     it('persists BUY_INTENT, BUY_FILL, RISK_EXIT, and SELL_FILL with PortfolioAlertPayloadV1 & deterministic dedupe_key and skips deliver.fanout on ER_DUP_ENTRY', async () => {
       const db = createInMemorySignalDb();
       const publishGroup = jest.fn().mockResolvedValue(undefined);
@@ -3318,6 +3317,713 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService & PortfolioHydrationService
       } finally {
         assemblySpy.mockRestore();
       }
+    });
+
+    it('S3-06 timeline replay: routes B1 sources (000001.SH=qmt lotSize=1, 880003=tdx), emits grouped 15:01 auction preview without virtual_fill_events, tags 09:35 overnight_auction settlement, and preserves P0 intraday 5m exit', async () => {
+      const offenseCode = '000001.SH';
+      const defenseCode = '518880.SH';
+      const macroCode = '880003';
+      let dayPhase: 'DEFENSE' | 'OFFENSE' = 'DEFENSE';
+
+      const assemblySpy = jest
+        .spyOn(ExternalFactorPluginLoader, 'createPortfolioAssembly')
+        .mockImplementation((req) => {
+          const LedgerCtor = req.primitives
+            .PortfolioLedger as typeof PortfolioLedger;
+          const BrokerCtor = req.primitives
+            .MultiAssetBroker as typeof MultiAssetBroker;
+          const DiffRebalCtor = req.primitives
+            .TargetWeightDiffRebalancer as typeof TargetWeightDiffRebalancer;
+          const CappedAllocCtor = req.primitives
+            .PriorityCappedAllocator as typeof PriorityCappedAllocator;
+
+          return {
+            t0SecurityCodes: [defenseCode],
+            tradableWindowBudgets: { 1440: 50, 5: 20 },
+            externalContextTargets: [
+              { securityCode: macroCode, period: 1440, windowBudget: 50 },
+            ],
+            engineOptions: {
+              strategies: [
+                {
+                  strategyId: 'cys-cyc-dual-core',
+                  schedule: {
+                    strategyId: 'cys-cyc-dual-core',
+                    decisionTicks: ['MARKET_CLOSE_1500'],
+                    exitTicks: ['BAR_CLOSE_5M', 'MARKET_CLOSE_1500'],
+                  },
+                  universeCodes: [offenseCode],
+                  timeSeriesPlugins: [
+                    {
+                      plugin: {
+                        id: 'plugin.cyc.breakthrough',
+                        name: 'CYC Breakthrough',
+                        category: 'TECHNICAL',
+                        version: '1.0.0',
+                        description: 'S3-06 offense timeline test',
+                        evaluate: async () =>
+                          dayPhase === 'OFFENSE'
+                            ? { action: 'BUY', reason: 'cyc_breakthrough' }
+                            : { action: 'NEUTRAL', reason: 'hold' },
+                      },
+                    },
+                  ],
+                  optimizer: new PassThroughEventOptimizer(),
+                  rebalancer: new CappedAllocCtor({
+                    cashShortfallPolicy: 'PRO_RATA_SCALE',
+                    lotSize: 100,
+                    allowFractionalShares: false,
+                    cashBufferRatio: 1.0,
+                    feeEnabled: false,
+                    allowPyramiding: false,
+                  }),
+                  exitPlugins: [
+                    {
+                      id: 'plugin.exit.l0',
+                      evaluateExit: ({
+                        slice,
+                        position,
+                      }: PositionExitEvaluationInput) => {
+                        if (
+                          slice.tickKind === 'BAR_CLOSE_5M' &&
+                          slice.effectiveTime
+                            .toISOString()
+                            .startsWith('2026-12-17T02:') &&
+                          position.logicalShares > 0
+                        ) {
+                          return {
+                            overrideIntent: {
+                              strategyId: position.strategyId,
+                              securityCode: position.securityCode,
+                              effectiveTime: slice.effectiveTime,
+                              source: 'RISK_EXIT',
+                              mode: 'EVENT',
+                              targetWeight: 0,
+                              urgentRiskCut: true,
+                              reason: 'INTRADAY_5M_L0_STOP',
+                            },
+                          };
+                        }
+                        return {};
+                      },
+                    },
+                  ],
+                },
+                {
+                  strategyId: 'BearShield_PureBear5',
+                  schedule: {
+                    strategyId: 'BearShield_PureBear5',
+                    decisionTicks: ['MARKET_CLOSE_1500'],
+                    exitTicks: [],
+                  },
+                  crossSectionalPlugin: {
+                    id: 'plugin.cs.defense',
+                    evaluate: ({
+                      strategyId,
+                      slice,
+                    }: {
+                      readonly strategyId: string;
+                      readonly slice: PanelSlice;
+                    }) =>
+                      dayPhase === 'DEFENSE'
+                        ? [
+                            {
+                              strategyId,
+                              securityCode: defenseCode,
+                              effectiveTime: slice.effectiveTime,
+                              source: 'ALPHA' as const,
+                              mode: 'WEIGHT' as const,
+                              targetWeight: 0.9,
+                              priorityScore: 50,
+                              reason: 'defense_sma30',
+                            },
+                          ]
+                        : [],
+                  },
+                  optimizer: new CrossSectionalWeightOptimizer({
+                    topK: 1,
+                  }),
+                  rebalancer: new DiffRebalCtor({
+                    lotSize: 100,
+                    feeEnabled: false,
+                  }),
+                },
+              ],
+              ledger: new LedgerCtor({
+                cashPoolMode: 'SHARED_POOL',
+                initialCashLi: 1_000_000_000n,
+                strategyIds: ['cys-cyc-dual-core', 'BearShield_PureBear5'],
+                t0SecurityCodes: [defenseCode],
+              }),
+              arbiter: new PriorityStrategyBudgetArbiter({
+                preemptionMode: 'PREEMPT_LIQUIDATE',
+                rules: [
+                  {
+                    strategyId: 'cys-cyc-dual-core',
+                    priority: 100,
+                    maxBudgetRatio: 0.95,
+                  },
+                  {
+                    strategyId: 'BearShield_PureBear5',
+                    priority: 10,
+                    maxBudgetRatio: 0.9,
+                  },
+                ],
+              }),
+              broker: new BrokerCtor({
+                executionMode: 'next_bar_open',
+                slippageRatio: 0,
+                lotSize: 100,
+                feeEnabled: false,
+                enforcePriceLimits: false,
+              }),
+            },
+          };
+        });
+
+      const db = createInMemorySignalDb();
+      const publishGroup = jest.fn().mockResolvedValue(undefined);
+      const persistence = new LiveStrategyPersistenceService(
+        db.dataSource as never,
+        { publishGroup } as never,
+      );
+
+      try {
+        const config = new ConfigService({
+          REALTIME_STRATEGY_MODE: 'on',
+          REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 1_000_000,
+          REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+        });
+        const host = new RealtimePortfolioHostService(
+          config,
+          new SignalRuntimeMutex(),
+          new HealthStateService(),
+          makeMockSecurityRepo([
+            { id: 401, code: offenseCode },
+            { id: 402, code: defenseCode },
+            { id: 403, code: macroCode },
+          ]) as never,
+          undefined,
+          persistence,
+        );
+
+        const baseDef = makePortfolioAssemblyDefinition({
+          definitionId: 26,
+          versionId: 2,
+          assemblyId: 'bear-shield-dual-engine-v1',
+          universe: [
+            { id: 401, code: offenseCode },
+            { id: 402, code: defenseCode },
+          ],
+          options: {
+            phaseAnchorTradingDay: '2019-01-02',
+            offenseSecurityCode: offenseCode,
+            lotSizeBySecurity: {
+              [offenseCode]: 1,
+              [defenseCode]: 100,
+            },
+            sourcesBySecurity: {
+              [offenseCode]: ['qmt'],
+              [defenseCode]: ['qmt'],
+              [macroCode]: ['tdx'],
+            },
+          },
+        });
+        const def: SignalRegistryDefinition = {
+          ...baseDef,
+          sources: Object.freeze([DataSource.QMT, DataSource.TDX]),
+        };
+        const runtime = await host.assembleFromRegistry(
+          makeRegistrySnapshot([def]),
+        );
+        expect(runtime?.getLotSizeBySecurity().get(offenseCode)).toBe(1);
+        expect(runtime?.getLotSizeBySecurity().get(defenseCode)).toBe(100);
+
+        const specs = host.getHydrationStreamSpecs();
+        const offenseDailySpec = specs.find(
+          (s) => s.securityCode === offenseCode && s.period === 1440,
+        );
+        const macroDailySpec = specs.find(
+          (s) => s.securityCode === macroCode && s.period === 1440,
+        );
+        expect(offenseDailySpec?.sources).toEqual(['qmt']);
+        expect(offenseDailySpec?.realtimeSources).toEqual(['qmt']);
+        expect(macroDailySpec?.sources).toEqual(['tdx']);
+        expect(macroDailySpec?.realtimeSources).toEqual(['tdx']);
+
+        const make1m = (
+          securityId: number,
+          code: string,
+          source: 'qmt' | 'tdx',
+          shanghaiIso: string,
+          open: number,
+          close: number,
+        ) => {
+          const ts = new Date(shanghaiIso);
+          return {
+            trigger: {
+              securityId,
+              source,
+              period: 1 as const,
+              timestamp: ts,
+              outcome: 'sealed' as const,
+            },
+            sealedBar: makeMinuteBarWithSecurityId({
+              securityId,
+              securityCode: code,
+              shanghaiIso,
+              open,
+              close,
+              source,
+            }),
+          };
+        };
+
+        const pushAndPersist = async (
+          securityId: number,
+          code: string,
+          source: 'qmt' | 'tdx',
+          shanghaiIso: string,
+          open: number,
+          close: number,
+        ) => {
+          const out = await host.onMinuteCandleTrigger(
+            make1m(securityId, code, source, shanghaiIso, open, close),
+          );
+          if (out && out.candidates.length > 0) {
+            const persisted = await persistence.persistBatch(out.candidates);
+            const created = persisted.filter((r) => r.alertEventId !== null);
+            if (created.length > 0) {
+              await persistence.publishGroupedDeliveries(created);
+            }
+          }
+          return out;
+        };
+
+        // Non-authoritative tdx minute bar for 000001.SH must be dropped
+        const wrongSourceOut = await pushAndPersist(
+          401,
+          offenseCode,
+          'tdx',
+          '2026-12-14T14:59:00.000+08:00',
+          3590,
+          3592,
+        );
+        expect(wrongSourceOut).toBeNull();
+
+        // Day 1 (12-14) 15:00 close -> defense buys 518880.SH
+        await pushAndPersist(
+          401,
+          offenseCode,
+          'qmt',
+          '2026-12-14T15:00:00.000+08:00',
+          3590,
+          3595,
+        );
+        await pushAndPersist(
+          402,
+          defenseCode,
+          'qmt',
+          '2026-12-14T15:00:00.000+08:00',
+          6.0,
+          6.0,
+        );
+        await pushAndPersist(
+          403,
+          macroCode,
+          'tdx',
+          '2026-12-14T15:00:00.000+08:00',
+          100,
+          100,
+        );
+
+        // Day 2 (12-15) 09:35 5m -> fills defense 518880.SH (150,000 shares @ 6.00 = 900,000)
+        await pushAndPersist(
+          401,
+          offenseCode,
+          'qmt',
+          '2026-12-15T09:34:00.000+08:00',
+          3595,
+          3598,
+        );
+        await pushAndPersist(
+          402,
+          defenseCode,
+          'qmt',
+          '2026-12-15T09:34:00.000+08:00',
+          6.0,
+          6.0,
+        );
+        const fillsBeforePreview = db.virtualFills.length;
+        expect(fillsBeforePreview).toBe(1);
+
+        // Day 2 (12-15) 15:00 close (~15:01) -> Offense switches ON: preempts defense 518880.SH + buys 000001.SH!
+        dayPhase = 'OFFENSE';
+        publishGroup.mockClear();
+        await pushAndPersist(
+          401,
+          offenseCode,
+          'qmt',
+          '2026-12-15T15:00:00.000+08:00',
+          3598,
+          3600,
+        );
+        await pushAndPersist(
+          402,
+          defenseCode,
+          'qmt',
+          '2026-12-15T15:00:00.000+08:00',
+          6.0,
+          6.0,
+        );
+        const closeOut = await pushAndPersist(
+          403,
+          macroCode,
+          'tdx',
+          '2026-12-15T15:00:00.000+08:00',
+          100,
+          101,
+        );
+
+        expect(
+          closeOut?.steps.some((s) => s.tickKind === 'MARKET_CLOSE_1500'),
+        ).toBe(true);
+        // Zero new VirtualFillEventEntity written at T 15:01 preview!
+        expect(db.virtualFills.length).toBe(fillsBeforePreview);
+        // Exactly 2 overnight auction intent signals grouped into ONE delivery call (SELL 518880.SH + BUY 000001.SH)
+        expect(publishGroup).toHaveBeenCalledTimes(1);
+        expect(publishGroup.mock.calls[0]?.[0]?.securityId).toBe(401);
+        expect(publishGroup.mock.calls[0]?.[1]).toHaveLength(2);
+        const buyPreviewPayload = decodePortfolioAlertPayloadV1(
+          closeOut?.candidates.find((c) => c.securityId === 401)
+            ?.contextSnapshot.portfolioAlert,
+        );
+        expect(buyPreviewPayload?.intent?.executionMode).toBe('next_bar_open');
+        expect(buyPreviewPayload?.intent?.signalIndexProxy).toBe(true);
+        // floor(950,000 / 3,600) = 263 odd lots (lotSize=1)
+        expect(buyPreviewPayload?.intent?.estimatedShares).toBe(263);
+
+        // Day 3 (12-16) 09:35 5m open settlement -> fills SELL 518880.SH + BUY 000001.SH (263 units @ 3600)
+        await pushAndPersist(
+          401,
+          offenseCode,
+          'qmt',
+          '2026-12-16T09:34:00.000+08:00',
+          3600,
+          3602,
+        );
+        const settleOut = await pushAndPersist(
+          402,
+          defenseCode,
+          'qmt',
+          '2026-12-16T09:34:00.000+08:00',
+          6.0,
+          6.01,
+        );
+        // Writes virtual_fill_events for both overnight settlement fills
+        expect(db.virtualFills.length).toBe(fillsBeforePreview + 2);
+        const openFillPayloads = (settleOut?.candidates ?? [])
+          .filter(
+            (c) =>
+              c.signalType === PORTFOLIO_SIGNAL_TYPE_SELL_FILL ||
+              c.signalType === PORTFOLIO_SIGNAL_TYPE_BUY_FILL,
+          )
+          .map((c) =>
+            decodePortfolioAlertPayloadV1(c.contextSnapshot.portfolioAlert),
+          );
+        expect(openFillPayloads).toHaveLength(2);
+        for (const p of openFillPayloads) {
+          expect(p?.fill?.settlementSource).toBe('overnight_auction');
+        }
+        expect(
+          openFillPayloads.find((p) => p?.securityCode === offenseCode)?.fill
+            ?.quantity,
+        ).toBe(263);
+
+        // Day 3 (12-16) 15:00 close settles Day 3 T+1 lock
+        await pushAndPersist(
+          401,
+          offenseCode,
+          'qmt',
+          '2026-12-16T15:00:00.000+08:00',
+          3602,
+          3605,
+        );
+        await pushAndPersist(
+          402,
+          defenseCode,
+          'qmt',
+          '2026-12-16T15:00:00.000+08:00',
+          6.01,
+          6.01,
+        );
+        await pushAndPersist(
+          403,
+          macroCode,
+          'tdx',
+          '2026-12-16T15:00:00.000+08:00',
+          101,
+          101,
+        );
+
+        // Day 4 (12-17) 10:00 (UTC 02:00) intraday 5m stop-loss -> RISK_EXIT + 10:05 intraday_exit fill
+        dayPhase = 'DEFENSE';
+        await pushAndPersist(
+          401,
+          offenseCode,
+          'qmt',
+          '2026-12-17T09:59:00.000+08:00',
+          3590,
+          3540,
+        );
+        const stopTriggerOut = await pushAndPersist(
+          402,
+          defenseCode,
+          'qmt',
+          '2026-12-17T09:59:00.000+08:00',
+          6.01,
+          6.01,
+        );
+        expect(
+          stopTriggerOut?.candidates.some(
+            (c) => c.signalType === PORTFOLIO_SIGNAL_TYPE_RISK_EXIT,
+          ),
+        ).toBe(true);
+
+        await pushAndPersist(
+          401,
+          offenseCode,
+          'qmt',
+          '2026-12-17T10:04:00.000+08:00',
+          3542,
+          3538,
+        );
+        const stopFillOut = await pushAndPersist(
+          402,
+          defenseCode,
+          'qmt',
+          '2026-12-17T10:04:00.000+08:00',
+          6.01,
+          6.01,
+        );
+        const stopFillPayload = decodePortfolioAlertPayloadV1(
+          stopFillOut?.candidates.find(
+            (c) => c.signalType === PORTFOLIO_SIGNAL_TYPE_SELL_FILL,
+          )?.contextSnapshot.portfolioAlert,
+        );
+        expect(stopFillPayload?.fill?.quantity).toBe(263);
+        expect(stopFillPayload?.fill?.settlementSource).toBe('intraday_exit');
+      } finally {
+        assemblySpy.mockRestore();
+      }
+    });
+
+    it('forwards offenseSecurityCode directly to external assembly and fails fast when assembled strategy, exitPrewarmBindings, or contextEvaluators mismatch', async () => {
+      const offenseCode = '000001.SH';
+      const legacyCode = '510300.SH';
+      const capturedOptions: Array<
+        Readonly<Record<string, unknown>> | undefined
+      > = [];
+
+      const createMinimalAssemblyPayload = (params: {
+        readonly req: Parameters<
+          typeof ExternalFactorPluginLoader.createPortfolioAssembly
+        >[0];
+        readonly strategyUniverse: readonly string[];
+        readonly prewarmUniverse?: readonly string[];
+        readonly evaluatorCodes?: readonly string[];
+      }) => {
+        const LedgerCtor = params.req.primitives
+          .PortfolioLedger as typeof PortfolioLedger;
+        const BrokerCtor = params.req.primitives
+          .MultiAssetBroker as typeof MultiAssetBroker;
+        const AllocCtor = params.req.primitives
+          .PriorityCappedAllocator as typeof PriorityCappedAllocator;
+        return {
+          ...(params.prewarmUniverse !== undefined
+            ? {
+                exitPrewarmBindings: [
+                  {
+                    strategyId: 'cys-cyc-dual-core',
+                    universeCodes: params.prewarmUniverse,
+                    plugin: {
+                      id: 'plugin.exit.mock',
+                      onPrewarmBar: jest.fn(),
+                      evaluateExit: () => ({}),
+                    },
+                  },
+                ],
+              }
+            : {}),
+          engineOptions: {
+            strategies: [
+              {
+                strategyId: 'cys-cyc-dual-core',
+                schedule: {
+                  strategyId: 'cys-cyc-dual-core',
+                  decisionTicks: ['MARKET_CLOSE_1500'],
+                  exitTicks: ['BAR_CLOSE_5M', 'MARKET_CLOSE_1500'],
+                },
+                universeCodes: params.strategyUniverse,
+                timeSeriesPlugins: [],
+                optimizer: new PassThroughEventOptimizer(),
+                rebalancer: new AllocCtor({ lotSize: 100, feeEnabled: false }),
+              },
+            ],
+            ...(params.evaluatorCodes !== undefined
+              ? {
+                  contextEvaluators: [
+                    {
+                      id: 'plugin.regime.volatility',
+                      securityCodes: params.evaluatorCodes,
+                      evaluate: jest.fn(),
+                    },
+                  ],
+                }
+              : {}),
+            ledger: new LedgerCtor({
+              cashPoolMode: 'SHARED_POOL',
+              initialCashLi: 1_000_000_000n,
+              strategyIds: ['cys-cyc-dual-core'],
+            }),
+            broker: new BrokerCtor({
+              executionMode: 'next_bar_open',
+              feeEnabled: false,
+            }),
+          },
+        };
+      };
+
+      const makeHost = () =>
+        new RealtimePortfolioHostService(
+          new ConfigService({
+            REALTIME_STRATEGY_MODE: 'on',
+            REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 1_000_000,
+            REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+          }),
+          new SignalRuntimeMutex(),
+          new HealthStateService(),
+          makeMockSecurityRepo([
+            { id: 401, code: offenseCode },
+            { id: 402, code: legacyCode },
+          ]) as never,
+        );
+
+      const makeDef = (offenseOpt: unknown) =>
+        makePortfolioAssemblyDefinition({
+          definitionId: 26,
+          versionId: 3,
+          assemblyId: 'bear-shield-dual-engine-v1',
+          universe: [{ id: 401, code: offenseCode }],
+          options: {
+            phaseAnchorTradingDay: '2019-01-02',
+            offenseSecurityCode: offenseOpt,
+          },
+        });
+
+      // 1) Happy path: forwards trimmed offenseSecurityCode and passes all checks
+      const okSpy = jest
+        .spyOn(ExternalFactorPluginLoader, 'createPortfolioAssembly')
+        .mockImplementation((req) => {
+          capturedOptions.push(req.options);
+          return createMinimalAssemblyPayload({
+            req,
+            strategyUniverse: [offenseCode],
+            prewarmUniverse: [offenseCode],
+            evaluatorCodes: [offenseCode],
+          }) as never;
+        });
+      try {
+        const runtime = await makeHost().assembleFromRegistry(
+          makeRegistrySnapshot([makeDef(`  ${offenseCode}  `)]),
+        );
+        expect(runtime).not.toBeNull();
+        expect(capturedOptions).toEqual([
+          {
+            phaseAnchorTradingDay: '2019-01-02',
+            offenseSecurityCode: offenseCode,
+          },
+        ]);
+      } finally {
+        okSpy.mockRestore();
+      }
+
+      // 2) Stale plugin returning 510300.SH in strategies -> fails fast
+      const staleStrategySpy = jest
+        .spyOn(ExternalFactorPluginLoader, 'createPortfolioAssembly')
+        .mockImplementation(
+          (req) =>
+            createMinimalAssemblyPayload({
+              req,
+              strategyUniverse: [legacyCode],
+              prewarmUniverse: [legacyCode],
+              evaluatorCodes: [legacyCode],
+            }) as never,
+        );
+      try {
+        await expect(
+          makeHost().assembleFromRegistry(
+            makeRegistrySnapshot([makeDef(offenseCode)]),
+          ),
+        ).rejects.toThrow(
+          /offenseSecurityCode '000001\.SH' mismatch.*strategies/,
+        );
+      } finally {
+        staleStrategySpy.mockRestore();
+      }
+
+      // 3) exitPrewarmBindings mismatch -> fails fast
+      const prewarmMismatchSpy = jest
+        .spyOn(ExternalFactorPluginLoader, 'createPortfolioAssembly')
+        .mockImplementation(
+          (req) =>
+            createMinimalAssemblyPayload({
+              req,
+              strategyUniverse: [offenseCode],
+              prewarmUniverse: [legacyCode],
+              evaluatorCodes: [offenseCode],
+            }) as never,
+        );
+      try {
+        await expect(
+          makeHost().assembleFromRegistry(
+            makeRegistrySnapshot([makeDef(offenseCode)]),
+          ),
+        ).rejects.toThrow(
+          /offenseSecurityCode '000001\.SH' mismatch.*exitPrewarmBindings/,
+        );
+      } finally {
+        prewarmMismatchSpy.mockRestore();
+      }
+
+      // 4) contextEvaluators mismatch -> fails fast
+      const contextMismatchSpy = jest
+        .spyOn(ExternalFactorPluginLoader, 'createPortfolioAssembly')
+        .mockImplementation(
+          (req) =>
+            createMinimalAssemblyPayload({
+              req,
+              strategyUniverse: [offenseCode],
+              prewarmUniverse: [offenseCode],
+              evaluatorCodes: [legacyCode],
+            }) as never,
+        );
+      try {
+        await expect(
+          makeHost().assembleFromRegistry(
+            makeRegistrySnapshot([makeDef(offenseCode)]),
+          ),
+        ).rejects.toThrow(
+          /offenseSecurityCode '000001\.SH' mismatch.*contextEvaluators/,
+        );
+      } finally {
+        contextMismatchSpy.mockRestore();
+      }
+
+      // 5) Empty offenseSecurityCode option -> fails fast
+      await expect(
+        makeHost().assembleFromRegistry(makeRegistrySnapshot([makeDef('   ')])),
+      ).rejects.toThrow(/invalid options\.offenseSecurityCode/);
     });
   });
 });
