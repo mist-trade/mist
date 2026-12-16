@@ -94,9 +94,10 @@ describe('backend Docker runtime config', () => {
     expect(compose).not.toContain('start:dev:mcp-server');
 
     expect(packageJson.scripts?.['build:docker']).toBe(
-      'nest build mist && nest build backtest && nest build signal && nest build realtime-subscription-hil && nest build notification',
+      'nest build mist && nest build signal && nest build realtime-subscription-hil && nest build notification',
     );
     expect(packageJson.scripts?.['build:docker']).not.toContain('mcp-server');
+    expect(packageJson.scripts?.['build:docker']).not.toContain('backtest');
     expect(packageJson.scripts?.['hil:realtime-subscriptions']).toBe(
       'node dist/apps/realtime-subscription-hil/main.js',
     );
@@ -121,22 +122,16 @@ describe('backend Docker runtime config', () => {
     expect(compose).toContain('container_name: mist-backend');
     expect(compose).toContain('container_name: mist-signal');
     expect(compose).toContain('container_name: mist-notification');
-    expect(compose).toContain('container_name: mist-backtest');
-    expect(compose).toContain('profiles: ["offline"]');
+    expect(compose).not.toContain('container_name: mist-backtest');
     expect(compose).toContain('POLARS_MAX_THREADS=1');
     expect(compose).toContain('RAYON_NUM_THREADS=1');
     expect(compose).toContain('UV_THREADPOOL_SIZE=8');
-    expect(compose).toContain('POLARS_MAX_THREADS=4');
-    expect(compose).toContain('RAYON_NUM_THREADS=4');
     expect(compose).toContain('NODE_OPTIONS=--max-old-space-size=1536');
     expect(compose).toContain('NODE_OPTIONS=--max-old-space-size=1024');
-    expect(compose).toContain('NODE_OPTIONS=--max-old-space-size=3072');
     expect(compose).toContain("cpus: '2.0'");
     expect(compose).toContain('memory: 2G');
     expect(compose).toContain("cpus: '1.0'");
     expect(compose).toContain('memory: 1G');
-    expect(compose).toContain("cpus: '4.0'");
-    expect(compose).toContain('memory: 4G');
   });
 
   it('documents thread governance and QMT WS heartbeat interval in .env.example', () => {

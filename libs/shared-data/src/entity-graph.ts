@@ -1,7 +1,4 @@
 import {
-  BacktestRun,
-  BacktestSignalResult,
-  BacktestTradeResult,
   MarketMacroIndicator,
   CollectorSyncEvent,
   EtfMetadata,
@@ -51,9 +48,6 @@ export const MIST_ENTITIES = [
   StrategyAlertEvent,
   StrategyAlertDelivery,
   VirtualFillEventEntity,
-  BacktestRun,
-  BacktestSignalResult,
-  BacktestTradeResult,
   MarketMacroIndicator,
   CollectorSyncEvent,
   EtfMetadata,

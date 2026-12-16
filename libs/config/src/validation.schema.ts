@@ -203,17 +203,6 @@ export const mistEnvSchema = commonEnvSchema
     SIGNAL_RPC_HOST: Joi.string().hostname().default('signal'),
     SIGNAL_RPC_PORT: Joi.number().port().default(9010),
 
-    BACKTEST_RPC_HOST: Joi.string().hostname().default('127.0.0.1'),
-    BACKTEST_RPC_PORT: Joi.number().port().default(8005),
-    BACKTEST_HEALTH_URL: Joi.string()
-      .uri({ scheme: ['http', 'https'] })
-      .default('http://127.0.0.1:8004/health'),
-    BACKTEST_COMMAND_TIMEOUT_MS: Joi.number()
-      .integer()
-      .min(500)
-      .max(30_000)
-      .default(3_000),
-
     REALTIME_CANDLE_GRACE_MS: Joi.number()
       .integer()
       .min(REALTIME_CANDLE_GRACE_LIMITS.min)
@@ -288,7 +277,8 @@ export const mistEnvSchema = commonEnvSchema
       });
     }
     return value;
-  }, 'realtime candle queue limit relationship and production mock guard');
+  }, 'realtime candle queue limit relationship and production mock guard')
+  .unknown(true);
 
 /**
  * Signal app-specific environment variable validation.
@@ -386,101 +376,12 @@ export const notificationEnvSchema = commonEnvSchema.append({
   OO_ALERT_FEISHU_SECRET: Joi.string().allow('').default(''),
 });
 
-export const BACKTEST_EXECUTION_MODES = Object.freeze({
-  STANDARD: 'standard',
-  PORTFOLIO: 'portfolio',
-  UNLIMITED: 'unlimited',
-} as const);
-
-export type BacktestExecutionMode =
-  (typeof BACKTEST_EXECUTION_MODES)[keyof typeof BACKTEST_EXECUTION_MODES];
-
-export const BACKTEST_BAR_LIMITS = Object.freeze({
-  MIN: 10_000,
-  STANDARD_DEFAULT: 10_000_000,
-  STANDARD_MAX: 50_000_000,
-  PORTFOLIO_DEFAULT: 50_000_000,
-  PORTFOLIO_MAX: 200_000_000,
-  UNLIMITED_SENTINEL: 0,
-} as const);
-
-/**
- * Backtest owns the historical replay runtime and its internal TCP command
- * listener.  These limits are process admission/deadline controls, not
- * public request parameters.
- */
-export const backtestEnvSchema = commonEnvSchema
-  .append({
-    PORT: Joi.number().port().default(8004),
-    BACKTEST_RPC_PORT: Joi.number().port().default(8005),
-    BACKTEST_QUEUE_CAPACITY: Joi.number().integer().min(1).max(64).default(8),
-    BACKTEST_CONCURRENCY: Joi.number().integer().min(1).max(8).default(2),
-    BACKTEST_RUN_TIMEOUT_MS: Joi.number()
-      .integer()
-      .min(60_000)
-      .max(86_400_000)
-      .default(1_800_000),
-    BACKTEST_EXECUTION_MODE: Joi.string()
-      .valid(
-        BACKTEST_EXECUTION_MODES.STANDARD,
-        BACKTEST_EXECUTION_MODES.PORTFOLIO,
-        BACKTEST_EXECUTION_MODES.UNLIMITED,
-      )
-      .default(BACKTEST_EXECUTION_MODES.STANDARD),
-    BACKTEST_MAX_BARS_PER_RUN: Joi.when('BACKTEST_EXECUTION_MODE', {
-      switch: [
-        {
-          is: BACKTEST_EXECUTION_MODES.PORTFOLIO,
-          then: Joi.number()
-            .integer()
-            .min(BACKTEST_BAR_LIMITS.MIN)
-            .max(BACKTEST_BAR_LIMITS.PORTFOLIO_MAX)
-            .default(BACKTEST_BAR_LIMITS.PORTFOLIO_DEFAULT),
-        },
-        {
-          is: BACKTEST_EXECUTION_MODES.UNLIMITED,
-          then: Joi.alternatives()
-            .try(
-              Joi.number().valid(BACKTEST_BAR_LIMITS.UNLIMITED_SENTINEL),
-              Joi.number()
-                .integer()
-                .min(BACKTEST_BAR_LIMITS.MIN)
-                .max(BACKTEST_BAR_LIMITS.PORTFOLIO_MAX),
-            )
-            .default(BACKTEST_BAR_LIMITS.UNLIMITED_SENTINEL),
-        },
-      ],
-      otherwise: Joi.number()
-        .integer()
-        .min(BACKTEST_BAR_LIMITS.MIN)
-        .max(BACKTEST_BAR_LIMITS.STANDARD_MAX)
-        .default(BACKTEST_BAR_LIMITS.STANDARD_DEFAULT),
-    }),
-  })
-  .custom((value: Record<string, unknown>, helpers) => {
-    if (value.PORT === value.BACKTEST_RPC_PORT) {
-      return helpers.message({
-        custom: 'PORT and BACKTEST_RPC_PORT must be different',
-      });
-    }
-    if (
-      value.NODE_ENV === 'production' &&
-      value.BACKTEST_EXECUTION_MODE === BACKTEST_EXECUTION_MODES.UNLIMITED
-    ) {
-      return helpers.message({
-        custom:
-          'BACKTEST_EXECUTION_MODE=unlimited is forbidden when NODE_ENV=production',
-      });
-    }
-    return value;
-  }, 'backtest listener port relationship');
-
 export type RealtimeStrategyMode = RealtimeProductizationMode;
 
 /**
  * Mock mode reads the same env the schema validates; single source of truth.
  * MIST_MOCK_MODE=true starts the backend without MySQL and without the
- * business modules (chan/schedule/strategy/backtest/collector), keeping only
+ * business modules (chan/schedule/strategy/collector), keeping only
  * the realtime chain for local mock verification.
  */
 export function isMockMode(): boolean {

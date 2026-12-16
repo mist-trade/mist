@@ -32,7 +32,6 @@ const REPO_ROOT = path.join(__dirname, '../../..');
 
 const APP_SOURCE_ROOTS = [
   path.join(REPO_ROOT, 'apps/signal/src'),
-  path.join(REPO_ROOT, 'apps/backtest/src'),
   path.join(REPO_ROOT, 'apps/mist/src'),
 ];
 
@@ -68,13 +67,7 @@ const FORBIDDEN_SIGNAL_BYPASS_SYMBOLS = new Set([
 const FORBIDDEN_KIND_DISPATCH =
   /(plan|execution|run)\.kind\s*===\s*'(chan_bsp|rule_dsl)'/;
 
-/** 编译边界的 kind 快照枚举映射允许（backtest_runs.kind 落库语义），非求值分派。 */
-const ALLOWLIST_FILES = new Set<string>([
-  path.join(
-    REPO_ROOT,
-    'apps/mist/src/strategy/services/backtest-run-command.service.ts',
-  ),
-]);
+const ALLOWLIST_FILES = new Set<string>([]);
 
 function listTsFiles(root: string): string[] {
   const out: string[] = [];

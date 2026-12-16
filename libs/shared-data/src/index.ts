@@ -1,5 +1,4 @@
 export * from './entities';
-export type { BacktestNavPoint } from './entities/backtest-run.entity';
 export * from './enums/data-source.enum';
 export * from './enums/etf-asset-class.enum';
 export * from './data-source-families';
@@ -15,7 +14,5 @@ export * from './enums/strategy-signal-source.enum';
 export * from './enums/strategy-signal-kind.enum';
 export * from './enums/strategy-kind.enum';
 export * from './enums/strategy-status.enum';
-export * from './enums/backtest-run-status.enum';
-export * from './backtest-target-issue';
 export * from './utils/mysql-unique-conflict.util';
 export * from './security-classification.util';

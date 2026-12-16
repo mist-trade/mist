@@ -76,32 +76,6 @@ services:
       - ./logs:/app/logs
     restart: unless-stopped
 
-  backtest:
-    container_name: mist-backtest
-    image: ghcr.io/${REPO_OWNER:-mist-trade}/mist:${VERSION:-latest}
-    profiles: ["offline"]
-    command: ["node", "-r", "@opentelemetry/auto-instrumentations-node/register", "dist/apps/backtest/main.js"]
-    env_file:
-      - .env
-    environment:
-      - mysql_server_host=host.docker.internal
-      - POLARS_MAX_THREADS=4
-      - RAYON_NUM_THREADS=4
-      - UV_THREADPOOL_SIZE=8
-      - NODE_OPTIONS=--max-old-space-size=3072
-    deploy:
-      resources:
-        limits:
-          cpus: '4.0'
-          memory: 4G
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    networks:
-      - mist-network
-    volumes:
-      - ./logs:/app/logs
-    restart: "no"
-
 networks:
   mist-network:
     driver: bridge

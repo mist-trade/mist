@@ -1,6 +1,4 @@
 import { getMetadataArgsStorage } from 'typeorm';
-import { BacktestRun } from './backtest-run.entity';
-import { BacktestSignalResult } from './backtest-signal-result.entity';
 import { KExtensionEf } from './k-extension-ef.entity';
 import { KExtensionQmt } from './k-extension-qmt.entity';
 import { KExtensionTdx } from './k-extension-tdx.entity';
@@ -27,8 +25,6 @@ const creationTargets = [
   StrategyVersion,
   StrategySignal,
   StrategyAlertEvent,
-  BacktestRun,
-  BacktestSignalResult,
 ];
 
 const mutableTargets = [
@@ -42,14 +38,9 @@ const mutableTargets = [
   KExtensionQmt,
   StrategyDefinition,
   StrategyAlertEvent,
-  BacktestRun,
 ];
 
-const appendOnlyTargets = [
-  StrategyVersion,
-  StrategySignal,
-  BacktestSignalResult,
-];
+const appendOnlyTargets = [StrategyVersion, StrategySignal];
 
 describe('audit timestamp entity metadata', () => {
   const storage = getMetadataArgsStorage();

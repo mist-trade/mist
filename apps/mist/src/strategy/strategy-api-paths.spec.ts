@@ -1,7 +1,6 @@
 import { RequestMethod } from '@nestjs/common';
 import { METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
 import { StrategyAlertEventController } from './controllers/strategy-alert-event.controller';
-import { StrategyBacktestController } from './controllers/strategy-backtest.controller';
 import { StrategySignalController } from './controllers/strategy-signal.controller';
 import { StrategyController } from './controllers/strategy.controller';
 
@@ -76,23 +75,14 @@ describe('Strategy API path registry', () => {
     expectRoute(routes, RequestMethod.GET, '/v1/strategies/:id/versions');
   });
 
-  it('registers reserved signal, alert, and backtest routes', () => {
+  it('registers reserved signal and alert routes', () => {
     const routes = [
       ...getRoutes(StrategySignalController),
       ...getRoutes(StrategyAlertEventController),
-      ...getRoutes(StrategyBacktestController),
     ];
 
     expectRoute(routes, RequestMethod.GET, '/v1/strategy-signals');
     expectRoute(routes, RequestMethod.GET, '/v1/strategy-alert-events');
-    expectRoute(routes, RequestMethod.POST, '/v1/strategy-backtests');
-    expectRoute(routes, RequestMethod.GET, '/v1/strategy-backtests');
-    expectRoute(routes, RequestMethod.GET, '/v1/strategy-backtests/:runId');
-    expectRoute(
-      routes,
-      RequestMethod.GET,
-      '/v1/strategy-backtests/:runId/signals',
-    );
   });
 
   it('keeps gateway and feature-local version prefixes out of controller routes', () => {
@@ -100,7 +90,6 @@ describe('Strategy API path registry', () => {
       ...getRoutes(StrategyController),
       ...getRoutes(StrategySignalController),
       ...getRoutes(StrategyAlertEventController),
-      ...getRoutes(StrategyBacktestController),
     ];
 
     expect(routes.map((route) => route.path)).not.toEqual(
@@ -117,7 +106,6 @@ describe('Strategy API path registry', () => {
       ...getRoutes(StrategyController),
       ...getRoutes(StrategySignalController),
       ...getRoutes(StrategyAlertEventController),
-      ...getRoutes(StrategyBacktestController),
     ];
 
     expect(routes.map((route) => route.path)).not.toContain(

@@ -1,6 +1,4 @@
 import { getMetadataArgsStorage } from 'typeorm';
-import { BacktestRun } from './backtest-run.entity';
-import { BacktestSignalResult } from './backtest-signal-result.entity';
 import { StrategyAlertEvent } from './strategy-alert-event.entity';
 import { StrategyDefinition } from './strategy-definition.entity';
 import { StrategySignal } from './strategy-signal.entity';
@@ -14,9 +12,6 @@ describe('strategy integrity entity metadata', () => {
     [StrategySignal, 'strategyVersion', 'strategy_version_id'],
     [StrategySignal, 'security', 'security_id'],
     [StrategyAlertEvent, 'strategySignal', 'strategy_signal_id'],
-    [BacktestRun, 'strategyDefinition', 'strategy_definition_id'],
-    [BacktestRun, 'strategyVersion', 'strategy_version_id'],
-    [BacktestSignalResult, 'backtestRun', 'backtest_run_id'],
   ])(
     '%s.%s reuses the existing physical join column',
     (target, propertyName, joinColumnName) => {
@@ -62,8 +57,6 @@ describe('strategy integrity entity metadata', () => {
   it.each([
     [StrategySignal, 'contextSnapshot'],
     [StrategySignal, 'ruleSnapshot'],
-    [BacktestSignalResult, 'contextSnapshot'],
-    [BacktestSignalResult, 'ruleSnapshot'],
   ])('%s.%s is non-null metadata', (target, propertyName) => {
     const column = storage.columns.find(
       (candidate) =>
@@ -71,54 +64,6 @@ describe('strategy integrity entity metadata', () => {
     );
 
     expect(column).toBeDefined();
-    expect(column?.options.nullable).not.toBe(true);
-  });
-
-  it('mirrors the run-owned identity columns on backtest results', () => {
-    const resultColumns = storage.columns
-      .filter((column) => column.target === BacktestSignalResult)
-      .map((column) => column.propertyName);
-
-    // Migration 027 restores run-owned identity so a result row can be traced
-    // to its definition/version/period/source without joining backtest_runs.
-    expect(resultColumns).toEqual(
-      expect.arrayContaining([
-        'securityId',
-        'strategyDefinitionId',
-        'strategyVersionId',
-        'period',
-        'source',
-      ]),
-    );
-    expect(
-      storage.indices.find(
-        (index) =>
-          index.target === BacktestSignalResult &&
-          index.name === 'uq_backtest_signal_results_run_security_time',
-      ),
-    ).toBeUndefined();
-    expect(
-      storage.indices.find(
-        (index) =>
-          index.target === BacktestSignalResult &&
-          index.name === 'idx_backtest_signal_results_run_time_id',
-      ),
-    ).toEqual(
-      expect.objectContaining({
-        columns: ['backtestRunId', 'signalTime', 'id'],
-        unique: false,
-      }),
-    );
-  });
-
-  it('requires non-null target issue metadata on every backtest run', () => {
-    const column = storage.columns.find(
-      (candidate) =>
-        candidate.target === BacktestRun &&
-        candidate.propertyName === 'targetIssues',
-    );
-    expect(column).toBeDefined();
-    expect(column?.options.name).toBe('target_issues');
     expect(column?.options.nullable).not.toBe(true);
   });
 
