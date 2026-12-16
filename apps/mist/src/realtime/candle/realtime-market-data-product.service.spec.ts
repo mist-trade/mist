@@ -1,6 +1,7 @@
 import { ConfigService } from '@nestjs/config';
 import { DataSource } from '@app/shared-data';
 import { Clock } from '../clock.service';
+import * as tracer from '../observability/tracer';
 import { OpenCandleAggregator } from './open-candle-aggregator';
 import { RealtimeMarketDataProductService } from './realtime-market-data-product.service';
 import type { CanonicalRealtimeSnapshot } from '../realtime.types';
@@ -1230,5 +1231,201 @@ describe('RealtimeMarketDataProductService', () => {
 
       expect(applySpy).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe('candle.due.finalize span verdict attribution', () => {
+  const bucketStartMs = Date.parse('2026-07-28T01:30:00.000Z');
+  const member = `1:tdx:${bucketStartMs}`;
+
+  interface RecordedSpan {
+    readonly setAttribute: jest.Mock;
+    readonly addEvent: jest.Mock;
+    readonly setStatus: jest.Mock;
+    readonly end: jest.Mock;
+  }
+
+  let spans: RecordedSpan[];
+
+  beforeEach(() => {
+    spans = [];
+    jest.spyOn(tracer, 'withCandleSpan').mockImplementation(((
+      _name: string,
+      fn: (span: RecordedSpan) => unknown,
+    ) => {
+      const span: RecordedSpan = {
+        setAttribute: jest.fn(),
+        addEvent: jest.fn(),
+        setStatus: jest.fn(),
+        end: jest.fn(),
+      };
+      spans.push(span);
+      try {
+        return fn(span);
+      } finally {
+        span.end();
+      }
+    }) as never);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  function runProcessDueMember(params: {
+    readonly redis: ReturnType<typeof makeRedisHarness>;
+    readonly aggregator: OpenCandleAggregator;
+    readonly seal: jest.Mock;
+    readonly discardDue?: jest.Mock;
+    readonly handoff?: any;
+    readonly now: number;
+  }): Promise<void> {
+    const service = new RealtimeMarketDataProductService(
+      makeConfig('shadow'),
+      { now: () => params.now } as any,
+      params.redis.redis,
+      params.aggregator,
+      {
+        seal: params.seal,
+        discardDue: params.discardDue ?? jest.fn().mockResolvedValue(true),
+      } as any,
+      emptyAllowlist,
+      params.handoff,
+    );
+    return (
+      service as unknown as {
+        processDueMember: (
+          client: unknown,
+          tradingDay: string,
+          member: string,
+          decoded: {
+            securityId: number;
+            source: 'tdx';
+            bucketStartMs: number;
+          },
+          now: number,
+        ) => Promise<void>;
+      }
+    ).processDueMember.call(
+      service,
+      params.redis.client,
+      '20260728',
+      member,
+      { securityId: 1, source: 'tdx', bucketStartMs },
+      params.now,
+    );
+  }
+
+  function verdictOf(span: RecordedSpan): unknown {
+    return span.setAttribute.mock.calls.find(([key]) => key === 'verdict')?.[1];
+  }
+
+  it('sets verdict=already_sealed when the bucket is already in closedK', async () => {
+    const redis = makeRedisHarness();
+    (redis.client as any).hexists = jest.fn().mockResolvedValue(1);
+
+    await runProcessDueMember({
+      redis,
+      aggregator: new OpenCandleAggregator(),
+      seal: jest.fn(),
+      now: bucketStartMs + 65_000,
+    });
+
+    expect(spans).toHaveLength(1);
+    expect(verdictOf(spans[0])).toBe('already_sealed');
+  });
+
+  it('sets verdict=hard_horizon when the due is past the finalization horizon', async () => {
+    const redis = makeRedisHarness();
+
+    await runProcessDueMember({
+      redis,
+      aggregator: new OpenCandleAggregator(),
+      seal: jest.fn(),
+      now: bucketStartMs + 130_000,
+    });
+
+    expect(spans).toHaveLength(1);
+    expect(verdictOf(spans[0])).toBe('hard_horizon');
+  });
+
+  it('sets verdict=sealed when a valid candle commits', async () => {
+    const redis = makeRedisHarness();
+    const aggregator = new OpenCandleAggregator();
+    aggregator.applySnapshot(
+      makeSnapshot({ eventTime: sh(9, 30), cumulativeVolume: '100' }),
+    );
+    const handoff = { publish: jest.fn().mockResolvedValue(undefined) } as any;
+
+    await runProcessDueMember({
+      redis,
+      aggregator,
+      seal: jest.fn().mockResolvedValue(true),
+      handoff,
+      now: bucketStartMs + 65_000,
+    });
+
+    expect(spans).toHaveLength(1);
+    expect(verdictOf(spans[0])).toBe('sealed');
+  });
+
+  it('sets verdict=discarded when a frozen candle is invalid', async () => {
+    const redis = makeRedisHarness();
+    const aggregator = new OpenCandleAggregator();
+    aggregator.applySnapshot(
+      makeSnapshot({ eventTime: sh(9, 30), cumulativeVolume: '100' }),
+    );
+    aggregator.markInvalid(1, 'tdx', 'invalid_price', bucketStartMs);
+    const handoff = { publish: jest.fn().mockResolvedValue(undefined) } as any;
+
+    await runProcessDueMember({
+      redis,
+      aggregator,
+      seal: jest.fn().mockResolvedValue(true),
+      handoff,
+      now: bucketStartMs + 65_000,
+    });
+
+    expect(spans).toHaveLength(1);
+    expect(verdictOf(spans[0])).toBe('discarded');
+    expect(spans[0].setAttribute).toHaveBeenCalledWith(
+      'discardReason',
+      'invalid_price',
+    );
+  });
+
+  it('sets verdict=discarded when no local candidate exists', async () => {
+    const redis = makeRedisHarness();
+
+    await runProcessDueMember({
+      redis,
+      aggregator: new OpenCandleAggregator(),
+      seal: jest.fn(),
+      now: bucketStartMs + 65_000,
+    });
+
+    expect(spans).toHaveLength(1);
+    expect(verdictOf(spans[0])).toBe('discarded');
+  });
+
+  it('sets verdict=seal_failed when the finalizer does not commit the frozen candle', async () => {
+    const redis = makeRedisHarness();
+    const aggregator = new OpenCandleAggregator();
+    aggregator.applySnapshot(
+      makeSnapshot({ eventTime: sh(9, 30), cumulativeVolume: '100' }),
+    );
+
+    await runProcessDueMember({
+      redis,
+      aggregator,
+      seal: jest.fn().mockResolvedValue(false),
+      now: bucketStartMs + 65_000,
+    });
+
+    expect(spans).toHaveLength(1);
+    expect(verdictOf(spans[0])).toBe('seal_failed');
+    expect(spans[0].addEvent).toHaveBeenCalledWith('seal_failed');
+    // Failed commit keeps the frozen candidate for the next due retry.
+    expect(aggregator.peekCandidate(1, 'tdx', bucketStartMs)).not.toBeNull();
   });
 });

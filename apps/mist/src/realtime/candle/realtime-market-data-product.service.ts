@@ -975,6 +975,16 @@ export class RealtimeMarketDataProductService
                   sealed.bucketStartMs,
                 ),
           );
+        } else {
+          // Redis MULTI/EXEC did not commit (e.g. OOM); the frozen candidate is
+          // intentionally retained for a later due retry. Surface this exit
+          // branch on the span so sealed!=verdict is queryable in OO.
+          span.addEvent('seal_failed');
+          span.setAttribute('verdict', 'seal_failed');
+          span.setStatus({
+            code: SpanStatusCode.ERROR,
+            message: 'seal_failed',
+          });
         }
         return;
       }
