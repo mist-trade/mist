@@ -66,4 +66,35 @@ describe('collector orphan guard', () => {
       );
     }
   });
+
+  it('keeps retired push-based reconciliation endpoints and helpers absent from source', () => {
+    const collectorRoot = join(process.cwd(), 'apps/mist/src/collector');
+    const retiredFiles = [
+      'dto/reconciliation.dto.ts',
+      'helpers/kline-verification.validator.ts',
+      'helpers/kline-verification.validator.spec.ts',
+    ];
+
+    for (const file of retiredFiles) {
+      expect(existsSync(join(collectorRoot, file))).toBe(false);
+    }
+
+    const retiredSymbols = [
+      'Push' + 'BarsDto',
+      'KlineVerification' + 'Validator',
+      'normalizePushBar' + 'Quantities',
+      'sync-' + 'manifest',
+      'push-' + 'bars',
+    ];
+
+    const activeSources = sourceFiles(join(process.cwd(), 'apps'))
+      .filter((path) => !path.endsWith('collector-orphan.guard.spec.ts'))
+      .map((path) => readFileSync(path, 'utf8'));
+
+    for (const symbol of retiredSymbols) {
+      expect(activeSources.some((source) => source.includes(symbol))).toBe(
+        false,
+      );
+    }
+  });
 });

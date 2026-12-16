@@ -1,28 +1,20 @@
 import {
   Controller,
-  Get,
   Post,
   Body,
-  Query,
   HttpCode,
   HttpStatus,
   BadRequestException,
   Logger,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiQuery } from '@nestjs/swagger';
+import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { CollectDto } from './dto/collect.dto';
-import { PushBarsDto } from './dto/reconciliation.dto';
 import { CollectionStrategyRegistry } from './strategies/collection-strategy.registry';
 import { SecurityService } from '../security/security.service';
 import { TimezoneService } from '@app/timezone';
 import { Period } from '@app/shared-data';
 import { SyncCheckpointManager } from './helpers/sync-checkpoint.manager';
-import {
-  CORE_EXPECTED_FIVE_MIN_BARS,
-  ReconciliationCollectorService,
-  SyncManifestResponse,
-  PushBarsResult,
-} from './reconciliation-collector.service';
+import { CORE_EXPECTED_FIVE_MIN_BARS } from './reconciliation-collector.service';
 import {
   PostMarketReconcileReport,
   PostMarketReconcileService,
@@ -37,28 +29,9 @@ export class CollectorController {
     private readonly securityService: SecurityService,
     private readonly registry: CollectionStrategyRegistry,
     private readonly timezoneService: TimezoneService,
-    private readonly reconciliationService: ReconciliationCollectorService,
     private readonly checkpointManager: SyncCheckpointManager,
     private readonly postMarketReconcileService: PostMarketReconcileService,
   ) {}
-
-  @Get('sync-manifest')
-  @ApiOperation({ summary: '获取边缘数据源 K 线增量自愈补全清单' })
-  @ApiQuery({ name: 'source', enum: ['tdx', 'qmt'], required: true })
-  async getSyncManifest(
-    @Query('source') source: string,
-  ): Promise<SyncManifestResponse> {
-    return this.reconciliationService.generateManifest(source);
-  }
-
-  @Post('push-bars')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({
-    summary: '接收边缘端推送的 K 线进行4级全景校验、入库与推进水位',
-  })
-  async pushBars(@Body() dto: PushBarsDto): Promise<PushBarsResult> {
-    return this.reconciliationService.pushBars(dto);
-  }
 
   @Post('post-market-reconcile')
   @HttpCode(HttpStatus.OK)

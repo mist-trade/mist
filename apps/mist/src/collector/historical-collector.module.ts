@@ -17,7 +17,6 @@ import {
   Security,
   SecuritySourceConfig,
   RealtimeSubscriptionAssignment,
-  CollectorSyncEvent,
 } from '@app/shared-data';
 import { CollectorService } from './collector.service';
 import { CollectorController } from './collector.controller';
@@ -32,7 +31,6 @@ import { UtilsModule } from '@app/utils';
 import { SecurityModule } from '../security/security.module';
 import { TimezoneModule } from '@app/timezone';
 import { SyncCheckpointManager } from './helpers/sync-checkpoint.manager';
-import { KlineVerificationValidator } from './helpers/kline-verification.validator';
 import { ReconciliationCollectorService } from './reconciliation-collector.service';
 import { PostMarketReconcileService } from './post-market-reconcile.service';
 import {
@@ -65,7 +63,6 @@ export const COLLECTION_STRATEGIES_PROVIDER: Provider = {
       Security,
       SecuritySourceConfig,
       RealtimeSubscriptionAssignment,
-      CollectorSyncEvent,
     ]),
     SourcesModule,
     UtilsModule,
@@ -86,7 +83,6 @@ export const COLLECTION_STRATEGIES_PROVIDER: Provider = {
       provide: SyncCheckpointManager,
       useFactory: () => new SyncCheckpointManager(),
     },
-    KlineVerificationValidator,
     ReconciliationCollectorService,
     PostMarketReconcileService,
   ],
@@ -99,7 +95,6 @@ export const COLLECTION_STRATEGIES_PROVIDER: Provider = {
     QmtSource,
     CollectionStrategyRegistry,
     SyncCheckpointManager,
-    KlineVerificationValidator,
     ReconciliationCollectorService,
     PostMarketReconcileService,
   ],

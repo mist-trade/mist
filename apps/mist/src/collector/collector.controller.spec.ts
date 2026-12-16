@@ -21,12 +21,6 @@ describe('CollectorController collect endpoint (historical only)', () => {
       parseDateString: jest.fn().mockReturnValue(new Date('2026-01-01')),
       formatTradingDay: jest.fn().mockReturnValue('2026-01-02'),
     };
-    const reconciliationService = {
-      generateManifest: jest
-        .fn()
-        .mockResolvedValue({ source: 'tdx', items: [] }),
-      pushBars: jest.fn().mockResolvedValue({ success: true, barsSaved: 10 }),
-    };
     const checkpointManager = {
       updateCheckpoint: jest.fn(),
       getCheckpoint: jest.fn(),
@@ -47,7 +41,6 @@ describe('CollectorController collect endpoint (historical only)', () => {
       securityService as any,
       registry as any,
       timezoneService as any,
-      reconciliationService as any,
       checkpointManager as any,
       postMarketReconcileService as any,
     );
@@ -58,7 +51,6 @@ describe('CollectorController collect endpoint (historical only)', () => {
       securityService,
       registry,
       strategy,
-      reconciliationService,
       checkpointManager,
       postMarketReconcileService,
       timezoneService,
@@ -102,26 +94,6 @@ describe('CollectorController collect endpoint (historical only)', () => {
         endDate: '2026-01-02',
       }),
     ).rejects.toThrow(BadRequestException);
-  });
-
-  it('delegates getSyncManifest to reconciliationService', async () => {
-    const { controller, reconciliationService } = createHarness();
-    const manifest = await controller.getSyncManifest('tdx');
-    expect(reconciliationService.generateManifest).toHaveBeenCalledWith('tdx');
-    expect(manifest).toEqual({ source: 'tdx', items: [] });
-  });
-
-  it('delegates pushBars to reconciliationService', async () => {
-    const { controller, reconciliationService } = createHarness();
-    const dto = {
-      source: 'tdx' as const,
-      symbol: '600000',
-      period: '1d',
-      bars: [],
-    };
-    const result = await controller.pushBars(dto);
-    expect(reconciliationService.pushBars).toHaveBeenCalledWith(dto);
-    expect(result).toEqual({ success: true, barsSaved: 10 });
   });
 
   it('delegates triggerPostMarketReconcile to postMarketReconcileService', async () => {
