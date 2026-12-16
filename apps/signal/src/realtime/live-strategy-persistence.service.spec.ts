@@ -318,6 +318,87 @@ describe('LiveStrategyPersistenceService', () => {
         [201, 202],
       );
     });
+
+    it('N-06: aggregates intraday multi-ETF rebalance via V2 publishGroup(descriptor, ids) while keeping legacy signals in their own V2 group', async () => {
+      const publishGroup = jest.fn().mockResolvedValue(undefined);
+      const service = new LiveStrategyPersistenceService(
+        { transaction: jest.fn() } as never,
+        { publishGroup } as never,
+      );
+
+      const signalTime = new Date('2026-12-16T02:05:00.000Z');
+      const sellEtf = {
+        ...candidate(),
+        definitionId: 26,
+        versionId: 2,
+        securityId: 502,
+        period: 5,
+        signalKind: 'exit' as const,
+        signalTime,
+        signalType: 'PORTFOLIO_SELL_INTENT',
+        contextSnapshot: {
+          [PORTFOLIO_ALERT_CONTEXT_KEY]: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+            securityCode: '518880.SH',
+            period: 5,
+            tickKind: 'BAR_CLOSE_5M',
+            effectiveTime: signalTime.toISOString(),
+            tradingDay: '2026-12-16',
+            strategyId: 'etf-rot',
+            portfolioId: 'etf-core',
+            intent: { side: 'SELL', targetWeight: 0, referencePrice: 6.1 },
+          },
+        },
+      };
+      const buyEtf = {
+        ...candidate(),
+        definitionId: 26,
+        versionId: 2,
+        securityId: 401,
+        period: 5,
+        signalKind: 'entry' as const,
+        signalTime,
+        signalType: 'PORTFOLIO_BUY_INTENT',
+        contextSnapshot: {
+          [PORTFOLIO_ALERT_CONTEXT_KEY]: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+            securityCode: '510300.SH',
+            period: 5,
+            tickKind: 'BAR_CLOSE_5M',
+            effectiveTime: signalTime.toISOString(),
+            tradingDay: '2026-12-16',
+            strategyId: 'etf-rot',
+            portfolioId: 'etf-core',
+            intent: { side: 'BUY', targetWeight: 0.9, referencePrice: 4.25 },
+          },
+        },
+      };
+      const legacy = candidateAt('2026-12-16T02:05:00.000Z', 9);
+
+      await service.publishGroupedDeliveries([
+        { candidate: sellEtf, outcome: 'created', alertEventId: 301 },
+        { candidate: buyEtf, outcome: 'created', alertEventId: 302 },
+        { candidate: legacy, outcome: 'created', alertEventId: 303 },
+      ]);
+
+      expect(publishGroup).toHaveBeenCalledTimes(2);
+      expect(publishGroup).toHaveBeenNthCalledWith(
+        1,
+        {
+          securityId: 401,
+          effectiveTime: '2026-12-16T02:05:00.000Z',
+          tradingDay: '2026-12-16',
+        },
+        [301, 302],
+      );
+      expect(publishGroup).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ securityId: 9 }),
+        [303],
+      );
+    });
   });
 
   describe('persistBatch', () => {

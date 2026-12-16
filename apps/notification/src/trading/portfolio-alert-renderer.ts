@@ -42,7 +42,12 @@ export const PORTFOLIO_LABEL_AUCTION_PREVIEW =
   '【次日 09:25 集合竞价执行指令】';
 export const PORTFOLIO_LABEL_OVERNIGHT_FILL_RECEIPT =
   '【虚拟记账回执·隔夜竞价结算】';
+export const PORTFOLIO_LABEL_REBALANCE_BATCH = '【组合调仓执行指令】';
+export const PORTFOLIO_LABEL_REBALANCE_FILL_BATCH = '【组合批量虚拟成交】';
+export const PORTFOLIO_LABEL_INTRADAY_RISK_RETREAT = '【盘中紧急风控撤退】';
+export const PORTFOLIO_TIMEZONE_LABEL = 'Asia/Shanghai';
 export const AUCTION_ORDER_HINT = '先卖防御释放资金 → 再买目标标的';
+export const REBALANCE_ORDER_HINT = '先卖释放资金 → 再买目标标的';
 export const BROAD_INDEX_AUCTION_NOTE =
   '大盘进攻信号（000001.SH），供实盘自选宽基 ETF 按预计资金比例集合竞价下单';
 export const OVERNIGHT_RECEIPT_NO_CHASE_NOTE =
@@ -90,9 +95,21 @@ const DEFERRED_FILL_BARK_TAG = '[顺延]';
 const URGENT_RISK_FEISHU_TAG = '紧急风控减仓';
 const AUCTION_SELL_STEP_TITLE = '一、先卖防御释放资金：';
 const AUCTION_BUY_STEP_TITLE = '二、再买目标标的：';
+const REBALANCE_SELL_STEP_TITLE = '一、先卖释放资金：';
+const REBALANCE_BUY_STEP_TITLE = '二、再买目标标的：';
 const AUCTION_NO_FILL_NOTE =
   '本预推仅服务次日 09:25 前集合竞价，未计入当日成交';
 const BARK_BROAD_INDEX_SHORT_NOTE = '大盘进攻信号→自选宽基ETF';
+const ETF_SH_CODE_PATTERN = /^(50|51|52|56|58)\d{4}\.SH$/i;
+const ETF_SZ_CODE_PATTERN = /^(15|16)\d{4}\.SZ$/i;
+
+/**
+ * 判断标的代码是否为 A 股场内 ETF/LOF（最小报价单位 0.001 元，价格强制保留 3 位小数）。
+ */
+export function isEtfSecurityCode(securityCode: string): boolean {
+  const code = securityCode.trim();
+  return ETF_SH_CODE_PATTERN.test(code) || ETF_SZ_CODE_PATTERN.test(code);
+}
 
 export interface PortfolioAlertRenderItem {
   readonly payload: PortfolioAlertPayloadV1;
@@ -126,21 +143,17 @@ export function portfolioEventLabelFor(
 export function renderPortfolioFeishuMessage(
   items: readonly PortfolioAlertRenderItem[],
 ): RenderedPortfolioFeishuMessage {
-  if (
-    items.length > 0 &&
-    items.every((item) => isOvernightAuctionIntentPayload(item.payload))
-  ) {
-    return renderOvernightAuctionFeishuMessage(items);
-  }
-
-  const isRiskPriority = items.some((item) =>
-    isPortfolioRiskPriorityPayload(item.payload),
-  );
   const isOvernightSettlementReceipt =
     items.length > 0 &&
     items.every((item) =>
       isOvernightAuctionSettlementFillPayload(item.payload),
     );
+  const scene = resolveMultiSecurityScene(items, isOvernightSettlementReceipt);
+  if (scene !== null) return renderMultiSecurityMessage(items, scene, 'feishu');
+
+  const isRiskPriority = items.some((item) =>
+    isPortfolioRiskPriorityPayload(item.payload),
+  );
 
   const lead = selectLeadItem(items);
   const group = isRiskPriority
@@ -184,12 +197,8 @@ export function renderPortfolioFeishuMessage(
 export function renderPortfolioBarkMessage(
   items: readonly PortfolioAlertRenderItem[],
 ): RenderedPortfolioBarkMessage {
-  if (
-    items.length > 0 &&
-    items.every((item) => isOvernightAuctionIntentPayload(item.payload))
-  ) {
-    return renderOvernightAuctionBarkMessage(items);
-  }
+  const scene = resolveMultiSecurityScene(items, false);
+  if (scene !== null) return renderMultiSecurityMessage(items, scene, 'bark');
 
   const lead = selectLeadItem(items);
   const isRiskPriority = items.some((item) =>
@@ -272,7 +281,9 @@ function renderFeishuItemLines(
     }
     const detailParts = [`出场类型 ${risk.exitKind}`, `原因 ${risk.reason}`];
     if (risk.triggerPrice !== undefined && risk.triggerPrice > 0) {
-      detailParts.push(`触发价 ${formatPriceYuan(risk.triggerPrice)}`);
+      detailParts.push(
+        `触发价 ${formatPriceYuan(risk.triggerPrice, payload.securityCode)}`,
+      );
     }
     if (risk.lockoutReason) {
       detailParts.push(`冷却锁 ${risk.lockoutReason}`);
@@ -292,7 +303,10 @@ function renderFeishuItemLines(
       fill.side === PORTFOLIO_ALERT_SIDE_BUY
         ? DIRECTION_BUY_TEXT
         : DIRECTION_SELL_TEXT;
-    const priceText = formatLiPriceYuan(BigInt(fill.priceLi));
+    const priceText = formatLiPriceYuan(
+      BigInt(fill.priceLi),
+      payload.securityCode,
+    );
     const qtyText = fill.quantity.toLocaleString(LOCALE_EN_US);
     const deferredTag = fill.deferred ? DEFERRED_FILL_FEISHU_TAG : '';
     const head = `✔ ${label} ${direction} ${qtyText}股 @ ${priceText}${deferredTag}${PIPE_SEP}策略 ${strategyLabel}`;
@@ -317,7 +331,9 @@ function renderFeishuItemLines(
   const head = `▶ ${label} ${direction}${PIPE_SEP}策略 ${strategyLabel}${PIPE_SEP}周期 ${periodLabel}`;
   const detailParts: string[] = [];
   if (intent.referencePrice !== undefined && intent.referencePrice > 0) {
-    detailParts.push(`参考价 ${formatPriceYuan(intent.referencePrice)}`);
+    detailParts.push(
+      `参考价 ${formatPriceYuan(intent.referencePrice, payload.securityCode)}`,
+    );
   }
   if (intent.targetWeight !== undefined) {
     detailParts.push(
@@ -351,7 +367,7 @@ function renderBarkItemLine(item: PortfolioAlertRenderItem): string {
       `${DIRECTION_SELL_TEXT} ${risk.exitKind}`,
       risk.reason,
       ...(risk.triggerPrice !== undefined && risk.triggerPrice > 0
-        ? [`@${formatPriceYuan(risk.triggerPrice)}`]
+        ? [`@${formatPriceYuan(risk.triggerPrice, payload.securityCode)}`]
         : []),
       ...(risk.lockoutReason ? [`锁:${risk.lockoutReason}`] : []),
     ];
@@ -368,7 +384,7 @@ function renderBarkItemLine(item: PortfolioAlertRenderItem): string {
         ? DIRECTION_BUY_TEXT
         : DIRECTION_SELL_TEXT;
     const parts = [
-      `${direction}成交 ${fill.quantity}股 @${formatLiPriceYuan(BigInt(fill.priceLi))}`,
+      `${direction}成交 ${fill.quantity}股 @${formatLiPriceYuan(BigInt(fill.priceLi), payload.securityCode)}`,
       `净额¥${formatYuan(BigInt(fill.netAmountLi))}`,
       `费¥${formatYuan(BigInt(fill.feesLi))}`,
       ...(fill.deferred ? [DEFERRED_FILL_BARK_TAG] : []),
@@ -383,7 +399,9 @@ function renderBarkItemLine(item: PortfolioAlertRenderItem): string {
       : DIRECTION_SELL_TEXT;
   const parts = [`${direction}意图`];
   if (intent.referencePrice !== undefined && intent.referencePrice > 0) {
-    parts.push(`@${formatPriceYuan(intent.referencePrice)}`);
+    parts.push(
+      `@${formatPriceYuan(intent.referencePrice, payload.securityCode)}`,
+    );
   }
   if (intent.targetWeight !== undefined) {
     parts.push(`仓位${Math.round(intent.targetWeight * 100)}%`);
@@ -431,9 +449,204 @@ function formatPortfolioTimeLabel(payload: PortfolioAlertPayloadV1): string {
     payload.period === PERIOD_MINUTES['1d'] &&
     payload.tickKind === MARKET_CLOSE_TICK_KIND
   ) {
-    return `${payload.tradingDay}${DAILY_CLOSE_SUFFIX}`;
+    return `${payload.tradingDay}${DAILY_CLOSE_SUFFIX} ${PORTFOLIO_TIMEZONE_LABEL}`;
   }
-  return formatShanghaiDateTimeString(new Date(payload.effectiveTime));
+  return `${formatShanghaiDateTimeString(new Date(payload.effectiveTime))} (${PORTFOLIO_TIMEZONE_LABEL})`;
+}
+
+function countDistinctSecurities(
+  items: readonly PortfolioAlertRenderItem[],
+): number {
+  return new Set(items.map((item) => item.payload.securityCode)).size;
+}
+
+type MultiSecurityScene = 'overnight_auction' | 'risk_retreat' | 'rebalance';
+
+function resolveMultiSecurityScene(
+  items: readonly PortfolioAlertRenderItem[],
+  isOvernightSettlementReceipt: boolean,
+): MultiSecurityScene | null {
+  if (
+    items.length > 0 &&
+    items.every((i) => isOvernightAuctionIntentPayload(i.payload))
+  ) {
+    return 'overnight_auction';
+  }
+  if (countDistinctSecurities(items) <= 1) return null;
+  if (items.every((i) => isPortfolioRiskPriorityPayload(i.payload)))
+    return 'risk_retreat';
+  return isOvernightSettlementReceipt ? null : 'rebalance';
+}
+
+function partitionSellThenBuy(items: readonly PortfolioAlertRenderItem[]) {
+  const sells: PortfolioAlertRenderItem[] = [];
+  const buys: PortfolioAlertRenderItem[] = [];
+  for (const item of items) {
+    const p = item.payload;
+    const isSell =
+      p.eventCategory === PORTFOLIO_ALERT_CATEGORY_RISK_EXIT ||
+      p.eventCategory === PORTFOLIO_ALERT_CATEGORY_SELL_INTENT ||
+      p.eventCategory === PORTFOLIO_ALERT_CATEGORY_SELL_FILL ||
+      p.intent?.side === PORTFOLIO_ALERT_SIDE_SELL ||
+      p.fill?.side === PORTFOLIO_ALERT_SIDE_SELL;
+    (isSell ? sells : buys).push(item);
+  }
+  const cmp = (a: PortfolioAlertRenderItem, b: PortfolioAlertRenderItem) =>
+    CATEGORY_TITLE_PRIORITY[b.payload.eventCategory] -
+      CATEGORY_TITLE_PRIORITY[a.payload.eventCategory] ||
+    a.payload.securityCode.localeCompare(b.payload.securityCode);
+  return { sells: sells.sort(cmp), buys: buys.sort(cmp) };
+}
+
+function renderMultiSecurityFeishuLine(
+  item: PortfolioAlertRenderItem,
+  scene: MultiSecurityScene,
+): string {
+  const { payload } = item;
+  const nameSeg = item.securityName ? ` ${item.securityName}` : '';
+  if (payload.fill) {
+    const f = payload.fill;
+    const dir =
+      f.side === PORTFOLIO_ALERT_SIDE_BUY
+        ? DIRECTION_BUY_TEXT
+        : DIRECTION_SELL_TEXT;
+    const price = formatLiPriceYuan(BigInt(f.priceLi), payload.securityCode);
+    return [
+      `• ${dir} ${payload.securityCode}${nameSeg}`,
+      `成交 ${f.quantity.toLocaleString(LOCALE_EN_US)}股 @ ${price}`,
+      `净额 ¥${formatYuan(BigInt(f.netAmountLi))}`,
+      ...(f.originReason ? [`来源 ${f.originReason}`] : []),
+    ].join(PIPE_SEP);
+  }
+  if (payload.riskExit) {
+    const r = payload.riskExit;
+    const prefix =
+      scene === 'risk_retreat'
+        ? `🚨 ${DIRECTION_SELL_TEXT}`
+        : `• 🚨 ${DIRECTION_SELL_TEXT}`;
+    return [
+      `${prefix} ${payload.securityCode}${nameSeg}`,
+      ...(r.triggerPrice
+        ? [`触发价 ${formatPriceYuan(r.triggerPrice, payload.securityCode)}`]
+        : []),
+      `出场类型 ${r.exitKind}`,
+      `原因 ${r.reason}`,
+      ...(r.lockoutReason ? [`冷却锁 ${r.lockoutReason}`] : []),
+    ].join(PIPE_SEP);
+  }
+  return renderAuctionItemFeishuLine(item);
+}
+
+function renderMultiSecurityBarkToken(item: PortfolioAlertRenderItem): string {
+  const { payload } = item;
+  if (payload.fill) {
+    return `${payload.securityCode} ${payload.fill.quantity}股@${formatLiPriceYuan(BigInt(payload.fill.priceLi), payload.securityCode)}`;
+  }
+  const p = payload.riskExit?.triggerPrice ?? payload.intent?.referencePrice;
+  const pTag = p && p > 0 ? `@${formatPriceYuan(p, payload.securityCode)}` : '';
+  const wTag =
+    payload.intent?.targetWeight !== undefined
+      ? ` ${Math.round(payload.intent.targetWeight * 100)}%`
+      : '';
+  return `${payload.securityCode}${pTag}${wTag}`;
+}
+
+function renderMultiSecurityMessage(
+  items: readonly PortfolioAlertRenderItem[],
+  scene: MultiSecurityScene,
+  target: 'feishu' | 'bark',
+): RenderedPortfolioBarkMessage & RenderedPortfolioFeishuMessage {
+  const { sells, buys } = partitionSellThenBuy(items);
+  const lead = sells[0] ?? buys[0] ?? items[0];
+  const count = countDistinctSecurities(items);
+  const periodLabel = formatPeriod(lead.payload.period);
+  const timeLabel = formatPortfolioTimeLabel(lead.payload);
+  const isRiskPriority =
+    scene === 'risk_retreat' ||
+    (scene === 'rebalance' &&
+      items.some((i) => isPortfolioRiskPriorityPayload(i.payload)));
+  const group = isRiskPriority
+    ? PORTFOLIO_BARK_GROUP_RISK
+    : PORTFOLIO_BARK_GROUP_TRADE;
+  const allFills = items.every(
+    (i) =>
+      i.payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_BUY_FILL ||
+      i.payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+  );
+  const title =
+    scene === 'overnight_auction'
+      ? `${PORTFOLIO_LABEL_AUCTION_PREVIEW} ${lead.payload.tradingDay}`
+      : `${scene === 'risk_retreat' ? PORTFOLIO_LABEL_INTRADAY_RISK_RETREAT : allFills ? PORTFOLIO_LABEL_REBALANCE_FILL_BATCH : PORTFOLIO_LABEL_REBALANCE_BATCH} ${count}只标的`;
+
+  const lines: string[] = [];
+  if (target === 'feishu') {
+    const hint =
+      scene === 'overnight_auction'
+        ? `${AUCTION_ORDER_HINT}${PIPE_SEP}${timeLabel}${PIPE_SEP}${AUCTION_NO_FILL_NOTE}`
+        : `${scene === 'rebalance' ? `${REBALANCE_ORDER_HINT}${PIPE_SEP}` : ''}${periodLabel}${PIPE_SEP}${timeLabel}`;
+    lines.push(`${title}${PIPE_SEP}${hint}`);
+    const [sellStep, buyStep] =
+      scene === 'overnight_auction'
+        ? [AUCTION_SELL_STEP_TITLE, AUCTION_BUY_STEP_TITLE]
+        : scene === 'rebalance'
+          ? [REBALANCE_SELL_STEP_TITLE, REBALANCE_BUY_STEP_TITLE]
+          : [];
+    for (const [groupItems, stepTitle] of [
+      [sells, sellStep],
+      [buys, buyStep],
+    ] as const) {
+      if (groupItems.length === 0) continue;
+      if (stepTitle) lines.push(stepTitle);
+      for (const item of groupItems)
+        lines.push(renderMultiSecurityFeishuLine(item, scene));
+    }
+  } else {
+    lines.push(
+      scene === 'overnight_auction'
+        ? `${AUCTION_ORDER_HINT} (${lead.payload.tradingDay}${DAILY_CLOSE_SUFFIX} ${PORTFOLIO_TIMEZONE_LABEL})`
+        : `${scene === 'rebalance' ? `${REBALANCE_ORDER_HINT} ` : ''}${periodLabel} ${timeLabel}`,
+    );
+    const toToken =
+      scene === 'overnight_auction'
+        ? renderAuctionItemBarkLine
+        : renderMultiSecurityBarkToken;
+    if (scene === 'risk_retreat') {
+      lines.push(
+        `紧急撤退(${count}只): ${[...sells, ...buys].map(toToken).join(' / ')}`,
+      );
+      const reason =
+        lead.payload.riskExit?.reason ?? lead.payload.intent?.reason;
+      if (reason) lines.push(`原因 ${reason}`);
+    } else if (
+      scene === 'overnight_auction' &&
+      sells.length + buys.length <= MAX_BARK_DETAIL_LINES
+    ) {
+      for (const item of [...sells, ...buys]) lines.push(toToken(item));
+    } else {
+      const [sPrefix, bPrefix] =
+        scene === 'rebalance' ? ['先卖: ', '再买: '] : ['', ''];
+      if (sells.length > 0)
+        lines.push(`${sPrefix}${sells.map(toToken).join(' / ')}`);
+      if (buys.length > 0)
+        lines.push(`${bPrefix}${buys.map(toToken).join(' / ')}`);
+    }
+  }
+  const latestAccount = resolveLatestAccountSnapshot(items);
+  if (latestAccount) {
+    lines.push(
+      target === 'feishu'
+        ? renderFeishuAccountSummary(latestAccount)
+        : renderBarkAccountSummary(latestAccount),
+    );
+  }
+  return {
+    title,
+    text: lines.join('\n'),
+    group,
+    level: PORTFOLIO_BARK_LEVEL_TIME_SENSITIVE,
+    severity: PORTFOLIO_SEVERITY_URGENT,
+    isRiskPriority,
+  };
 }
 
 function resolveCapitalRatioPercentText(
@@ -444,29 +657,6 @@ function resolveCapitalRatioPercentText(
     return undefined;
   }
   return `${(ratio * 100).toFixed(PERCENT_DECIMALS)}%`;
-}
-
-function sortAuctionPreviewItems(items: readonly PortfolioAlertRenderItem[]): {
-  readonly sells: readonly PortfolioAlertRenderItem[];
-  readonly buys: readonly PortfolioAlertRenderItem[];
-} {
-  const sells: PortfolioAlertRenderItem[] = [];
-  const buys: PortfolioAlertRenderItem[] = [];
-  for (const item of items) {
-    if (item.payload.intent?.side === PORTFOLIO_ALERT_SIDE_SELL) {
-      sells.push(item);
-    } else {
-      buys.push(item);
-    }
-  }
-  const bySecurity = (
-    left: PortfolioAlertRenderItem,
-    right: PortfolioAlertRenderItem,
-  ): number =>
-    left.payload.securityCode.localeCompare(right.payload.securityCode);
-  sells.sort(bySecurity);
-  buys.sort(bySecurity);
-  return { sells, buys };
 }
 
 function renderAuctionItemFeishuLine(item: PortfolioAlertRenderItem): string {
@@ -506,7 +696,9 @@ function renderAuctionItemFeishuLine(item: PortfolioAlertRenderItem): string {
     parts.push(`预计金额 ¥${formatYuan(BigInt(intent.estimatedAmountLi))}`);
   }
   if (intent.referencePrice !== undefined && intent.referencePrice > 0) {
-    parts.push(`收盘参考价 ${formatPriceYuan(intent.referencePrice)}`);
+    parts.push(
+      `收盘参考价 ${formatPriceYuan(intent.referencePrice, payload.securityCode)}`,
+    );
   }
   if (intent.reason) {
     parts.push(`信号 ${intent.reason}`);
@@ -536,77 +728,18 @@ function renderAuctionItemBarkLine(item: PortfolioAlertRenderItem): string {
   return parts.join(' ');
 }
 
-function renderOvernightAuctionFeishuMessage(
-  items: readonly PortfolioAlertRenderItem[],
-): RenderedPortfolioFeishuMessage {
-  const lead = items[0];
-  const tradingDay = lead.payload.tradingDay;
-  const title = `${PORTFOLIO_LABEL_AUCTION_PREVIEW} ${tradingDay}`;
-  const bodyLines: string[] = [
-    `${title}${PIPE_SEP}${AUCTION_ORDER_HINT}${PIPE_SEP}${AUCTION_NO_FILL_NOTE}`,
-  ];
-  const { sells, buys } = sortAuctionPreviewItems(items);
-  if (sells.length > 0) {
-    bodyLines.push(AUCTION_SELL_STEP_TITLE);
-    for (const sellItem of sells) {
-      bodyLines.push(renderAuctionItemFeishuLine(sellItem));
-    }
-  }
-  if (buys.length > 0) {
-    bodyLines.push(AUCTION_BUY_STEP_TITLE);
-    for (const buyItem of buys) {
-      bodyLines.push(renderAuctionItemFeishuLine(buyItem));
-    }
-  }
-  const latestAccount = resolveLatestAccountSnapshot(items);
-  if (latestAccount) {
-    bodyLines.push(renderFeishuAccountSummary(latestAccount));
-  }
-  return {
-    title,
-    text: bodyLines.join('\n'),
-    group: PORTFOLIO_BARK_GROUP_TRADE,
-    severity: PORTFOLIO_SEVERITY_URGENT,
-    isRiskPriority: false,
-  };
-}
-
-function renderOvernightAuctionBarkMessage(
-  items: readonly PortfolioAlertRenderItem[],
-): RenderedPortfolioBarkMessage {
-  const lead = items[0];
-  const title = `${PORTFOLIO_LABEL_AUCTION_PREVIEW} ${lead.payload.tradingDay}`;
-  const { sells, buys } = sortAuctionPreviewItems(items);
-  const ordered = [...sells, ...buys];
-  const lines: string[] = [
-    `${AUCTION_ORDER_HINT} (${lead.payload.tradingDay}${DAILY_CLOSE_SUFFIX})`,
-  ];
-  for (const item of ordered.slice(0, MAX_BARK_DETAIL_LINES)) {
-    lines.push(renderAuctionItemBarkLine(item));
-  }
-  const latestAccount = resolveLatestAccountSnapshot(items);
-  if (latestAccount) {
-    lines.push(renderBarkAccountSummary(latestAccount));
-  }
-  return {
-    title,
-    text: lines.join('\n'),
-    group: PORTFOLIO_BARK_GROUP_TRADE,
-    level: PORTFOLIO_BARK_LEVEL_TIME_SENSITIVE,
-    severity: PORTFOLIO_SEVERITY_URGENT,
-    isRiskPriority: false,
-  };
-}
-
-function formatPriceYuan(yuan: number): string {
+function formatPriceYuan(yuan: number, securityCode?: string): string {
   const text3 = yuan.toFixed(PRICE_MAX_DECIMALS);
+  if (securityCode && isEtfSecurityCode(securityCode)) {
+    return text3;
+  }
   return text3.endsWith(ZERO_DECIMAL_SUFFIX)
     ? yuan.toFixed(PRICE_MIN_DECIMALS)
     : text3;
 }
 
-function formatLiPriceYuan(priceLi: bigint): string {
-  return formatPriceYuan(liToYuan(priceLi));
+function formatLiPriceYuan(priceLi: bigint, securityCode?: string): string {
+  return formatPriceYuan(liToYuan(priceLi), securityCode);
 }
 
 /** 厘 → 元展示（整数省小数；非整数保留至厘位）。 */

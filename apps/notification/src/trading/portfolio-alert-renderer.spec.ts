@@ -14,6 +14,7 @@ import {
   BROAD_INDEX_AUCTION_NOTE,
   formatPeriod,
   formatYuan,
+  isEtfSecurityCode,
   OVERNIGHT_RECEIPT_NO_CHASE_NOTE,
   PORTFOLIO_BARK_GROUP_RISK,
   PORTFOLIO_BARK_GROUP_TRADE,
@@ -21,11 +22,14 @@ import {
   PORTFOLIO_LABEL_AUCTION_PREVIEW,
   PORTFOLIO_LABEL_BUY_FILL,
   PORTFOLIO_LABEL_BUY_INTENT,
+  PORTFOLIO_LABEL_INTRADAY_RISK_RETREAT,
   PORTFOLIO_LABEL_OVERNIGHT_FILL_RECEIPT,
+  PORTFOLIO_LABEL_REBALANCE_BATCH,
   PORTFOLIO_LABEL_RISK_EXIT,
   PORTFOLIO_LABEL_SELL_FILL,
   PORTFOLIO_LABEL_SELL_INTENT,
   PORTFOLIO_SEVERITY_OPS,
+  PORTFOLIO_TIMEZONE_LABEL,
   renderPortfolioBarkMessage,
   renderPortfolioFeishuMessage,
 } from './portfolio-alert-renderer';
@@ -352,5 +356,163 @@ describe('portfolio-alert-renderer (Feishu & Bark)', () => {
     expect(overnightFillReceipt.text).toContain(
       OVERNIGHT_RECEIPT_NO_CHASE_NOTE,
     );
+  });
+
+  it('N-07: renders multi-ETF same-timestamp rebalance strictly sell-first-then-buy with 3-decimal ETF prices and explicit Asia/Shanghai time', () => {
+    expect(isEtfSecurityCode('510300.SH')).toBe(true);
+    expect(isEtfSecurityCode('159915.SZ')).toBe(true);
+    expect(isEtfSecurityCode('518880.SH')).toBe(true);
+    expect(isEtfSecurityCode('600519.SH')).toBe(false);
+
+    const buyEtfA: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+      securityCode: '510300.SH',
+      period: 5,
+      tickKind: 'BAR_CLOSE_5M',
+      effectiveTime: '2026-12-16T02:05:00.000Z',
+      tradingDay: '2026-12-16',
+      strategyId: 'etf-rot',
+      intent: {
+        side: 'BUY',
+        targetWeight: 0.6,
+        referencePrice: 4.25,
+        estimatedShares: 28_000,
+        estimatedAmountLi: '119000000',
+        reason: 'rotation_entry',
+      },
+    };
+    const sellEtfB: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+      securityCode: '518880.SH',
+      period: 5,
+      tickKind: 'BAR_CLOSE_5M',
+      effectiveTime: '2026-12-16T02:05:00.000Z',
+      tradingDay: '2026-12-16',
+      strategyId: 'etf-rot',
+      intent: {
+        side: 'SELL',
+        targetWeight: 0,
+        referencePrice: 6.1,
+        estimatedShares: 20_000,
+        estimatedAmountLi: '122000000',
+        reason: 'rotation_exit',
+      },
+    };
+    const buyEtfC: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+      securityCode: '159915.SZ',
+      period: 5,
+      tickKind: 'BAR_CLOSE_5M',
+      effectiveTime: '2026-12-16T02:05:00.000Z',
+      tradingDay: '2026-12-16',
+      strategyId: 'etf-rot',
+      intent: {
+        side: 'BUY',
+        targetWeight: 0.35,
+        referencePrice: 2.3,
+        estimatedShares: 30_000,
+        reason: 'rotation_entry',
+      },
+      accountSnapshot: {
+        totalPhysicalCashLi: '10000000',
+        positionShares: 0,
+        totalNavLi: '200000000',
+        tradingDay: '2026-12-16',
+      },
+    };
+
+    const feishu = renderPortfolioFeishuMessage([
+      { payload: buyEtfA, securityName: '沪深300ETF' },
+      { payload: buyEtfC, securityName: '创业板ETF' },
+      { payload: sellEtfB, securityName: '黄金ETF' },
+    ]);
+    expect(feishu.title).toContain(PORTFOLIO_LABEL_REBALANCE_BATCH);
+    expect(feishu.text).toContain(PORTFOLIO_TIMEZONE_LABEL);
+    expect(feishu.text).toContain('一、先卖释放资金：');
+    expect(feishu.text).toContain('二、再买目标标的：');
+    expect(feishu.text).toContain('收盘参考价 6.100');
+    expect(feishu.text).toContain('收盘参考价 4.250');
+    expect(feishu.text).toContain('收盘参考价 2.300');
+    expect(feishu.text.indexOf('518880.SH')).toBeLessThan(
+      feishu.text.indexOf('159915.SZ'),
+    );
+    expect(feishu.text.indexOf('518880.SH')).toBeLessThan(
+      feishu.text.indexOf('510300.SH'),
+    );
+
+    const bark = renderPortfolioBarkMessage([
+      { payload: buyEtfA, securityName: '沪深300ETF' },
+      { payload: buyEtfC, securityName: '创业板ETF' },
+      { payload: sellEtfB, securityName: '黄金ETF' },
+    ]);
+    expect(bark.title).toContain(PORTFOLIO_LABEL_REBALANCE_BATCH);
+    expect(bark.text.split('\n').length).toBeLessThanOrEqual(4);
+    expect(bark.text).toContain('先卖: 518880.SH@6.100');
+    expect(bark.text).toContain('再买:');
+    expect(bark.text).toContain('159915.SZ@2.300');
+    expect(bark.text).toContain('510300.SH@4.250');
+    expect(bark.text.indexOf('先卖:')).toBeLessThan(bark.text.indexOf('再买:'));
+  });
+
+  it('N-08: renders merged multi-ETF intraday URGENT_RISK_CUT as ONE emergency retreat card + ONE Bark summary', () => {
+    const exitA: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+      securityCode: '510300.SH',
+      period: 5,
+      tickKind: 'BAR_CLOSE_5M',
+      effectiveTime: '2026-12-16T02:05:00.000Z',
+      tradingDay: '2026-12-16',
+      strategyId: 'etf-rot',
+      riskExit: {
+        exitKind: '5m_hard_stop',
+        reason: 'L0_5M_BREACH',
+        urgentRiskCut: true,
+        triggerPrice: 4.12,
+        lockoutReason: 'same_day_exit_lockout',
+      },
+    };
+    const exitB: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+      securityCode: '159915.SZ',
+      period: 5,
+      tickKind: 'BAR_CLOSE_5M',
+      effectiveTime: '2026-12-16T02:05:00.000Z',
+      tradingDay: '2026-12-16',
+      strategyId: 'etf-rot',
+      riskExit: {
+        exitKind: '5m_hard_stop',
+        reason: 'L0_5M_BREACH',
+        urgentRiskCut: true,
+        triggerPrice: 2.35,
+      },
+    };
+
+    const feishu = renderPortfolioFeishuMessage([
+      { payload: exitA, securityName: '沪深300ETF' },
+      { payload: exitB, securityName: '创业板ETF' },
+    ]);
+    expect(feishu.title).toContain(PORTFOLIO_LABEL_INTRADAY_RISK_RETREAT);
+    expect(feishu.isRiskPriority).toBe(true);
+    expect(feishu.group).toBe(PORTFOLIO_BARK_GROUP_RISK);
+    expect(feishu.text).toContain('触发价 4.120');
+    expect(feishu.text).toContain('触发价 2.350');
+    expect(feishu.text).toContain(PORTFOLIO_TIMEZONE_LABEL);
+
+    const bark = renderPortfolioBarkMessage([
+      { payload: exitA, securityName: '沪深300ETF' },
+      { payload: exitB, securityName: '创业板ETF' },
+    ]);
+    expect(bark.title).toContain(PORTFOLIO_LABEL_INTRADAY_RISK_RETREAT);
+    expect(bark.isRiskPriority).toBe(true);
+    expect(bark.group).toBe(PORTFOLIO_BARK_GROUP_RISK);
+    expect(bark.level).toBe(PORTFOLIO_BARK_LEVEL_TIME_SENSITIVE);
+    expect(bark.text.split('\n').length).toBeLessThanOrEqual(4);
+    expect(bark.text).toContain('159915.SZ@2.350');
+    expect(bark.text).toContain('510300.SH@4.120');
   });
 });

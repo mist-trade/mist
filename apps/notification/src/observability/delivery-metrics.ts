@@ -1,8 +1,22 @@
-import { metrics } from '@opentelemetry/api';
-import type { NotificationDeliveryCounters } from '../delivery/notification-delivery-counters';
+import { metrics, type Histogram } from '@opentelemetry/api';
+import type {
+  DeliveryCountersSnapshot,
+  NotificationDeliveryCounters,
+} from '../delivery/notification-delivery-counters';
+
+const METER_NAME = 'mist-notification';
+const METER_VERSION = '0.1.0';
 
 let registered = false;
 let sweepRegistered = false;
+let deliveryDurationHistogram: Histogram | null = null;
+
+export type DeliveryDurationOutcome =
+  | 'sent'
+  | 'failed'
+  | 'timeout'
+  | 'rate_limited'
+  | 'circuit_open';
 
 export interface QueueDepthSnapshot {
   readonly strategy: Readonly<{
@@ -17,57 +31,67 @@ export interface QueueDepthSnapshot {
   }>;
 }
 
+function getOrCreateDurationHistogram(): Histogram {
+  if (!deliveryDurationHistogram) {
+    const meter = metrics.getMeter(METER_NAME, METER_VERSION);
+    deliveryDurationHistogram = meter.createHistogram(
+      'mist_notification_delivery_duration_ms',
+      {
+        description:
+          'Notification channel delivery HTTP latency in milliseconds (N-09)',
+        unit: 'ms',
+      },
+    );
+  }
+  return deliveryDurationHistogram;
+}
+
 /**
- * Registers OTel observable gauges for notification delivery outcomes + queue
- * depth. Counters are pull-model (process-local); queue depth is sampled async by
- * the caller (NotificationMetricsBootstrap polls BullMQ getJobCounts every ~15s and
- * caches; the gauge reads the cache). Meter comes from the global MeterProvider
- * installed by the @opentelemetry/auto-instrumentations-node/register preload.
- * Idempotent (single registration per process).
+ * Records per-channel HTTP delivery latency into the OTel histogram (ms).
+ * Low-cardinality attributes: `{ channel, outcome }`.
  */
+export function recordDeliveryDurationMs(
+  channel: string,
+  durationMs: number,
+  outcome: DeliveryDurationOutcome,
+): void {
+  if (!Number.isFinite(durationMs) || durationMs < 0) {
+    return;
+  }
+  getOrCreateDurationHistogram().record(durationMs, { channel, outcome });
+}
+
+/**
+ * Resets module-level OTel registration guards for unit tests.
+ * @internal
+ */
+export function resetDeliveryMetricsForTests(): void {
+  registered = false;
+  sweepRegistered = false;
+  deliveryDurationHistogram = null;
+}
+
 export function registerDeliveryMetrics(
   counters: NotificationDeliveryCounters,
   queueDepth: () => QueueDepthSnapshot,
 ): void {
   if (registered) return;
-  const meter = metrics.getMeter('mist-notification', '0.1.0');
-
-  const addChannelGauge = (
-    name: string,
-    description: string,
-    pick: (
-      s: ReturnType<NotificationDeliveryCounters['snapshot']>,
-    ) => Readonly<Record<string, number>>,
-  ): void => {
-    meter.createObservableGauge(name, { description }).addCallback((result) => {
-      for (const [channel, value] of Object.entries(
-        pick(counters.snapshot()),
-      )) {
-        result.observe(value, { channel });
-      }
+  const meter = metrics.getMeter(METER_NAME, METER_VERSION);
+  const g = (n: string, f: keyof DeliveryCountersSnapshot, d: string) =>
+    meter.createObservableGauge(n, { description: d }).addCallback((r) => {
+      for (const [c, v] of Object.entries(counters.snapshot()[f]))
+        r.observe(v, { channel: c });
     });
-  };
-
-  addChannelGauge(
-    'mist_notification_delivered_total',
-    'Delivered strategy alert notifications (process-local)',
-    (s) => s.delivered,
-  );
-  addChannelGauge(
-    'mist_notification_failed_total',
-    'Failed delivery attempts (process-local)',
-    (s) => s.failed,
-  );
-  addChannelGauge(
-    'mist_notification_dead_letter_total',
-    'Dead-lettered deliveries (process-local)',
-    (s) => s.deadLettered,
-  );
-  addChannelGauge(
-    'mist_notification_attempt_total',
-    'Total delivery attempts (process-local)',
-    (s) => s.attempts,
-  );
+  g('mist_notification_delivered_total', 'delivered', 'Delivered count');
+  g('mist_notification_failed_total', 'failed', 'Failed count');
+  g('mist_notification_dead_letter_total', 'deadLettered', 'Dead-letter count');
+  g('mist_notification_attempt_total', 'attempts', 'Attempt count');
+  g('mist_notification_delivery_success_rate', 'successRate', 'Success rate');
+  g('mist_notification_delivery_failure_rate', 'failureRate', 'Failure rate');
+  g('mist_notification_timeout_total', 'timeouts', 'HTTP timeout count');
+  g('mist_notification_feishu_ratelimit_total', 'rateLimited', 'Rate-limit');
+  g('mist_notification_circuit_open_total', 'circuitOpen', 'Circuit-open');
+  getOrCreateDurationHistogram();
 
   const queues: ReadonlyArray<{
     key: keyof QueueDepthSnapshot;
@@ -97,7 +121,7 @@ export function registerDeliveryMetrics(
 /** Registers the sweep-recovery gauge (M2); idempotent, one registration per process. */
 export function registerSweepMetrics(recoveredTotal: () => number): void {
   if (sweepRegistered) return;
-  const meter = metrics.getMeter('mist-notification', '0.1.0');
+  const meter = metrics.getMeter(METER_NAME, METER_VERSION);
   meter
     .createObservableGauge('mist_notification_sweep_recovered_total', {
       description:

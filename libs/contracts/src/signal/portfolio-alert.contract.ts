@@ -628,23 +628,35 @@ export interface AlertDeliveryBatchGroup<T> {
   readonly members: readonly T[];
 }
 
-/**
- * 统一跨标的隔夜集合竞价聚合同推分组纯函数（供 `LiveStrategyPersistenceService`
- * 与 `PendingAlertDeliverySweepService` 共用，消除重复分组实现）：
- * - 命中 `isOvernightAuctionIntentPayload` 的候选按 `(definitionId, effectiveTimeMs)` 跨标的聚合，
- *   并通过 `pickRepresentativePortfolioSecurityId` 选取确定性代表 `securityId`；
- * - 其余候选保持 `regularGroupKey` 分组语义。
- */
+const DAILY_PERIOD_MINUTES = 1440;
+const INTRADAY_EXIT_GROUP_PREFIX = 'intraday-exit' as const;
+const INTRADAY_REBALANCE_GROUP_PREFIX = 'intraday-rebalance' as const;
+
+/** 判断组合载荷是否为盘中紧急风控止损（5m/盘中 `URGENT_RISK_CUT`）。 */
+export function isIntradayUrgentRiskCutPayload(
+  payload: PortfolioAlertPayloadV1,
+): boolean {
+  return (
+    payload.tickKind !== PORTFOLIO_ALERT_TICK_MARKET_CLOSE_1500 &&
+    payload.period < DAILY_PERIOD_MINUTES &&
+    (payload.riskExit?.urgentRiskCut === true ||
+      payload.intent?.urgentRiskCut === true)
+  );
+}
+
+/** 统一跨标的隔夜竞价 / 盘中组合调仓 / 盘中止损聚合同推分组纯函数（V2）。 */
 export function groupAlertDeliveriesWithOvernightAuction<T>(
   items: readonly OvernightAuctionGroupableItem<T>[],
 ): readonly AlertDeliveryBatchGroup<T>[] {
-  const overnightMap = new Map<
+  const buckets = new Map<
     string,
     {
+      isOvernightAuction: boolean;
+      minDistinct: number;
       effectiveTimeIso: string;
       tradingDay: string;
-      members: T[];
-      decodedPairs: Array<{
+      entries: OvernightAuctionGroupableItem<T>[];
+      pairs: Array<{
         securityId: number;
         eventCategory?: PortfolioAlertEventCategory;
       }>;
@@ -654,51 +666,81 @@ export function groupAlertDeliveriesWithOvernightAuction<T>(
     string,
     { descriptor: AlertDeliveryGroupDescriptor; members: T[] }
   >();
+  const pushRegular = (e: OvernightAuctionGroupableItem<T>): void => {
+    const g = regularMap.get(e.regularGroupKey) ?? {
+      descriptor: {
+        securityId: e.securityId,
+        effectiveTime: e.effectiveTime.toISOString(),
+        tradingDay: e.tradingDay,
+      },
+      members: [],
+    };
+    regularMap.set(e.regularGroupKey, g);
+    g.members.push(e.item);
+  };
 
   for (const e of items) {
     const decoded = decodePortfolioAlertPayloadV1(e.portfolioAlertRaw);
-    if (decoded !== null && isOvernightAuctionIntentPayload(decoded)) {
-      const key = buildOvernightAuctionGroupKey(
-        e.definitionId,
-        e.effectiveTime.getTime(),
-      );
-      const g = overnightMap.get(key) ?? {
-        effectiveTimeIso: e.effectiveTime.toISOString(),
-        tradingDay: e.tradingDay,
-        members: [],
-        decodedPairs: [],
-      };
-      overnightMap.set(key, g);
-      g.members.push(e.item);
-      g.decodedPairs.push({
-        securityId: e.securityId,
-        eventCategory: decoded.eventCategory,
-      });
-    } else {
-      const g = regularMap.get(e.regularGroupKey) ?? {
-        descriptor: {
-          securityId: e.securityId,
-          effectiveTime: e.effectiveTime.toISOString(),
-          tradingDay: e.tradingDay,
-        },
-        members: [],
-      };
-      regularMap.set(e.regularGroupKey, g);
-      g.members.push(e.item);
+    const portfolioId = decoded?.portfolioId ?? DEFAULT_PORTFOLIO_ID;
+    const isOvernight =
+      decoded !== null && isOvernightAuctionIntentPayload(decoded);
+    const isExit =
+      decoded !== null &&
+      !isOvernight &&
+      isIntradayUrgentRiskCutPayload(decoded);
+    const isRebalance =
+      decoded !== null &&
+      !isOvernight &&
+      !isExit &&
+      (decoded.eventCategory === PORTFOLIO_ALERT_CATEGORY_BUY_INTENT ||
+        decoded.eventCategory === PORTFOLIO_ALERT_CATEGORY_SELL_INTENT);
+
+    if (decoded === null || (!isOvernight && !isExit && !isRebalance)) {
+      pushRegular(e);
+      continue;
     }
+    const key = isOvernight
+      ? buildOvernightAuctionGroupKey(e.definitionId, e.effectiveTime.getTime())
+      : `${isExit ? INTRADAY_EXIT_GROUP_PREFIX : INTRADAY_REBALANCE_GROUP_PREFIX}:${portfolioId}:${e.effectiveTime.getTime()}`;
+    const bucket = buckets.get(key) ?? {
+      isOvernightAuction: isOvernight,
+      minDistinct: isRebalance ? 2 : 1,
+      effectiveTimeIso: e.effectiveTime.toISOString(),
+      tradingDay: e.tradingDay,
+      entries: [],
+      pairs: [],
+    };
+    buckets.set(key, bucket);
+    bucket.entries.push(e);
+    bucket.pairs.push({
+      securityId: e.securityId,
+      eventCategory: decoded.eventCategory,
+    });
+  }
+
+  const grouped: AlertDeliveryBatchGroup<T>[] = [];
+  for (const [groupKey, b] of buckets) {
+    if (
+      b.minDistinct > 1 &&
+      new Set(b.pairs.map((p) => p.securityId)).size < b.minDistinct
+    ) {
+      b.entries.forEach(pushRegular);
+      continue;
+    }
+    grouped.push({
+      groupKey,
+      isOvernightAuction: b.isOvernightAuction,
+      descriptor: {
+        securityId: pickRepresentativePortfolioSecurityId(b.pairs),
+        effectiveTime: b.effectiveTimeIso,
+        tradingDay: b.tradingDay,
+      },
+      members: b.entries.map((entry) => entry.item),
+    });
   }
 
   return [
-    ...[...overnightMap].map(([groupKey, g]) => ({
-      groupKey,
-      isOvernightAuction: true,
-      descriptor: {
-        securityId: pickRepresentativePortfolioSecurityId(g.decodedPairs),
-        effectiveTime: g.effectiveTimeIso,
-        tradingDay: g.tradingDay,
-      },
-      members: g.members,
-    })),
+    ...grouped,
     ...[...regularMap].map(([groupKey, g]) => ({
       groupKey,
       isOvernightAuction: false,

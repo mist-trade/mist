@@ -1077,4 +1077,156 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
       );
     });
   });
+
+  describe('N-09 observability counters & Bark-to-Feishu non-blocking isolation', () => {
+    it('records timeout, rate-limit, circuit-open counters and allows Feishu delivery to complete while Bark is blocked on the same securityId', async () => {
+      let releaseBark!: () => void;
+      const barkBlocker = new Promise<void>((resolve) => {
+        releaseBark = resolve;
+      });
+      const eventsOrder: string[] = [];
+
+      const barkAdapter = {
+        channel: NotificationChannel.BARK,
+        send: jest.fn(async () => {
+          eventsOrder.push('bark:start');
+          await barkBlocker;
+          eventsOrder.push('bark:timeout');
+          return {
+            status: 'transient_failure' as const,
+            errorCode: 'HTTP_TIMEOUT' as const,
+            error: 'Bark timeout 3000ms',
+          };
+        }),
+      };
+      const feishuAdapter = {
+        channel: NotificationChannel.FEISHU,
+        send: jest.fn(async () => {
+          eventsOrder.push('feishu:sent');
+          return { status: 'sent' as const, providerMessageId: 'f-ok' };
+        }),
+      };
+
+      const isolatedCounters = new NotificationDeliveryCounters();
+      const isolatedService = new AlertChannelDeliveryService(
+        alertEvents as never,
+        signals as never,
+        securities as never,
+        deliveries as never,
+        strategyDefinitions as never,
+        [
+          feishuAdapter as unknown as ChannelAdapter,
+          barkAdapter as unknown as ChannelAdapter,
+        ],
+        isolatedCounters,
+      );
+
+      const sig = makeSignal();
+      alertEvents.find.mockResolvedValue([{ id: 501, strategySignalId: 5 }]);
+      signals.find.mockResolvedValue([sig]);
+      securities.find.mockResolvedValue([{ id: 9, name: '沪深300ETF' }]);
+      strategyDefinitions.find.mockResolvedValue([{ id: 3, name: 'Rot' }]);
+      deliveries.find.mockImplementation(({ where }) => {
+        if (where.channel === NotificationChannel.BARK) {
+          return Promise.resolve([
+            delivery({
+              id: 91,
+              strategyAlertEventId: 501,
+              channel: NotificationChannel.BARK,
+              status: StrategyAlertDeliveryStatus.PENDING,
+            }),
+          ]);
+        }
+        return Promise.resolve([
+          delivery({
+            id: 92,
+            strategyAlertEventId: 501,
+            channel: NotificationChannel.FEISHU,
+            status: StrategyAlertDeliveryStatus.PENDING,
+          }),
+        ]);
+      });
+
+      const v2Group = {
+        securityId: 9,
+        effectiveTime: '2026-08-12T01:35:00.000Z',
+        tradingDay: '2026-08-12',
+      };
+
+      // Start Bark first on securityId=9; it hangs waiting on barkBlocker
+      const barkPromise = isolatedService.run(
+        {
+          contractVersion: 2,
+          group: v2Group,
+          channel: 'bark',
+          alertEventIds: [501],
+        },
+        0,
+        1,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Run Feishu concurrently on the SAME securityId=9 — MUST finish immediately without waiting for Bark!
+      await isolatedService.run(
+        {
+          contractVersion: 2,
+          group: v2Group,
+          channel: 'feishu',
+          alertEventIds: [501],
+        },
+        0,
+        1,
+      );
+      expect(eventsOrder).toEqual(['bark:start', 'feishu:sent']);
+
+      // Now let Bark time out and verify OTel counters recorded both accurately
+      releaseBark();
+      await barkPromise;
+
+      const snap = isolatedCounters.snapshot();
+      expect(snap.delivered[NotificationChannel.FEISHU]).toBe(1);
+      expect(snap.successRate[NotificationChannel.FEISHU]).toBe(1);
+      expect(snap.timeouts[NotificationChannel.BARK]).toBe(1);
+      expect(snap.failureRate[NotificationChannel.BARK]).toBe(1);
+
+      // Verify Feishu rate-limit and Bark circuit-open counters too
+      feishuAdapter.send.mockResolvedValueOnce({
+        status: 'transient_failure',
+        errorCode: 'FEISHU_RATE_LIMITED',
+        error: 'Feishu HTTP 429',
+      } as never);
+      await isolatedService.run(
+        {
+          contractVersion: 2,
+          group: v2Group,
+          channel: 'feishu',
+          alertEventIds: [501],
+        },
+        0,
+        1,
+      );
+      barkAdapter.send.mockResolvedValueOnce({
+        status: 'transient_failure',
+        errorCode: 'BARK_CIRCUIT_OPEN',
+        error: 'Bark circuit breaker open',
+      } as never);
+      await isolatedService.run(
+        {
+          contractVersion: 2,
+          group: v2Group,
+          channel: 'bark',
+          alertEventIds: [501],
+        },
+        0,
+        1,
+      );
+
+      const finalSnap = isolatedCounters.snapshot();
+      expect(finalSnap.rateLimited[NotificationChannel.FEISHU]).toBe(1);
+      expect(finalSnap.circuitOpen[NotificationChannel.BARK]).toBe(1);
+      expect(finalSnap.successRate[NotificationChannel.FEISHU]).toBe(0.5);
+      expect(finalSnap.failureRate[NotificationChannel.FEISHU]).toBe(0.5);
+    });
+  });
 });

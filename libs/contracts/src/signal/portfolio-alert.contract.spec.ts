@@ -3,6 +3,7 @@ import {
   buildPortfolioAlertDedupeKeyV1,
   decodePortfolioAlertPayloadV1,
   groupAlertDeliveriesWithOvernightAuction,
+  isIntradayUrgentRiskCutPayload,
   isOvernightAuctionIntentPayload,
   isOvernightAuctionSettlementFillPayload,
   isPortfolioFillCategory,
@@ -726,6 +727,138 @@ describe('portfolio-alert.contract (V1)', () => {
       expect(result[2]?.isOvernightAuction).toBe(false);
       expect(result[2]?.groupKey).toBe('regular:402:4');
       expect(result[2]?.members.map((item) => item.id)).toEqual([4]);
+      expect(result[0]?.descriptor).toEqual({
+        securityId: 401,
+        effectiveTime: effectiveTime.toISOString(),
+        tradingDay: '2026-12-15',
+      });
+    });
+
+    it('N-06: groups multi-ETF intraday rebalance intents and intraday URGENT_RISK_CUT into V2 descriptor batches by (portfolioId, effectiveTime)', () => {
+      const effectiveTime = new Date('2026-12-16T02:05:00.000Z');
+      const result = groupAlertDeliveriesWithOvernightAuction([
+        {
+          item: { id: 11 },
+          definitionId: 26,
+          securityId: 501,
+          regularGroupKey: 'regular:501:11',
+          effectiveTime,
+          tradingDay: '2026-12-16',
+          portfolioAlertRaw: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+            securityCode: '518880.SH',
+            period: 5,
+            tickKind: 'BAR_CLOSE_5M',
+            effectiveTime: effectiveTime.toISOString(),
+            tradingDay: '2026-12-16',
+            strategyId: 'etf-rot',
+            portfolioId: 'etf-main',
+            intent: { side: 'SELL', targetWeight: 0, referencePrice: 6.1 },
+          },
+        },
+        {
+          item: { id: 12 },
+          definitionId: 26,
+          securityId: 401,
+          regularGroupKey: 'regular:401:12',
+          effectiveTime,
+          tradingDay: '2026-12-16',
+          portfolioAlertRaw: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+            securityCode: '510300.SH',
+            period: 5,
+            tickKind: 'BAR_CLOSE_5M',
+            effectiveTime: effectiveTime.toISOString(),
+            tradingDay: '2026-12-16',
+            strategyId: 'etf-rot',
+            portfolioId: 'etf-main',
+            intent: { side: 'BUY', targetWeight: 0.9, referencePrice: 4.25 },
+          },
+        },
+        {
+          item: { id: 21 },
+          definitionId: 26,
+          securityId: 502,
+          regularGroupKey: 'regular:502:21',
+          effectiveTime,
+          tradingDay: '2026-12-16',
+          portfolioAlertRaw: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+            securityCode: '159915.SZ',
+            period: 5,
+            tickKind: 'BAR_CLOSE_5M',
+            effectiveTime: effectiveTime.toISOString(),
+            tradingDay: '2026-12-16',
+            strategyId: 'etf-rot',
+            portfolioId: 'etf-risk',
+            riskExit: {
+              exitKind: '5m_hard_stop',
+              reason: 'L0_BREACH',
+              urgentRiskCut: true,
+              triggerPrice: 2.3,
+            },
+          },
+        },
+        {
+          item: { id: 22 },
+          definitionId: 26,
+          securityId: 503,
+          regularGroupKey: 'regular:503:22',
+          effectiveTime,
+          tradingDay: '2026-12-16',
+          portfolioAlertRaw: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+            securityCode: '510300.SH',
+            period: 5,
+            tickKind: 'BAR_CLOSE_5M',
+            effectiveTime: effectiveTime.toISOString(),
+            tradingDay: '2026-12-16',
+            strategyId: 'etf-rot',
+            portfolioId: 'etf-risk',
+            riskExit: {
+              exitKind: '5m_hard_stop',
+              reason: 'L0_BREACH',
+              urgentRiskCut: true,
+              triggerPrice: 4.1,
+            },
+          },
+        },
+      ]);
+
+      expect(result).toHaveLength(2);
+      const rebalance = result.find((g) =>
+        g.groupKey.startsWith('intraday-rebalance:etf-main:'),
+      );
+      const riskExit = result.find((g) =>
+        g.groupKey.startsWith('intraday-exit:etf-risk:'),
+      );
+      expect(rebalance?.isOvernightAuction).toBe(false);
+      expect(rebalance?.descriptor.securityId).toBe(401);
+      expect(rebalance?.members.map((m) => m.id)).toEqual([11, 12]);
+      expect(riskExit?.isOvernightAuction).toBe(false);
+      expect(riskExit?.descriptor.securityId).toBe(502);
+      expect(riskExit?.members.map((m) => m.id)).toEqual([21, 22]);
+
+      const riskPayload = decodePortfolioAlertPayloadV1({
+        contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
+        securityCode: '159915.SZ',
+        period: 5,
+        tickKind: 'BAR_CLOSE_5M',
+        effectiveTime: effectiveTime.toISOString(),
+        tradingDay: '2026-12-16',
+        strategyId: 'etf-rot',
+        riskExit: {
+          exitKind: '5m_hard_stop',
+          reason: 'L0_BREACH',
+          urgentRiskCut: true,
+        },
+      });
+      expect(isIntradayUrgentRiskCutPayload(riskPayload!)).toBe(true);
     });
   });
 });

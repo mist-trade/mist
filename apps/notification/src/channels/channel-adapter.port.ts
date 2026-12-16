@@ -30,22 +30,26 @@ export interface ChannelAdapter {
 }
 
 /**
- * Stable per-channel error classification for `permanent_failure` outcomes.
- * Adapters SHOULD set this when the failure reason is a known stable branch
- * (e.g. missing env) so callers can gate without substring-matching error text.
+ * Stable per-channel error classification for permanent and structured transient
+ * outcomes (timeout, rate-limit, circuit-open). Adapters SHOULD set this when
+ * the failure reason is a known stable branch so callers and OTel metrics can
+ * classify without fragile substring matching.
  */
 export type ChannelErrorCode =
   | 'FEISHU_WEBHOOK_MISSING'
+  | 'FEISHU_RATE_LIMITED'
   | 'WECOM_WEBHOOK_MISSING'
   | 'QQ_NOT_CONFIGURED'
   | 'BARK_NOT_CONFIGURED'
-  | 'BARK_ENCRYPTION_ERROR';
+  | 'BARK_ENCRYPTION_ERROR'
+  | 'BARK_CIRCUIT_OPEN'
+  | 'HTTP_TIMEOUT';
 
 export interface ChannelSendResult {
   /** sent = delivered; transient_failure = retry (BullMQ); permanent_failure = dead-letter now. */
   readonly status: 'sent' | 'transient_failure' | 'permanent_failure';
   readonly providerMessageId?: string;
   readonly error?: string;
-  /** Stable machine-readable classification for `permanent_failure` (optional). */
+  /** Stable machine-readable classification (optional). */
   readonly errorCode?: ChannelErrorCode;
 }

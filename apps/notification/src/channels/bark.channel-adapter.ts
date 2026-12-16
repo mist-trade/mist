@@ -14,10 +14,18 @@ import type {
 import {
   DEFAULT_NOTIFICATION_HTTP_TRANSPORT,
   NOTIFICATION_HTTP_TRANSPORT,
+  isHttpTimeoutError,
   type NotificationHttpTransport,
 } from './notification-http-transport';
+import {
+  NOTIFICATION_CLOCK,
+  SYSTEM_NOTIFICATION_CLOCK,
+  type NotificationClock,
+} from '../delivery/notification-clock';
 
-const DEFAULT_BARK_TIMEOUT_MS = 3_000;
+export const DEFAULT_BARK_TIMEOUT_MS = 3_000;
+export const DEFAULT_BARK_CIRCUIT_FAILURE_THRESHOLD = 2;
+export const DEFAULT_BARK_CIRCUIT_COOLDOWN_MS = 60_000;
 const DEFAULT_BARK_TITLE = 'Mist 交易通知';
 const DEFAULT_BARK_LEVEL: BarkNotificationLevel = 'timeSensitive';
 const MAX_CONCISE_BODY_LINES = 4;
@@ -70,13 +78,26 @@ function resolveGroup(message: ChannelMessage): string {
 @Injectable()
 export class BarkChannelAdapter implements ChannelAdapter {
   readonly channel = NotificationChannel.BARK;
+  private consecutiveTimeouts = 0;
+  private circuitOpenUntilMs = 0;
 
   constructor(
     private readonly config: ConfigService,
     @Optional()
     @Inject(NOTIFICATION_HTTP_TRANSPORT)
     private readonly httpTransport: NotificationHttpTransport | null = null,
+    @Optional()
+    @Inject(NOTIFICATION_CLOCK)
+    private readonly clock: NotificationClock = SYSTEM_NOTIFICATION_CLOCK,
   ) {}
+
+  getCircuitState() {
+    return {
+      isOpen: this.circuitOpenUntilMs > this.clock.now().getTime(),
+      consecutiveTimeouts: this.consecutiveTimeouts,
+      openUntilMs: this.circuitOpenUntilMs,
+    };
+  }
 
   supportsSeverity(severity: NotificationSeverity): boolean {
     return severity === 'P0_URGENT' || severity === 'P1_PREVIEW';
@@ -106,12 +127,18 @@ export class BarkChannelAdapter implements ChannelAdapter {
 
     const aesKey = (this.config.get<string>('BARK_AES_KEY') ?? '').trim();
     const aesIv = (this.config.get<string>('BARK_AES_IV') ?? '').trim();
-    const rawTimeout = this.config.get<number | string>('BARK_TIMEOUT_MS');
-    const parsedTimeout = Number(rawTimeout);
-    const timeoutMs =
-      Number.isFinite(parsedTimeout) && parsedTimeout > 0
-        ? parsedTimeout
-        : DEFAULT_BARK_TIMEOUT_MS;
+    const timeoutMs = this.readPositiveInt(
+      'BARK_TIMEOUT_MS',
+      DEFAULT_BARK_TIMEOUT_MS,
+    );
+
+    if (this.circuitOpenUntilMs > this.clock.now().getTime()) {
+      return {
+        status: 'transient_failure',
+        errorCode: 'BARK_CIRCUIT_OPEN',
+        error: `Bark circuit breaker open (until ${new Date(this.circuitOpenUntilMs).toISOString()})`,
+      };
+    }
 
     const payload: BarkPushPayload = {
       title: message.title ?? DEFAULT_BARK_TITLE,
@@ -190,6 +217,8 @@ export class BarkChannelAdapter implements ChannelAdapter {
       }
       const json = (await res.json()) as BarkPushResponse;
       if (json.code === 200) {
+        this.consecutiveTimeouts = 0;
+        this.circuitOpenUntilMs = 0;
         return { status: 'sent' };
       }
       const isClientCode =
@@ -199,10 +228,37 @@ export class BarkChannelAdapter implements ChannelAdapter {
         error: `Bark code=${json.code ?? '?'} msg=${json.message ?? ''}`,
       };
     } catch (error) {
+      const timedOut = isHttpTimeoutError(error);
+      if (timedOut) {
+        this.recordTimeoutFailure();
+      }
       return {
         status: 'transient_failure',
+        ...(timedOut ? { errorCode: 'HTTP_TIMEOUT' as const } : {}),
         error: toErrorMessage(error),
       };
     }
+  }
+
+  private recordTimeoutFailure(): void {
+    const threshold = this.readPositiveInt(
+      'BARK_CIRCUIT_FAILURE_THRESHOLD',
+      DEFAULT_BARK_CIRCUIT_FAILURE_THRESHOLD,
+    );
+    const cooldownMs = this.readPositiveInt(
+      'BARK_CIRCUIT_COOLDOWN_MS',
+      DEFAULT_BARK_CIRCUIT_COOLDOWN_MS,
+    );
+    this.consecutiveTimeouts += 1;
+    if (this.consecutiveTimeouts >= threshold) {
+      this.circuitOpenUntilMs = this.clock.now().getTime() + cooldownMs;
+    }
+  }
+
+  private readPositiveInt(key: string, fallback: number): number {
+    const parsed = Number(this.config.get<number | string>(key));
+    return Number.isFinite(parsed) && parsed >= 1
+      ? Math.floor(parsed)
+      : fallback;
   }
 }

@@ -123,4 +123,36 @@ describe('delivery-diagnostics', () => {
       );
     });
   });
+
+  describe('segmented latency & explicit Asia/Shanghai timezone (N-07)', () => {
+    it('computes signalToQueueMs, processMs, and explicit Asia/Shanghai label when includeSegments is enabled', () => {
+      const signalAt = new Date('2026-08-12T01:35:02.000Z');
+      const diag = buildPreSendDiagnostics({
+        effectiveTime: new Date('2026-08-12T01:35:00.000Z'),
+        isDailyClose: false,
+        signalAt,
+        timing: {
+          enqueuedAtMs: signalAt.getTime() + 120,
+          dequeuedAtMs: signalAt.getTime() + 185,
+        },
+        nowMs: signalAt.getTime() + 210,
+        includeSegments: true,
+      });
+
+      expect(diag).toEqual({
+        barCloseAt: '2026-08-12 09:35:00',
+        signalAt: '2026-08-12 09:35:02',
+        queuedMs: 65,
+        signalToQueueMs: 120,
+        processMs: 25,
+        timezone: 'Asia/Shanghai',
+      });
+      expect(formatDiagnosticsFooter(diag)).toBe(
+        '⏱ 诊断 | 闭合 2026-08-12 09:35:00 | 信号 2026-08-12 09:35:02 | 排队 65ms | 入队 120ms | 渲染 25ms | Asia/Shanghai',
+      );
+      expect(formatDiagnosticsLogFields({ ...diag, httpMs: 88 })).toBe(
+        'barCloseAt="2026-08-12 09:35:00" signalAt="2026-08-12 09:35:02" queuedMs=65 httpMs=88 signalToQueueMs=120 processMs=25 tz="Asia/Shanghai"',
+      );
+    });
+  });
 });

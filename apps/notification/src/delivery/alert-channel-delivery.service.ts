@@ -29,6 +29,10 @@ import {
   type ChannelSendResult,
 } from '../channels/channel-adapter.port';
 import {
+  recordDeliveryDurationMs,
+  type DeliveryDurationOutcome,
+} from '../observability/delivery-metrics';
+import {
   renderPortfolioBarkMessage,
   renderPortfolioFeishuMessage,
   type PortfolioAlertRenderItem,
@@ -59,6 +63,9 @@ const CHANNEL_FEISHU = 'feishu';
 const CHANNEL_BARK = 'bark';
 const SEVERITY_P2_OPS = 'P2_OPS';
 const ERROR_CODE_FEISHU_WEBHOOK_MISSING = 'FEISHU_WEBHOOK_MISSING';
+const ERROR_CODE_HTTP_TIMEOUT = 'HTTP_TIMEOUT';
+const ERROR_CODE_FEISHU_RATE_LIMITED = 'FEISHU_RATE_LIMITED';
+const ERROR_CODE_BARK_CIRCUIT_OPEN = 'BARK_CIRCUIT_OPEN';
 const PROVIDER_ID_SUPPRESSED_OVERNIGHT_BARK = 'suppressed:overnight_settlement';
 const PROVIDER_ID_SUPPRESSED_FEISHU_OPS_UNCONFIGURED =
   'suppressed:feishu_ops_unconfigured';
@@ -108,7 +115,11 @@ type PrepareDeliveryOutcome =
 @Injectable()
 export class AlertChannelDeliveryService {
   private readonly logger = new Logger(AlertChannelDeliveryService.name);
-  private readonly securityMutexTails = new Map<number, Promise<void>>();
+  /**
+   * 按 `(channel, securityId)` 隔离串行锁（N-09）：
+   * 同渠道防并发重复推送，跨渠道彻底零阻塞（例如 Bark 3s Tailscale 超时绝不阻塞飞书交易群送达）。
+   */
+  private readonly channelSecurityMutexTails = new Map<string, Promise<void>>();
 
   constructor(
     @InjectRepository(StrategyAlertEvent)
@@ -136,6 +147,7 @@ export class AlertChannelDeliveryService {
     timing?: DeliveryTimingContext,
   ): Promise<void> {
     const channel = toNotificationChannel(job.channel);
+    const group = job.group;
     const rows = await this.deliveries.find({
       where: {
         strategyAlertEventId: In(job.alertEventIds),
@@ -186,10 +198,10 @@ export class AlertChannelDeliveryService {
       ...new Set(signals.map((signal) => signal.strategyDefinitionId)),
     ];
     const lockSecurityIds = [
-      ...new Set([job.group.securityId, ...securityIds]),
+      ...new Set([group.securityId, ...securityIds]),
     ].sort((a, b) => a - b);
 
-    await this.withSecurityLocks(lockSecurityIds, async () => {
+    await this.withChannelSecurityLocks(channel, lockSecurityIds, async () => {
       // 发送前锁内强状态门禁：防止并发 deliver.channel 在锁外同时读到 PENDING 造成双重外部推送
       const freshRows = await this.deliveries.find({
         where: {
@@ -243,7 +255,7 @@ export class AlertChannelDeliveryService {
       }
 
       const preparedOutcome = this.preparePortfolioDelivery(
-        job.group,
+        group,
         channel,
         items,
         timing,
@@ -332,6 +344,15 @@ export class AlertChannelDeliveryService {
         httpMs,
       });
       this.counters.recordAttempt(channel);
+      const durationOutcome = classifyDeliveryDurationOutcome(result);
+      recordDeliveryDurationMs(channel, httpMs, durationOutcome);
+      if (result.errorCode === ERROR_CODE_HTTP_TIMEOUT) {
+        this.counters.recordTimeout(channel);
+      } else if (result.errorCode === ERROR_CODE_FEISHU_RATE_LIMITED) {
+        this.counters.recordRateLimited(channel);
+      } else if (result.errorCode === ERROR_CODE_BARK_CIRCUIT_OPEN) {
+        this.counters.recordCircuitOpen(channel);
+      }
 
       if (result.status === SEND_STATUS_SENT) {
         // 原子落库 SENT（防写 sent 后崩溃重跑导致二次外部推送），再收敛父事件状态。
@@ -389,7 +410,8 @@ export class AlertChannelDeliveryService {
     });
   }
 
-  private async withSecurityLocks<T>(
+  private async withChannelSecurityLocks<T>(
+    channel: NotificationChannel,
     sortedSecurityIds: readonly number[],
     operation: () => Promise<T>,
   ): Promise<T> {
@@ -397,22 +419,22 @@ export class AlertChannelDeliveryService {
       if (index >= sortedSecurityIds.length) {
         return operation();
       }
-      const securityId = sortedSecurityIds[index];
+      const lockKey = `${channel}:${sortedSecurityIds[index]}`;
       const prior =
-        this.securityMutexTails.get(securityId) ?? Promise.resolve();
+        this.channelSecurityMutexTails.get(lockKey) ?? Promise.resolve();
       let release!: () => void;
       const current = new Promise<void>((resolve) => {
         release = resolve;
       });
       const tail = prior.then(() => current);
-      this.securityMutexTails.set(securityId, tail);
+      this.channelSecurityMutexTails.set(lockKey, tail);
       return prior.then(async () => {
         try {
           return await acquireNext(index + 1);
         } finally {
           release();
-          if (this.securityMutexTails.get(securityId) === tail) {
-            this.securityMutexTails.delete(securityId);
+          if (this.channelSecurityMutexTails.get(lockKey) === tail) {
+            this.channelSecurityMutexTails.delete(lockKey);
           }
         }
       });
@@ -475,6 +497,7 @@ export class AlertChannelDeliveryService {
       signalAt,
       timing,
       nowMs: this.clock.now().getTime(),
+      includeSegments: true,
     });
 
     const renderItems: PortfolioAlertRenderItem[] = portfolioDecoded.map(
@@ -599,6 +622,24 @@ function resolveLatestSignalAt(
 function truncate(error?: string): string | null {
   if (!error) return null;
   return error.length > MAX_LAST_ERROR ? error.slice(0, MAX_LAST_ERROR) : error;
+}
+
+function classifyDeliveryDurationOutcome(
+  result: ChannelSendResult,
+): DeliveryDurationOutcome {
+  if (result.status === SEND_STATUS_SENT) {
+    return 'sent';
+  }
+  if (result.errorCode === ERROR_CODE_HTTP_TIMEOUT) {
+    return 'timeout';
+  }
+  if (result.errorCode === ERROR_CODE_FEISHU_RATE_LIMITED) {
+    return 'rate_limited';
+  }
+  if (result.errorCode === ERROR_CODE_BARK_CIRCUIT_OPEN) {
+    return 'circuit_open';
+  }
+  return 'failed';
 }
 
 function toNotificationChannel(

@@ -411,4 +411,73 @@ describe('BarkChannelAdapter', () => {
       }),
     );
   });
+
+  it('N-09: classifies timeout as HTTP_TIMEOUT, trips fast circuit breaker after consecutive timeouts, and recovers after cooldown via controllable clock', async () => {
+    let nowMs = 1_700_000_000_000;
+    const clock = { now: () => new Date(nowMs) };
+    const timeoutErr = Object.assign(
+      new Error('The operation was aborted due to timeout'),
+      { name: 'TimeoutError' },
+    );
+    const transportFetch = jest
+      .fn()
+      .mockRejectedValueOnce(timeoutErr)
+      .mockRejectedValueOnce(timeoutErr)
+      .mockResolvedValueOnce(jsonResponse({ code: 200, message: 'ok' }));
+
+    const adapter = new BarkChannelAdapter(
+      configStub({
+        BARK_ENABLED: true,
+        BARK_SERVER_URL: 'http://100.69.134.7:8080',
+        BARK_DEVICE_KEY: 'dk-cb',
+        BARK_CIRCUIT_FAILURE_THRESHOLD: 2,
+        BARK_CIRCUIT_COOLDOWN_MS: 30_000,
+      }),
+      { fetch: transportFetch },
+      clock,
+    );
+
+    // 1st timeout -> HTTP_TIMEOUT, circuit still closed
+    const r1 = await adapter.send({ text: 'alert 1' });
+    expect(r1).toEqual(
+      expect.objectContaining({
+        status: 'transient_failure',
+        errorCode: 'HTTP_TIMEOUT',
+      }),
+    );
+    expect(adapter.getCircuitState().isOpen).toBe(false);
+
+    // 2nd consecutive timeout -> trips circuit breaker for 30s
+    const r2 = await adapter.send({ text: 'alert 2' });
+    expect(r2).toEqual(
+      expect.objectContaining({
+        status: 'transient_failure',
+        errorCode: 'HTTP_TIMEOUT',
+      }),
+    );
+    expect(adapter.getCircuitState().isOpen).toBe(true);
+    expect(transportFetch).toHaveBeenCalledTimes(2);
+
+    // During cooldown -> fast-degraded immediately with 0 HTTP calls
+    nowMs += 10_000;
+    const r3 = await adapter.send({ text: 'alert 3' });
+    expect(r3).toEqual(
+      expect.objectContaining({
+        status: 'transient_failure',
+        errorCode: 'BARK_CIRCUIT_OPEN',
+      }),
+    );
+    expect(transportFetch).toHaveBeenCalledTimes(2);
+
+    // Cooldown expires -> half-open probe succeeds and resets circuit
+    nowMs += 20_000;
+    const r4 = await adapter.send({ text: 'alert 4' });
+    expect(r4).toEqual({ status: 'sent' });
+    expect(transportFetch).toHaveBeenCalledTimes(3);
+    expect(adapter.getCircuitState()).toEqual({
+      isOpen: false,
+      consecutiveTimeouts: 0,
+      openUntilMs: 0,
+    });
+  });
 });

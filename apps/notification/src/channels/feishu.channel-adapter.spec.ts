@@ -335,4 +335,51 @@ describe('FeishuChannelAdapter', () => {
     );
     expect(globalFetchSpy).not.toHaveBeenCalled();
   });
+
+  it('N-09: classifies HTTP 429 and frequency-limit codes (19030/11232) as FEISHU_RATE_LIMITED and timeout errors as HTTP_TIMEOUT', async () => {
+    const cancel = jest.fn().mockResolvedValue(undefined);
+    const transportFetch = jest
+      .fn()
+      .mockResolvedValueOnce({ ok: false, status: 429, body: { cancel } })
+      .mockResolvedValueOnce(
+        jsonResponse({ code: 11232, msg: 'frequency limited' }),
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error('The operation was aborted due to timeout'), {
+          name: 'TimeoutError',
+        }),
+      );
+    const adapter = new FeishuChannelAdapter(
+      configStub({
+        FEISHU_TRADE_WEBHOOK_URL: 'https://open.feishu.cn/hook/trade',
+      }),
+      'NOTIFICATION_FEISHU_WEBHOOK',
+      'NOTIFICATION_FEISHU_SECRET',
+      null,
+      { fetch: transportFetch },
+    );
+
+    const r429 = await adapter.send({ text: 'rate limit 429' });
+    expect(r429).toEqual({
+      status: 'transient_failure',
+      errorCode: 'FEISHU_RATE_LIMITED',
+      error: 'Feishu HTTP 429',
+    });
+
+    const rCode = await adapter.send({ text: 'rate limit code' });
+    expect(rCode).toEqual(
+      expect.objectContaining({
+        status: 'transient_failure',
+        errorCode: 'FEISHU_RATE_LIMITED',
+      }),
+    );
+
+    const rTimeout = await adapter.send({ text: 'timeout' });
+    expect(rTimeout).toEqual(
+      expect.objectContaining({
+        status: 'transient_failure',
+        errorCode: 'HTTP_TIMEOUT',
+      }),
+    );
+  });
 });

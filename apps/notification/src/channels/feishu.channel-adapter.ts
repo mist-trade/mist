@@ -13,10 +13,12 @@ import type {
 import {
   DEFAULT_NOTIFICATION_HTTP_TRANSPORT,
   NOTIFICATION_HTTP_TRANSPORT,
+  isHttpTimeoutError,
   type NotificationHttpTransport,
 } from './notification-http-transport';
 
 const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
+const HTTP_STATUS_TOO_MANY_REQUESTS = 429;
 
 interface FeishuWebhookResponse {
   StatusCode?: number;
@@ -27,8 +29,9 @@ interface FeishuWebhookResponse {
 
 // Feishu webhook codes that indicate a permanent config/auth error (do not retry).
 // 19024 = invalid webhook token, 19021 = invalid timestamp, 230002 = signature mismatch.
-// Others (e.g. 19030 rate-limit) are transient (BullMQ retries -> dead-letter).
+// Others (e.g. 19030 / 11232 / 9499 rate-limit) are transient (BullMQ retries -> dead-letter).
 const PERMANENT_CODES = new Set<number>([19021, 19024, 230002]);
+const RATE_LIMIT_CODES = new Set<number>([19030, 11232, 9499]);
 
 /**
  * Feishu (group custom-bot) channel adapter via the official webhook.
@@ -102,6 +105,13 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       });
       if (!res.ok) {
         await res.body?.cancel().catch(() => undefined);
+        if (res.status === HTTP_STATUS_TOO_MANY_REQUESTS) {
+          return {
+            status: 'transient_failure',
+            errorCode: 'FEISHU_RATE_LIMITED',
+            error: `Feishu HTTP ${res.status}`,
+          };
+        }
         return {
           status: 'transient_failure',
           error: `Feishu HTTP ${res.status}`,
@@ -118,13 +128,18 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         return { status: 'sent' };
       }
       const permanent = code !== undefined && PERMANENT_CODES.has(code);
+      const rateLimited = code !== undefined && RATE_LIMIT_CODES.has(code);
       return {
         status: permanent ? 'permanent_failure' : 'transient_failure',
+        ...(rateLimited ? { errorCode: 'FEISHU_RATE_LIMITED' as const } : {}),
         error: `Feishu code=${code ?? '?'} msg=${json.msg ?? json.StatusMessage ?? ''}`,
       };
     } catch (error) {
       return {
         status: 'transient_failure',
+        ...(isHttpTimeoutError(error)
+          ? { errorCode: 'HTTP_TIMEOUT' as const }
+          : {}),
         error: toErrorMessage(error),
       };
     }
