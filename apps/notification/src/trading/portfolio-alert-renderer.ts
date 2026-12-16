@@ -20,7 +20,11 @@ import {
   type PortfolioAlertPayloadV1,
 } from '@app/contracts';
 import { liToYuan } from '@app/strategy';
-import { formatShanghaiDateTimeString, MINUTES_PER_HOUR } from '@app/timezone';
+import {
+  ASIA_SHANGHAI_TIMEZONE,
+  formatShanghaiDateTimeString,
+  MINUTES_PER_HOUR,
+} from '@app/timezone';
 import type {
   BarkNotificationLevel,
   NotificationSeverity,
@@ -45,7 +49,7 @@ export const PORTFOLIO_LABEL_OVERNIGHT_FILL_RECEIPT =
 export const PORTFOLIO_LABEL_REBALANCE_BATCH = '【组合调仓执行指令】';
 export const PORTFOLIO_LABEL_REBALANCE_FILL_BATCH = '【组合批量虚拟成交】';
 export const PORTFOLIO_LABEL_INTRADAY_RISK_RETREAT = '【盘中紧急风控撤退】';
-export const PORTFOLIO_TIMEZONE_LABEL = 'Asia/Shanghai';
+export const PORTFOLIO_TIMEZONE_LABEL = ASIA_SHANGHAI_TIMEZONE;
 export const AUCTION_ORDER_HINT = '先卖防御释放资金 → 再买目标标的';
 export const REBALANCE_ORDER_HINT = '先卖释放资金 → 再买目标标的';
 export const BROAD_INDEX_AUCTION_NOTE =

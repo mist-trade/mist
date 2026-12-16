@@ -1,9 +1,10 @@
 import {
+  ASIA_SHANGHAI_TIMEZONE,
   formatShanghaiDateString,
   formatShanghaiDateTimeSecondsString,
 } from '@app/timezone';
 
-export const DIAGNOSTICS_TIMEZONE_LABEL = 'Asia/Shanghai' as const;
+export const DIAGNOSTICS_TIMEZONE_LABEL = ASIA_SHANGHAI_TIMEZONE;
 
 export interface DeliveryTimingContext {
   readonly enqueuedAtMs?: number;
