@@ -54,6 +54,7 @@ import type {
   ExecuteInternalNettingInput,
   ExecuteInternalNettingResult,
   ExecuteSellsResult,
+  MultiAssetBrokerCheckpoint,
   MultiAssetBrokerOptions,
 } from './broker.types';
 
@@ -248,6 +249,221 @@ export class MultiAssetBroker {
 
   getLotSizeBySecurity(): SecurityLotSizeMap {
     return new Map(this.lotSizeBySecurity);
+  }
+
+  getFeeConfig(): FeeConfigLi | undefined {
+    return this.feeConfig;
+  }
+
+  /**
+   * 导出撮合层内部运行态检查点（覆盖前收价、最新收盘价、交易日、顺延卖单与委托序号）。
+   */
+  createCheckpoint(): MultiAssetBrokerCheckpoint {
+    const deferredCopy = new Map<string, DeferredSellOrder>();
+    for (const [key, deferred] of this.deferredSellByKey) {
+      deferredCopy.set(
+        key,
+        Object.freeze({
+          status: 'DEFERRED' as const,
+          order: Object.freeze({
+            ...deferred.order,
+            sizing: Object.freeze({ ...deferred.order.sizing }),
+          }),
+          reason: deferred.reason,
+          submittedAt: new Date(deferred.submittedAt.getTime()),
+          lastCheckedAt: new Date(deferred.lastCheckedAt.getTime()),
+        }),
+      );
+    }
+
+    return Object.freeze({
+      dailyPreCloseMap: new Map(this.dailyPreCloseMap),
+      lastBarCloseMap: new Map(this.lastBarCloseMap),
+      lastBarDayMap: new Map(this.lastBarDayMap),
+      deferredSellByKey: deferredCopy,
+      orderSequence: this.orderSequence,
+    });
+  }
+
+  /**
+   * 从检查点原子恢复撮合层运行态（先全量 fail-closed 校验，出错不污染当前态）。
+   */
+  restoreCheckpoint(checkpoint: MultiAssetBrokerCheckpoint): void {
+    if (!checkpoint || typeof checkpoint !== 'object') {
+      throw new InvalidBrokerOrderError(
+        'MultiAssetBrokerCheckpoint must be a non-null object',
+      );
+    }
+    if (!(checkpoint.dailyPreCloseMap instanceof Map)) {
+      throw new InvalidBrokerOrderError(
+        'MultiAssetBrokerCheckpoint.dailyPreCloseMap must be a Map',
+      );
+    }
+    if (!(checkpoint.lastBarCloseMap instanceof Map)) {
+      throw new InvalidBrokerOrderError(
+        'MultiAssetBrokerCheckpoint.lastBarCloseMap must be a Map',
+      );
+    }
+    if (!(checkpoint.lastBarDayMap instanceof Map)) {
+      throw new InvalidBrokerOrderError(
+        'MultiAssetBrokerCheckpoint.lastBarDayMap must be a Map',
+      );
+    }
+    if (!(checkpoint.deferredSellByKey instanceof Map)) {
+      throw new InvalidBrokerOrderError(
+        'MultiAssetBrokerCheckpoint.deferredSellByKey must be a Map',
+      );
+    }
+    if (
+      typeof checkpoint.orderSequence !== 'number' ||
+      !Number.isSafeInteger(checkpoint.orderSequence) ||
+      checkpoint.orderSequence < 0
+    ) {
+      throw new InvalidBrokerOrderError(
+        `MultiAssetBrokerCheckpoint.orderSequence must be a non-negative safe integer, got ${String(checkpoint.orderSequence)}`,
+      );
+    }
+
+    const tradingDayPattern = /^\d{4}-\d{2}-\d{2}$/;
+    const nextPreClose = new Map<SecurityCode, number>();
+    for (const [code, price] of checkpoint.dailyPreCloseMap) {
+      assertValidSecurityCode(code);
+      if (typeof price !== 'number' || !Number.isFinite(price) || price <= 0) {
+        throw new InvalidBrokerOrderError(
+          `dailyPreCloseMap[${code}] must be a finite positive number, got ${String(price)}`,
+        );
+      }
+      nextPreClose.set(code, price);
+    }
+
+    const nextLastClose = new Map<SecurityCode, number>();
+    for (const [code, price] of checkpoint.lastBarCloseMap) {
+      assertValidSecurityCode(code);
+      if (typeof price !== 'number' || !Number.isFinite(price) || price <= 0) {
+        throw new InvalidBrokerOrderError(
+          `lastBarCloseMap[${code}] must be a finite positive number, got ${String(price)}`,
+        );
+      }
+      nextLastClose.set(code, price);
+    }
+
+    const nextLastDay = new Map<SecurityCode, string>();
+    for (const [code, day] of checkpoint.lastBarDayMap) {
+      assertValidSecurityCode(code);
+      if (typeof day !== 'string' || !tradingDayPattern.test(day)) {
+        throw new InvalidBrokerOrderError(
+          `lastBarDayMap[${code}] must be a YYYY-MM-DD trading day string, got ${JSON.stringify(day)}`,
+        );
+      }
+      nextLastDay.set(code, day);
+    }
+
+    const validDeferReasons = new Set<BrokerDeferReason>([
+      'SELL_DEFERRED_SUSPENDED',
+      'SELL_BLOCKED_LIMIT_DOWN',
+      'SELL_DEFERRED_T1_LOCKED',
+      'STOP_NOT_TRIGGERED',
+      'LIMIT_NOT_MET',
+      'MISSING_BAR',
+    ]);
+    const nextDeferred = new Map<string, DeferredSellOrder>();
+    for (const [rawKey, deferred] of checkpoint.deferredSellByKey) {
+      if (typeof rawKey !== 'string' || rawKey.length === 0) {
+        throw new InvalidBrokerOrderError(
+          `deferredSellByKey key must be a non-empty string`,
+        );
+      }
+      if (!deferred || typeof deferred !== 'object') {
+        throw new InvalidBrokerOrderError(
+          `deferredSellByKey[${rawKey}] must be a non-null object`,
+        );
+      }
+      if (deferred.status !== 'DEFERRED') {
+        throw new InvalidBrokerOrderError(
+          `deferredSellByKey[${rawKey}].status must be 'DEFERRED'`,
+        );
+      }
+      if (!validDeferReasons.has(deferred.reason)) {
+        throw new InvalidBrokerOrderError(
+          `deferredSellByKey[${rawKey}].reason is invalid: ${String(deferred.reason)}`,
+        );
+      }
+      if (
+        !(deferred.submittedAt instanceof Date) ||
+        Number.isNaN(deferred.submittedAt.getTime())
+      ) {
+        throw new InvalidBrokerOrderError(
+          `deferredSellByKey[${rawKey}].submittedAt must be a valid Date`,
+        );
+      }
+      if (
+        !(deferred.lastCheckedAt instanceof Date) ||
+        Number.isNaN(deferred.lastCheckedAt.getTime())
+      ) {
+        throw new InvalidBrokerOrderError(
+          `deferredSellByKey[${rawKey}].lastCheckedAt must be a valid Date`,
+        );
+      }
+      const order = deferred.order;
+      if (!order || typeof order !== 'object' || order.side !== 'SELL') {
+        throw new InvalidBrokerOrderError(
+          `deferredSellByKey[${rawKey}].order must be a SELL OrderRequest`,
+        );
+      }
+      assertValidStrategyId(order.strategyId);
+      assertValidSecurityCode(order.securityCode);
+      if (
+        order.stopPriceLi !== undefined &&
+        (typeof order.stopPriceLi !== 'bigint' || order.stopPriceLi <= 0n)
+      ) {
+        throw new InvalidBrokerOrderError(
+          `deferredSellByKey[${rawKey}].order.stopPriceLi must be a positive bigint`,
+        );
+      }
+      if (
+        order.limitPriceLi !== undefined &&
+        (typeof order.limitPriceLi !== 'bigint' || order.limitPriceLi <= 0n)
+      ) {
+        throw new InvalidBrokerOrderError(
+          `deferredSellByKey[${rawKey}].order.limitPriceLi must be a positive bigint`,
+        );
+      }
+      const canonicalKey = encodeStrategySecurityKey({
+        strategyId: order.strategyId,
+        securityCode: order.securityCode,
+      });
+      nextDeferred.set(
+        canonicalKey,
+        Object.freeze({
+          status: 'DEFERRED' as const,
+          order: Object.freeze({
+            ...order,
+            sizing: Object.freeze({ ...order.sizing }),
+          }),
+          reason: deferred.reason,
+          submittedAt: new Date(deferred.submittedAt.getTime()),
+          lastCheckedAt: new Date(deferred.lastCheckedAt.getTime()),
+        }),
+      );
+    }
+
+    this.dailyPreCloseMap.clear();
+    for (const [k, v] of nextPreClose) {
+      this.dailyPreCloseMap.set(k, v);
+    }
+    this.lastBarCloseMap.clear();
+    for (const [k, v] of nextLastClose) {
+      this.lastBarCloseMap.set(k, v);
+    }
+    this.lastBarDayMap.clear();
+    for (const [k, v] of nextLastDay) {
+      this.lastBarDayMap.set(k, v);
+    }
+    this.deferredSellByKey.clear();
+    for (const [k, v] of nextDeferred) {
+      this.deferredSellByKey.set(k, v);
+    }
+    this.orderSequence = checkpoint.orderSequence;
   }
 
   setLotSizeBySecurity(

@@ -451,4 +451,321 @@ describe('Arbiter Layer ([3A] PriorityStrategyBudgetArbiter)', () => {
     expect(p3).toBeCloseTo(0.55, 12);
     expect(p1 + p2 + p3).toBeLessThanOrEqual(0.9 + 1e-12);
   });
+
+  it('v2 (a): Tier 100 exclusive preemptLowerMode PREEMPT_LIQUIDATE overrides arbiter FREEZE_NEW_ONLY, while Tier 50/40 stay FREEZE_NEW_ONLY', () => {
+    const arbiter = new PriorityStrategyBudgetArbiter({
+      preemptionMode: 'FREEZE_NEW_ONLY',
+      rules: [
+        {
+          strategyId: 'tier100',
+          priority: 100,
+          maxBudgetRatio: 1.0,
+          exclusiveOnActive: true,
+          preemptLowerMode: 'PREEMPT_LIQUIDATE',
+        },
+        {
+          strategyId: 'tier50',
+          priority: 50,
+          maxBudgetRatio: 0.6,
+          exclusiveOnActive: false,
+        },
+        {
+          strategyId: 'tier40',
+          priority: 40,
+          maxBudgetRatio: 0.5,
+          exclusiveOnActive: false,
+        },
+      ],
+    });
+
+    const ledger = new PortfolioLedger({
+      cashPoolMode: 'SHARED_POOL',
+      initialCashLi: 100_000_000n,
+      initialEffectiveTime: day1,
+    });
+    ledger.recordBuyFill({
+      strategyId: 'tier40',
+      securityCode: '510500.SH',
+      shares: 4000,
+      priceLi: 5000n,
+      effectiveTime: day1,
+      entryAnchors: anchors,
+      feesLi: 0n,
+    });
+    ledger.settleDayClose(day1);
+
+    const dirs = arbiter.arbitrate({
+      slice: makeSlice(day2),
+      tickKind: 'EOD_SENTINEL_1450',
+      alphaIntentsByStrategy: new Map([
+        ['tier100', [makeBuyIntent('tier100', '510300.SH', day2)]],
+        ['tier50', [makeBuyIntent('tier50', '510300.SH', day2)]],
+      ]),
+      ledger: ledger.snapshot(day2),
+    });
+
+    expect(dirs.get('tier100')?.allowNewEntries).toBe(true);
+    expect(dirs.get('tier50')?.forceLiquidateNonLocked).toBe(true);
+    expect(dirs.get('tier50')?.preemptionMode).toBe('PREEMPT_LIQUIDATE');
+    expect(dirs.get('tier40')?.forceLiquidateNonLocked).toBe(true);
+    expect(dirs.get('tier40')?.maxBudgetRatio).toBe(0);
+    expect(dirs.get('tier40')?.preemptionMode).toBe('PREEMPT_LIQUIDATE');
+
+    // When Tier 100 is idle, Tier 50/40 use arbiter FREEZE_NEW_ONLY
+    const dirsNoTier100 = arbiter.arbitrate({
+      slice: makeSlice(day2),
+      tickKind: 'EOD_SENTINEL_1450',
+      alphaIntentsByStrategy: new Map([
+        ['tier50', [makeBuyIntent('tier50', '510300.SH', day2)]],
+      ]),
+      ledger: ledger.snapshot(day2),
+    });
+    expect(dirsNoTier100.get('tier50')?.preemptionMode).toBe('FREEZE_NEW_ONLY');
+    expect(dirsNoTier100.get('tier40')?.forceLiquidateNonLocked).toBe(false);
+    expect(dirsNoTier100.get('tier40')?.preemptionMode).toBe('FREEZE_NEW_ONLY');
+  });
+
+  it('v2 (b): quotaExhaustedMode PREEMPT_LIQUIDATE lets Tier 30 bond liquidate when higher non-exclusive tier uses 100% quota while Tier 40 keeps FREEZE_NEW_ONLY', () => {
+    const arbiter = new PriorityStrategyBudgetArbiter({
+      preemptionMode: 'FREEZE_NEW_ONLY',
+      rules: [
+        {
+          strategyId: 'tier60',
+          priority: 60,
+          maxBudgetRatio: 1.0,
+          exclusiveOnActive: false,
+        },
+        {
+          strategyId: 'tier40-dual',
+          priority: 40,
+          maxBudgetRatio: 1.0,
+          exclusiveOnActive: false,
+        },
+        {
+          strategyId: 'tier30-bond',
+          priority: 30,
+          maxBudgetRatio: 1.0,
+          exclusiveOnActive: false,
+          quotaExhaustedMode: 'PREEMPT_LIQUIDATE',
+        },
+      ],
+    });
+
+    const ledger = new PortfolioLedger({
+      cashPoolMode: 'SHARED_POOL',
+      initialCashLi: 100_000_000n,
+      initialEffectiveTime: day1,
+    });
+    ledger.recordBuyFill({
+      strategyId: 'tier40-dual',
+      securityCode: '510300.SH',
+      shares: 5000,
+      priceLi: 4000n,
+      effectiveTime: day1,
+      entryAnchors: anchors,
+      feesLi: 0n,
+    });
+    ledger.recordBuyFill({
+      strategyId: 'tier30-bond',
+      securityCode: '510500.SH',
+      shares: 4000,
+      priceLi: 5000n,
+      effectiveTime: day1,
+      entryAnchors: anchors,
+      feesLi: 0n,
+    });
+    ledger.settleDayClose(day1);
+
+    const dirs = arbiter.arbitrate({
+      slice: makeSlice(day2),
+      tickKind: 'EOD_SENTINEL_1450',
+      alphaIntentsByStrategy: new Map([
+        ['tier60', [makeBuyIntent('tier60', '510300.SH', day2)]],
+      ]),
+      ledger: ledger.snapshot(day2),
+    });
+
+    expect(dirs.get('tier60')?.allowNewEntries).toBe(true);
+    expect(dirs.get('tier40-dual')?.allowNewEntries).toBe(false);
+    expect(dirs.get('tier40-dual')?.forceLiquidateNonLocked).toBe(false);
+    expect(dirs.get('tier40-dual')?.preemptionMode).toBe('FREEZE_NEW_ONLY');
+    expect(dirs.get('tier30-bond')?.allowNewEntries).toBe(false);
+    expect(dirs.get('tier30-bond')?.forceLiquidateNonLocked).toBe(true);
+    expect(dirs.get('tier30-bond')?.maxBudgetRatio).toBe(0);
+    expect(dirs.get('tier30-bond')?.preemptionMode).toBe('PREEMPT_LIQUIDATE');
+  });
+
+  it('v2 (c): regimePredicate false with regimeExitMode LIQUIDATE_NON_LOCKED forces liquidation and does not deduct held from lower tiers', () => {
+    const arbiter = new PriorityStrategyBudgetArbiter({
+      rules: [
+        {
+          strategyId: 'bull-only',
+          priority: 100,
+          maxBudgetRatio: 1.0,
+          regimePredicate: (bb) => bb.get(REGIME_KEY) === 'BULL',
+          regimeExitMode: 'LIQUIDATE_NON_LOCKED',
+        },
+        {
+          strategyId: 'bear-bond',
+          priority: 50,
+          maxBudgetRatio: 1.0,
+          exclusiveOnActive: false,
+        },
+      ],
+    });
+
+    const ledger = new PortfolioLedger({
+      cashPoolMode: 'SHARED_POOL',
+      initialCashLi: 100_000_000n,
+      initialEffectiveTime: day1,
+    });
+    // bull-only holds 50% equity (unlocked)
+    ledger.recordBuyFill({
+      strategyId: 'bull-only',
+      securityCode: '510500.SH',
+      shares: 10_000,
+      priceLi: 5000n,
+      effectiveTime: day1,
+      entryAnchors: anchors,
+      feesLi: 0n,
+    });
+    ledger.settleDayClose(day1);
+
+    const dirs = arbiter.arbitrate({
+      slice: makeSlice(day2, 'BEAR'),
+      tickKind: 'EOD_SENTINEL_1450',
+      alphaIntentsByStrategy: new Map([
+        ['bear-bond', [makeBuyIntent('bear-bond', '510300.SH', day2)]],
+      ]),
+      ledger: ledger.snapshot(day2),
+    });
+
+    expect(dirs.get('bull-only')?.allowNewEntries).toBe(false);
+    expect(dirs.get('bull-only')?.forceLiquidateNonLocked).toBe(true);
+    expect(dirs.get('bull-only')?.maxBudgetRatio).toBe(0);
+    expect(dirs.get('bull-only')?.reason).toBe('regime_blocked');
+    // Lower tier gets full 1.0 budget because unlocked held was NOT deducted
+    expect(dirs.get('bear-bond')?.allowNewEntries).toBe(true);
+    expect(dirs.get('bear-bond')?.maxBudgetRatio).toBeCloseTo(1.0, 12);
+  });
+
+  it('v2 (d): drainBeforeActivate freezes incoming strategy while blocker holds open T+1 shares, then unblocks once flat', () => {
+    const arbiter = new PriorityStrategyBudgetArbiter({
+      rules: [
+        {
+          strategyId: 'exiting',
+          priority: 80,
+          maxBudgetRatio: 0.5,
+          exclusiveOnActive: false,
+        },
+        {
+          strategyId: 'entering',
+          priority: 50,
+          maxBudgetRatio: 0.5,
+          exclusiveOnActive: false,
+          drainBeforeActivate: ['exiting'],
+        },
+      ],
+    });
+
+    const ledger = new PortfolioLedger({
+      cashPoolMode: 'SHARED_POOL',
+      initialCashLi: 100_000_000n,
+      initialEffectiveTime: day1,
+    });
+    // Day 1: exiting holds open shares (T+1 locked)
+    ledger.recordBuyFill({
+      strategyId: 'exiting',
+      securityCode: '510300.SH',
+      shares: 5000,
+      priceLi: 4000n,
+      effectiveTime: day1,
+      entryAnchors: anchors,
+      feesLi: 0n,
+    });
+
+    const blockedDirs = arbiter.arbitrate({
+      slice: makeSlice(day1),
+      tickKind: 'EOD_SENTINEL_1450',
+      alphaIntentsByStrategy: new Map([
+        ['entering', [makeBuyIntent('entering', '510500.SH', day1)]],
+      ]),
+      ledger: ledger.snapshot(day1),
+    });
+    expect(blockedDirs.get('entering')?.allowNewEntries).toBe(false);
+    expect(blockedDirs.get('entering')?.forceLiquidateNonLocked).toBe(false);
+    expect(blockedDirs.get('entering')?.reason).toBe('draining:exiting');
+
+    // Day 2: exiting sells everything -> entering activates
+    ledger.settleDayClose(day1);
+    ledger.recordSellFill({
+      strategyId: 'exiting',
+      securityCode: '510300.SH',
+      shares: 5000,
+      priceLi: 4000n,
+      effectiveTime: day2,
+      feesLi: 0n,
+    });
+
+    const unblockedDirs = arbiter.arbitrate({
+      slice: makeSlice(day2),
+      tickKind: 'EOD_SENTINEL_1450',
+      alphaIntentsByStrategy: new Map([
+        ['entering', [makeBuyIntent('entering', '510500.SH', day2)]],
+      ]),
+      ledger: ledger.snapshot(day2),
+    });
+    expect(unblockedDirs.get('entering')?.allowNewEntries).toBe(true);
+    expect(unblockedDirs.get('entering')?.reason).toBe('active_granted');
+  });
+
+  it('v2 (e): reserveFullCapWhenActive reserves full capUnits instead of shrunken held value', () => {
+    const arbiter = new PriorityStrategyBudgetArbiter({
+      rules: [
+        {
+          strategyId: 'reserved-tier',
+          priority: 80,
+          maxBudgetRatio: 0.6,
+          exclusiveOnActive: false,
+          reserveFullCapWhenActive: true,
+        },
+        {
+          strategyId: 'lower-tier',
+          priority: 40,
+          maxBudgetRatio: 1.0,
+          exclusiveOnActive: false,
+        },
+      ],
+    });
+
+    const ledger = new PortfolioLedger({
+      cashPoolMode: 'SHARED_POOL',
+      initialCashLi: 100_000_000n,
+      initialEffectiveTime: day1,
+    });
+    // reserved-tier holds only 20% of equity (e.g. after drawdown), with no new buy intent
+    ledger.recordBuyFill({
+      strategyId: 'reserved-tier',
+      securityCode: '510500.SH',
+      shares: 4000,
+      priceLi: 5000n,
+      effectiveTime: day1,
+      entryAnchors: anchors,
+      feesLi: 0n,
+    });
+    ledger.settleDayClose(day1);
+
+    const dirs = arbiter.arbitrate({
+      slice: makeSlice(day2),
+      tickKind: 'EOD_SENTINEL_1450',
+      alphaIntentsByStrategy: new Map([
+        ['lower-tier', [makeBuyIntent('lower-tier', '510300.SH', day2)]],
+      ]),
+      ledger: ledger.snapshot(day2),
+    });
+
+    // reserved-tier reserves full 0.6, leaving only 0.4 for lower-tier
+    expect(dirs.get('reserved-tier')?.maxBudgetRatio).toBeCloseTo(0.6, 12);
+    expect(dirs.get('lower-tier')?.maxBudgetRatio).toBeCloseTo(0.4, 12);
+  });
 });

@@ -10,5 +10,6 @@ export * from './optimizer';
 export * from './exit';
 export * from './rebalancer';
 export * from './broker';
+export * from './checkpoint';
 export * from './engine';
 export * from './realtime';

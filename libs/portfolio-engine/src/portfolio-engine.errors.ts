@@ -117,3 +117,9 @@ export class InvalidPortfolioEngineConfigError extends PortfolioEngineError {
     super('INVALID_PORTFOLIO_ENGINE_CONFIG', message);
   }
 }
+
+export class InvalidEngineCheckpointError extends PortfolioEngineError {
+  constructor(message: string) {
+    super('INVALID_ENGINE_CHECKPOINT', message);
+  }
+}

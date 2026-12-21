@@ -19,6 +19,15 @@ import type {
 } from '../broker/broker.types';
 import { MultiAssetBroker } from '../broker/multi-asset-broker';
 import {
+  assertValidEngineStateCheckpointStructure,
+  computeEngineManifestHash,
+  ENGINE_STATE_CHECKPOINT_SCHEMA_VERSION,
+  type EngineStateCheckpointV1,
+  type ExportEngineStateCheckpointOptions,
+  type PendingNextBarBatchCheckpoint,
+  type RestoreEngineStateCheckpointOptions,
+} from '../checkpoint/engine-state-checkpoint';
+import {
   assertValidSecurityCode,
   assertValidStrategyId,
   decodeStrategySecurityKey,
@@ -49,7 +58,10 @@ import {
   InMemoryRiskLockoutRegistry,
   mergeLockoutIntoBuyableMask,
 } from '../lockout/risk-lockout-registry';
-import { InvalidPortfolioEngineConfigError } from '../portfolio-engine.errors';
+import {
+  InvalidEngineCheckpointError,
+  InvalidPortfolioEngineConfigError,
+} from '../portfolio-engine.errors';
 import { AllInSingleAssetSizer } from '../rebalancer/all-in-single-asset.sizer';
 import {
   compareOrderRequestsDeterministic,
@@ -403,6 +415,235 @@ export class PortfolioEngine {
 
   getDailyNavSeries(): readonly DailyNavPointLi[] {
     return Object.freeze([...this.dailyNavByDay.values()]);
+  }
+
+  computeManifestHash(): string {
+    const mergedT0 = new Set<SecurityCode>([
+      ...this.t0SecurityCodes,
+      ...this.ledger.getT0SecurityCodes(),
+    ]);
+    return computeEngineManifestHash({
+      strategyIds: this.strategies.map((cfg) => cfg.strategyId),
+      t0SecurityCodes: mergedT0,
+      cashPoolMode: this.ledger.cashPoolMode,
+      nettingMode: this.ledger.nettingMode,
+      lotSizeBySecurity: this.lotSizeBySecurity,
+      executionMode: this.executionMode,
+      feeConfig: this.broker.getFeeConfig(),
+    });
+  }
+
+  /**
+   * 导出引擎级原子状态检查点（含 ledger / broker / exitStateStore / lockoutRegistry 及引擎自身循环态）。
+   */
+  exportStateCheckpoint(
+    options: ExportEngineStateCheckpointOptions = {},
+  ): EngineStateCheckpointV1 {
+    const manifestHash = options.manifestHash ?? this.computeManifestHash();
+    const createdAtIso = options.createdAtIso ?? new Date().toISOString();
+
+    const pendingCheckpoint: PendingNextBarBatchCheckpoint | null =
+      this.pendingNextBarBatch === null
+        ? null
+        : Object.freeze({
+            signalTime: new Date(this.pendingNextBarBatch.signalTime.getTime()),
+            finalIntents: Object.freeze(
+              this.pendingNextBarBatch.finalIntents.map((intent) =>
+                Object.freeze({
+                  ...intent,
+                  effectiveTime: new Date(intent.effectiveTime.getTime()),
+                }),
+              ),
+            ),
+            sellOrders: Object.freeze(
+              this.pendingNextBarBatch.sellOrders.map((order) =>
+                Object.freeze({
+                  ...order,
+                  sizing: Object.freeze({ ...order.sizing }),
+                }),
+              ),
+            ),
+            presizedCashBufferBuys: Object.freeze(
+              this.pendingNextBarBatch.presizedCashBufferBuys.map((order) =>
+                Object.freeze({
+                  ...order,
+                  sizing: Object.freeze({ ...order.sizing }),
+                }),
+              ),
+            ),
+            presizedBuyKeys: new Set(this.pendingNextBarBatch.presizedBuyKeys),
+            signalTimeByKey: new Map(
+              [...this.pendingNextBarBatch.signalTimeByKey.entries()].map(
+                ([k, v]) => [k, new Date(v.getTime())],
+              ),
+            ),
+          });
+
+    const ledgerCheckpoint = this.ledger.createCheckpoint();
+    const checkpoint: EngineStateCheckpointV1 = {
+      schemaVersion: ENGINE_STATE_CHECKPOINT_SCHEMA_VERSION,
+      manifestHash,
+      createdAtIso,
+      ...(options.runtime !== undefined
+        ? {
+            runtime: Object.freeze({
+              lastCommittedEffectiveMs:
+                options.runtime.lastCommittedEffectiveMs,
+              lastCommittedTickPriority:
+                options.runtime.lastCommittedTickPriority,
+              lastMinuteBarTimestampMsBySecurity: new Map(
+                options.runtime.lastMinuteBarTimestampMsBySecurity,
+              ),
+            }),
+          }
+        : {}),
+      engine: Object.freeze({
+        currentTradingDay: this.currentTradingDay,
+        lastSettledTradingDay: this.lastSettledTradingDay,
+        intradayTickCodesOnCurrentDay: new Set(
+          this.intradayTickCodesOnCurrentDay,
+        ),
+        pendingNextBarBatch: pendingCheckpoint,
+      }),
+      broker: this.broker.createCheckpoint(),
+      ledger: Object.freeze({
+        ...ledgerCheckpoint,
+        t0SecurityCodes: this.ledger.getT0SecurityCodes(),
+      }),
+      exitStateStore: this.exitStateStore.createCheckpoint(),
+      lockoutRegistry: this.lockoutRegistry.snapshot(),
+      ...(options.pluginStates !== undefined
+        ? { pluginStates: options.pluginStates }
+        : {}),
+    };
+
+    assertValidEngineStateCheckpointStructure(checkpoint);
+    return Object.freeze(checkpoint);
+  }
+
+  /**
+   * 原子恢复引擎级状态检查点：
+   * 全部校验通过后再原子替换内存态；任意子组件失败均自动回滚，绝不污染当前态。
+   * 注意：外部元数据注册（如 `broker.registerSecurity`）必须在调用本方法**之前**完成，
+   * 否则静态 `preClose` 会覆盖快照中的动态 `dailyPreCloseMap`。
+   */
+  restoreStateCheckpoint(
+    checkpoint: EngineStateCheckpointV1,
+    options: RestoreEngineStateCheckpointOptions = {},
+  ): void {
+    assertValidEngineStateCheckpointStructure(checkpoint);
+
+    const verifyManifest = options.verifyManifestHash !== false;
+    if (verifyManifest) {
+      const expectedHash =
+        options.expectedManifestHash ?? this.computeManifestHash();
+      if (checkpoint.manifestHash !== expectedHash) {
+        throw new InvalidEngineCheckpointError(
+          `Checkpoint manifestHash mismatch: expected ${expectedHash}, got ${checkpoint.manifestHash}`,
+        );
+      }
+    }
+
+    const nextIntradayCodes = new Set<SecurityCode>();
+    for (const code of checkpoint.engine.intradayTickCodesOnCurrentDay) {
+      assertValidSecurityCode(code);
+      nextIntradayCodes.add(code);
+    }
+
+    const nextPending: PendingNextBarBatch | null =
+      checkpoint.engine.pendingNextBarBatch === null
+        ? null
+        : {
+            signalTime: new Date(
+              checkpoint.engine.pendingNextBarBatch.signalTime.getTime(),
+            ),
+            finalIntents: Object.freeze(
+              checkpoint.engine.pendingNextBarBatch.finalIntents.map(
+                (intent) => {
+                  assertValidStrategyId(intent.strategyId);
+                  assertValidSecurityCode(intent.securityCode);
+                  if (
+                    !(intent.effectiveTime instanceof Date) ||
+                    Number.isNaN(intent.effectiveTime.getTime())
+                  ) {
+                    throw new InvalidEngineCheckpointError(
+                      'pendingNextBarBatch.finalIntents[].effectiveTime must be a valid Date',
+                    );
+                  }
+                  return Object.freeze({
+                    ...intent,
+                    effectiveTime: new Date(intent.effectiveTime.getTime()),
+                  });
+                },
+              ),
+            ),
+            sellOrders: Object.freeze(
+              checkpoint.engine.pendingNextBarBatch.sellOrders.map((order) => {
+                assertValidStrategyId(order.strategyId);
+                assertValidSecurityCode(order.securityCode);
+                return Object.freeze({
+                  ...order,
+                  sizing: Object.freeze({ ...order.sizing }),
+                });
+              }),
+            ),
+            presizedCashBufferBuys: Object.freeze(
+              checkpoint.engine.pendingNextBarBatch.presizedCashBufferBuys.map(
+                (order) => {
+                  assertValidStrategyId(order.strategyId);
+                  assertValidSecurityCode(order.securityCode);
+                  return Object.freeze({
+                    ...order,
+                    sizing: Object.freeze({ ...order.sizing }),
+                  });
+                },
+              ),
+            ),
+            presizedBuyKeys: new Set(
+              checkpoint.engine.pendingNextBarBatch.presizedBuyKeys,
+            ),
+            signalTimeByKey: new Map(
+              [
+                ...checkpoint.engine.pendingNextBarBatch.signalTimeByKey.entries(),
+              ].map(([k, v]) => {
+                if (!(v instanceof Date) || Number.isNaN(v.getTime())) {
+                  throw new InvalidEngineCheckpointError(
+                    `pendingNextBarBatch.signalTimeByKey[${k}] must be a valid Date`,
+                  );
+                }
+                return [k, new Date(v.getTime())];
+              }),
+            ),
+          };
+
+    const prevLedger = this.ledger.createCheckpoint();
+    const prevBroker = this.broker.createCheckpoint();
+    const prevExitState = this.exitStateStore.createCheckpoint();
+    const prevLockout = this.lockoutRegistry.snapshot();
+
+    try {
+      this.ledger.restoreCheckpoint(checkpoint.ledger, {
+        t0SecurityCodes: checkpoint.ledger.t0SecurityCodes,
+        validateRegisteredStrategies: true,
+      });
+      this.broker.restoreCheckpoint(checkpoint.broker);
+      this.exitStateStore.restoreCheckpoint(checkpoint.exitStateStore);
+      this.lockoutRegistry.restore(checkpoint.lockoutRegistry);
+    } catch (error) {
+      this.ledger.restoreCheckpoint(prevLedger);
+      this.broker.restoreCheckpoint(prevBroker);
+      this.exitStateStore.restoreCheckpoint(prevExitState);
+      this.lockoutRegistry.restore(prevLockout);
+      throw error;
+    }
+
+    this.currentTradingDay = checkpoint.engine.currentTradingDay;
+    this.lastSettledTradingDay = checkpoint.engine.lastSettledTradingDay;
+    this.intradayTickCodesOnCurrentDay.clear();
+    for (const code of nextIntradayCodes) {
+      this.intradayTickCodesOnCurrentDay.add(code);
+    }
+    this.pendingNextBarBatch = nextPending;
   }
 
   /**

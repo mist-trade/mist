@@ -1,8 +1,11 @@
 import {
   buildOvernightAuctionGroupKey,
+  buildOvernightAuctionPortfolioGroupKey,
   buildPortfolioAlertDedupeKeyV1,
+  buildPortfolioAlertDedupeKeyV2,
   decodePortfolioAlertPayloadV1,
   groupAlertDeliveriesWithOvernightAuction,
+  isInternalNettingFillPayload,
   isIntradayUrgentRiskCutPayload,
   isOvernightAuctionIntentPayload,
   isOvernightAuctionSettlementFillPayload,
@@ -16,8 +19,10 @@ import {
   PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
   PORTFOLIO_ALERT_CONTRACT_VERSION,
   PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH,
+  PORTFOLIO_ALERT_DEDUPE_V2_PREFIX,
   PORTFOLIO_ALERT_EVENT_CATEGORIES,
   PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+  PORTFOLIO_ALERT_SETTLEMENT_INTERNAL_NETTING,
   PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
   PORTFOLIO_ALERT_SIGNAL_TYPE_MAX_LENGTH,
   PORTFOLIO_ID_MAX_LENGTH,
@@ -859,6 +864,148 @@ describe('portfolio-alert.contract (V1)', () => {
         },
       });
       expect(isIntradayUrgentRiskCutPayload(riskPayload!)).toBe(true);
+    });
+  });
+
+  describe('v2.0 contract upgrades', () => {
+    it('builds deterministic V2 dedupe keys with strategyId (supports colon and enforces <= 255 chars)', () => {
+      const base = {
+        definitionId: 26,
+        versionId: 3,
+        securityId: 401,
+        period: 1440,
+        tickKind: 'MARKET_CLOSE_1500',
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+        side: 'BUY' as const,
+        effectiveMs: 1797318000000,
+        ordinal: 0,
+      };
+      const k1 = buildPortfolioAlertDedupeKeyV2({
+        ...base,
+        strategyId: 'tier100:alpha',
+      });
+      const k2 = buildPortfolioAlertDedupeKeyV2({
+        ...base,
+        strategyId: 'tier100:beta',
+      });
+      expect(k1.startsWith(`${PORTFOLIO_ALERT_DEDUPE_V2_PREFIX}:`)).toBe(true);
+      expect(k1).not.toBe(k2);
+      expect(k1).toContain('tier100%3Aalpha');
+      expect(k1.length).toBeLessThanOrEqual(PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH);
+
+      const longKey = buildPortfolioAlertDedupeKeyV2({
+        ...base,
+        strategyId: `s:${'x'.repeat(400)}`,
+        tickKind: 'T'.repeat(200),
+      });
+      expect(longKey.length).toBeLessThanOrEqual(
+        PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH,
+      );
+      expect(
+        buildPortfolioAlertDedupeKeyV2({
+          ...base,
+          strategyId: `s:${'x'.repeat(400)}`,
+          tickKind: 'T'.repeat(200),
+        }),
+      ).toBe(longKey);
+
+      expect(() =>
+        buildPortfolioAlertDedupeKeyV2({ ...base, strategyId: '   ' }),
+      ).toThrow(TypeError);
+    });
+
+    it('decodes and identifies internal_netting fill payloads with zero fees and signed netAmountLi', () => {
+      const decoded = decodePortfolioAlertPayloadV1({
+        contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+        securityCode: '510300.SH',
+        period: 1440,
+        tickKind: 'MARKET_CLOSE_1500',
+        effectiveTime: '2026-12-16T07:01:00.000Z',
+        tradingDay: '2026-12-16',
+        strategyId: 'tier100',
+        fill: {
+          side: 'BUY',
+          quantity: 1000,
+          priceLi: '4000',
+          grossAmountLi: '4000000',
+          feesLi: '0',
+          netAmountLi: '-4000000',
+          fillTime: '2026-12-16T07:01:00.000Z',
+          settlementSource: PORTFOLIO_ALERT_SETTLEMENT_INTERNAL_NETTING,
+        },
+      });
+      expect(decoded).not.toBeNull();
+      expect(isInternalNettingFillPayload(decoded!)).toBe(true);
+      expect(isOvernightAuctionSettlementFillPayload(decoded!)).toBe(false);
+    });
+
+    it('groups overnight-auction intents across multiple definitionIds sharing the same portfolioId', () => {
+      const effectiveTime = new Date('2026-12-15T07:01:00.000Z');
+      const expectedKey = buildOvernightAuctionPortfolioGroupKey(
+        'etf-core',
+        effectiveTime.getTime(),
+      );
+      expect(expectedKey).toBe(
+        `overnight-auction:portfolio:etf-core:${effectiveTime.getTime()}`,
+      );
+
+      const result = groupAlertDeliveriesWithOvernightAuction([
+        {
+          item: { id: 1 },
+          definitionId: 26,
+          securityId: 501,
+          regularGroupKey: 'regular:501:1',
+          effectiveTime,
+          tradingDay: '2026-12-15',
+          portfolioAlertRaw: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
+            securityCode: '510300.SH',
+            period: 1440,
+            tickKind: 'MARKET_CLOSE_1500',
+            effectiveTime: effectiveTime.toISOString(),
+            tradingDay: '2026-12-15',
+            strategyId: 'tier40',
+            portfolioId: 'etf-core',
+            intent: {
+              side: 'SELL',
+              targetWeight: 0,
+              executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+            },
+          },
+        },
+        {
+          item: { id: 2 },
+          definitionId: 27,
+          securityId: 401,
+          regularGroupKey: 'regular:401:2',
+          effectiveTime,
+          tradingDay: '2026-12-15',
+          portfolioAlertRaw: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
+            securityCode: '511360.SH',
+            period: 1440,
+            tickKind: 'MARKET_CLOSE_1500',
+            effectiveTime: effectiveTime.toISOString(),
+            tradingDay: '2026-12-15',
+            strategyId: 'tier30',
+            portfolioId: 'etf-core',
+            intent: {
+              side: 'BUY',
+              targetWeight: 0.9,
+              executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+            },
+          },
+        },
+      ]);
+
+      expect(result).toHaveLength(1);
+      expect(result[0]?.groupKey).toBe(expectedKey);
+      expect(result[0]?.isOvernightAuction).toBe(true);
+      expect(result[0]?.descriptor.securityId).toBe(401);
+      expect(result[0]?.members.map((m) => m.id)).toEqual([1, 2]);
     });
   });
 });

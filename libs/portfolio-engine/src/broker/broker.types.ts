@@ -150,3 +150,11 @@ export interface ExecuteInternalNettingResult {
   readonly nettedSellSharesByKey: ReadonlyMap<string, number>;
   readonly nettedBuySharesByKey: ReadonlyMap<string, number>;
 }
+
+export interface MultiAssetBrokerCheckpoint {
+  readonly dailyPreCloseMap: ReadonlyMap<SecurityCode, number>;
+  readonly lastBarCloseMap: ReadonlyMap<SecurityCode, number>;
+  readonly lastBarDayMap: ReadonlyMap<SecurityCode, string>;
+  readonly deferredSellByKey: ReadonlyMap<string, DeferredSellOrder>;
+  readonly orderSequence: number;
+}

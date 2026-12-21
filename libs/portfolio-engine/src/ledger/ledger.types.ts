@@ -146,3 +146,10 @@ export interface PortfolioLedgerCheckpoint {
   readonly logicalPositions: ReadonlyMap<string, LogicalPositionState>;
   readonly physicalPositions: ReadonlyMap<SecurityCode, PhysicalPositionState>;
 }
+
+export interface PortfolioLedgerRestoreOptions {
+  readonly t0SecurityCodes?:
+    | readonly SecurityCode[]
+    | ReadonlySet<SecurityCode>;
+  readonly validateRegisteredStrategies?: boolean;
+}

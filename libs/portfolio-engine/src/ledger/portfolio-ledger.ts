@@ -37,6 +37,7 @@ import {
   type OrderRejectionInput,
   type PortfolioLedgerCheckpoint,
   type PortfolioLedgerOptions,
+  type PortfolioLedgerRestoreOptions,
   type SellFillInput,
   type SellFillReceipt,
   type StrategyCashTransferInput,
@@ -582,6 +583,12 @@ export class PortfolioLedger {
     assertValidSecurityCode(securityCode);
     return (
       this.t0SecurityCodes.size > 0 && this.t0SecurityCodes.has(securityCode)
+    );
+  }
+
+  getT0SecurityCodes(): readonly SecurityCode[] {
+    return Object.freeze(
+      [...this.t0SecurityCodes].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
     );
   }
 
@@ -1354,7 +1361,10 @@ export class PortfolioLedger {
   /**
    * 从检查点原子回滚账本状态（先全量校验模式与守恒不变量，违背则 fail-closed 且不污染当前状态）。
    */
-  restoreCheckpoint(checkpoint: PortfolioLedgerCheckpoint): void {
+  restoreCheckpoint(
+    checkpoint: PortfolioLedgerCheckpoint,
+    options?: PortfolioLedgerRestoreOptions,
+  ): void {
     if (checkpoint.cashPoolMode !== this.cashPoolMode) {
       throw new LedgerInvariantViolationError(
         `Checkpoint cashPoolMode mismatch: expected ${this.cashPoolMode}, got ${checkpoint.cashPoolMode}`,
@@ -1365,6 +1375,65 @@ export class PortfolioLedger {
         `Checkpoint nettingMode mismatch: expected ${this.nettingMode}, got ${checkpoint.nettingMode}`,
       );
     }
+
+    const checkpointT0Raw =
+      options?.t0SecurityCodes ??
+      (
+        checkpoint as PortfolioLedgerCheckpoint & {
+          readonly t0SecurityCodes?:
+            | readonly SecurityCode[]
+            | ReadonlySet<SecurityCode>;
+        }
+      ).t0SecurityCodes;
+    if (checkpointT0Raw !== undefined) {
+      const incomingT0 = new Set<SecurityCode>();
+      for (const code of checkpointT0Raw) {
+        assertValidSecurityCode(code);
+        incomingT0.add(code);
+      }
+      if (incomingT0.size !== this.t0SecurityCodes.size) {
+        throw new LedgerInvariantViolationError(
+          `Checkpoint t0SecurityCodes mismatch: expected [${[...this.t0SecurityCodes].sort().join(',')}], got [${[...incomingT0].sort().join(',')}]`,
+        );
+      }
+      for (const code of incomingT0) {
+        if (!this.t0SecurityCodes.has(code)) {
+          throw new LedgerInvariantViolationError(
+            `Checkpoint t0SecurityCodes mismatch: unexpected T+0 code ${code}`,
+          );
+        }
+      }
+    }
+
+    if (options?.validateRegisteredStrategies === true) {
+      const expectedStrategies = this.registeredStrategies;
+      const actualStrategies = checkpoint.registeredStrategies;
+      if (expectedStrategies === null && actualStrategies !== null) {
+        throw new LedgerInvariantViolationError(
+          'Checkpoint registeredStrategies mismatch: expected unrestricted (null), got restricted set',
+        );
+      }
+      if (expectedStrategies !== null && actualStrategies === null) {
+        throw new LedgerInvariantViolationError(
+          'Checkpoint registeredStrategies mismatch: expected restricted set, got unrestricted (null)',
+        );
+      }
+      if (expectedStrategies !== null && actualStrategies !== null) {
+        if (expectedStrategies.size !== actualStrategies.size) {
+          throw new LedgerInvariantViolationError(
+            `Checkpoint registeredStrategies mismatch: expected [${[...expectedStrategies].sort().join(',')}], got [${[...actualStrategies].sort().join(',')}]`,
+          );
+        }
+        for (const id of actualStrategies) {
+          if (!expectedStrategies.has(id)) {
+            throw new LedgerInvariantViolationError(
+              `Checkpoint registeredStrategies mismatch: unexpected strategyId ${id}`,
+            );
+          }
+        }
+      }
+    }
+
     assertValidDate(checkpoint.effectiveTime, 'checkpoint.effectiveTime');
 
     if (this.cashPoolMode === 'SHARED_POOL') {

@@ -16,6 +16,7 @@ import type { AlertDeliveryGroupDescriptor } from './strategy-alert-delivery.con
 export const PORTFOLIO_ALERT_CONTRACT_VERSION = 1 as const;
 export const PORTFOLIO_ALERT_CONTEXT_KEY = 'portfolioAlert' as const;
 export const PORTFOLIO_ALERT_DEDUPE_PREFIX = 'portfolio-v1' as const;
+export const PORTFOLIO_ALERT_DEDUPE_V2_PREFIX = 'portfolio-v2' as const;
 export const PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH = 255;
 export const PORTFOLIO_ALERT_SIGNAL_TYPE_MAX_LENGTH = 32;
 export const DEFAULT_PORTFOLIO_ID = 'default' as const;
@@ -61,10 +62,13 @@ export const PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_EXIT =
   'intraday_exit' as const;
 export const PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_ENTRY =
   'intraday_entry' as const;
+export const PORTFOLIO_ALERT_SETTLEMENT_INTERNAL_NETTING =
+  'internal_netting' as const;
 export const PORTFOLIO_ALERT_SETTLEMENT_SOURCES = Object.freeze([
   PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
   PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_EXIT,
   PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_ENTRY,
+  PORTFOLIO_ALERT_SETTLEMENT_INTERNAL_NETTING,
 ] as const);
 export type PortfolioAlertSettlementSource =
   (typeof PORTFOLIO_ALERT_SETTLEMENT_SOURCES)[number];
@@ -175,6 +179,11 @@ export interface PortfolioAlertDedupeKeyInputV1 {
   readonly ordinal?: number;
 }
 
+export interface PortfolioAlertDedupeKeyInputV2
+  extends PortfolioAlertDedupeKeyInputV1 {
+  readonly strategyId: string;
+}
+
 const VALID_CATEGORIES: ReadonlySet<string> = new Set(
   PORTFOLIO_ALERT_EVENT_CATEGORIES,
 );
@@ -189,6 +198,7 @@ const TRADING_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const NON_NEGATIVE_INT_STRING_PATTERN = /^\d+$/;
 const SIGNED_INT_STRING_PATTERN = /^-?\d+$/;
 const CONTROL_OR_WHITESPACE_PATTERN = /[\u0000-\u001f\u007f\s:]/;
+const CONTROL_OR_WHITESPACE_NO_COLON_PATTERN = /[\u0000-\u001f\u007f\s]/;
 const HASH_ALGORITHM = 'sha256';
 const HASH_HEX_LENGTH = 16;
 const HASH_PREFIX = 'h_';
@@ -572,6 +582,19 @@ export function isOvernightAuctionSettlementFillPayload(
 }
 
 /**
+ * 判断组合载荷是否为内部净额轧差结算回执（零外部规费、跨策略内部划转）。
+ */
+export function isInternalNettingFillPayload(
+  payload: PortfolioAlertPayloadV1,
+): boolean {
+  return (
+    isPortfolioFillCategory(payload.eventCategory) &&
+    payload.fill?.settlementSource ===
+      PORTFOLIO_ALERT_SETTLEMENT_INTERNAL_NETTING
+  );
+}
+
+/**
  * 构造 T 日 15:00 收盘隔夜调仓批次的跨标的统一投递分组键。
  */
 export function buildOvernightAuctionGroupKey(
@@ -581,6 +604,30 @@ export function buildOvernightAuctionGroupKey(
   return [
     PORTFOLIO_ALERT_OVERNIGHT_GROUP_PREFIX,
     definitionId,
+    effectiveMs,
+  ].join(GROUP_KEY_SEPARATOR);
+}
+
+/**
+ * 按组合账本 `portfolioId` 构造隔夜调仓批次的跨 definitionId / 跨标的统一投递分组键。
+ */
+export function buildOvernightAuctionPortfolioGroupKey(
+  portfolioId: string,
+  effectiveMs: number,
+): string {
+  if (!isNonEmptyTrimmedString(portfolioId)) {
+    throw new TypeError('portfolioId must be a non-empty string');
+  }
+  const normalizedPortfolioId = portfolioId.trim();
+  if (CONTROL_OR_WHITESPACE_NO_COLON_PATTERN.test(normalizedPortfolioId)) {
+    throw new TypeError(
+      'portfolioId must not contain whitespace or control characters',
+    );
+  }
+  return [
+    PORTFOLIO_ALERT_OVERNIGHT_GROUP_PREFIX,
+    'portfolio',
+    normalizedPortfolioId,
     effectiveMs,
   ].join(GROUP_KEY_SEPARATOR);
 }
@@ -700,7 +747,15 @@ export function groupAlertDeliveriesWithOvernightAuction<T>(
       continue;
     }
     const key = isOvernight
-      ? buildOvernightAuctionGroupKey(e.definitionId, e.effectiveTime.getTime())
+      ? decoded.portfolioId !== undefined
+        ? buildOvernightAuctionPortfolioGroupKey(
+            decoded.portfolioId,
+            e.effectiveTime.getTime(),
+          )
+        : buildOvernightAuctionGroupKey(
+            e.definitionId,
+            e.effectiveTime.getTime(),
+          )
       : `${isExit ? INTRADAY_EXIT_GROUP_PREFIX : INTRADAY_REBALANCE_GROUP_PREFIX}:${portfolioId}:${e.effectiveTime.getTime()}`;
     const bucket = buckets.get(key) ?? {
       isOvernightAuction: isOvernight,
@@ -949,4 +1004,109 @@ export function buildPortfolioAlertDedupeKeyV1(
     .digest('hex')
     .slice(0, HASH_HEX_LENGTH)}`;
   return formatKey(hashedTickKind);
+}
+
+/**
+ * Deterministic, restart-invariant V2 `strategy_alert_events.dedupe_key` builder
+ * (strictly `<= 255` characters), adding `strategyId` to disambiguate multi-strategy
+ * portfolios sharing one `definitionId`:
+ * `portfolio-v2:{definitionId}:{versionId}:{securityId}:{period}:{tickKind}:{strategyId}:{eventCategory}:{side}:{effectiveMs}:{ordinal}`
+ */
+export function buildPortfolioAlertDedupeKeyV2(
+  input: PortfolioAlertDedupeKeyInputV2,
+): string {
+  if (!isPositiveSafeInt(input.definitionId)) {
+    throw new TypeError('definitionId must be a positive safe integer');
+  }
+  if (!isPositiveSafeInt(input.versionId)) {
+    throw new TypeError('versionId must be a positive safe integer');
+  }
+  if (!isPositiveSafeInt(input.securityId)) {
+    throw new TypeError('securityId must be a positive safe integer');
+  }
+  if (!isPositiveSafeInt(input.period)) {
+    throw new TypeError('period must be a positive safe integer');
+  }
+  if (!isNonEmptyTrimmedString(input.tickKind)) {
+    throw new TypeError('tickKind must be a non-empty string');
+  }
+  const normalizedTickKind = input.tickKind.trim();
+  if (CONTROL_OR_WHITESPACE_PATTERN.test(normalizedTickKind)) {
+    throw new TypeError(
+      'tickKind must not contain whitespace, colons, or control characters',
+    );
+  }
+  if (!isNonEmptyTrimmedString(input.strategyId)) {
+    throw new TypeError('strategyId must be a non-empty string');
+  }
+  const normalizedStrategyId = input.strategyId.trim();
+  if (CONTROL_OR_WHITESPACE_NO_COLON_PATTERN.test(normalizedStrategyId)) {
+    throw new TypeError(
+      'strategyId must not contain whitespace or control characters',
+    );
+  }
+  if (!isValidCategory(input.eventCategory)) {
+    throw new TypeError(
+      'eventCategory must be a valid portfolio alert category',
+    );
+  }
+  if (!isValidSide(input.side)) {
+    throw new TypeError('side must be BUY or SELL');
+  }
+  if (
+    typeof input.effectiveMs !== 'number' ||
+    !Number.isSafeInteger(input.effectiveMs)
+  ) {
+    throw new TypeError('effectiveMs must be a safe integer epoch ms');
+  }
+  const ordinal = input.ordinal ?? DEFAULT_ORDINAL;
+  if (!isNonNegativeSafeInt(ordinal)) {
+    throw new TypeError('ordinal must be a non-negative safe integer');
+  }
+
+  const hashSegment = (value: string): string =>
+    `${HASH_PREFIX}${createHash(HASH_ALGORITHM)
+      .update(value)
+      .digest('hex')
+      .slice(0, HASH_HEX_LENGTH)}`;
+
+  const escapedStrategyId = normalizedStrategyId
+    .replaceAll('%', '%25')
+    .replaceAll(':', '%3A');
+
+  const formatKey = (
+    tickKindSegment: string,
+    strategyIdSegment: string,
+  ): string =>
+    [
+      PORTFOLIO_ALERT_DEDUPE_V2_PREFIX,
+      input.definitionId,
+      input.versionId,
+      input.securityId,
+      input.period,
+      tickKindSegment,
+      strategyIdSegment,
+      input.eventCategory,
+      input.side,
+      input.effectiveMs,
+      ordinal,
+    ].join(':');
+
+  const rawKey = formatKey(normalizedTickKind, escapedStrategyId);
+  if (rawKey.length <= PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH) {
+    return rawKey;
+  }
+
+  const hashedStrategyKey = formatKey(
+    normalizedTickKind,
+    hashSegment(normalizedStrategyId),
+  );
+  if (hashedStrategyKey.length <= PORTFOLIO_ALERT_DEDUPE_MAX_LENGTH) {
+    return hashedStrategyKey;
+  }
+
+  return formatKey(
+    hashSegment(normalizedTickKind),
+    hashSegment(normalizedStrategyId),
+  );
 }

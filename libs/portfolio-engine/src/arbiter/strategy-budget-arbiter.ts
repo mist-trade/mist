@@ -48,6 +48,16 @@ export interface StrategyArbiterRule {
   ) => number;
   /** 活跃时是否独占并阻塞更低优先级策略；默认有效上限 `>= 1.0` 时为 `true`。 */
   readonly exclusiveOnActive?: boolean;
+  /** 当本规则独占（exclusiveOnActive）触发抢占时，对更低优先级规则施加的抢占模式（省略时回退 arbiter 级 `preemptionMode`）。 */
+  readonly preemptLowerMode?: PreemptionMode;
+  /** 当本规则因更高优非独占规则用完预算（remUnits <= 0n）而被冻结时，本规则自身的处置模式（省略时回退 arbiter 级 `preemptionMode`）。 */
+  readonly quotaExhaustedMode?: PreemptionMode;
+  /** 体制退出模式：`'FREEZE_NEW_ONLY'`（默认，仅冻结新开仓）或 `'LIQUIDATE_NON_LOCKED'`（强平非锁定老仓且不扣 held）。 */
+  readonly regimeExitMode?: 'FREEZE_NEW_ONLY' | 'LIQUIDATE_NON_LOCKED';
+  /** 前置排空依赖：若列表中任一策略在 ledger 中仍有未清仓份额，则本策略本切片强制冻结并标注 `draining:...`。 */
+  readonly drainBeforeActivate?: readonly StrategyId[];
+  /** 为 true 且本非独占规则处于活跃态（有正意图或有持仓）时，demandUnits 按 capUnits 预留，防止低优层吸走零头预算。 */
+  readonly reserveFullCapWhenActive?: boolean;
 }
 
 export interface PriorityStrategyBudgetArbiterOptions {
@@ -276,6 +286,41 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
           `rules[${i}].priority must be finite, got ${String(rule.priority)}`,
         );
       }
+      if (
+        rule.preemptLowerMode !== undefined &&
+        rule.preemptLowerMode !== 'FREEZE_NEW_ONLY' &&
+        rule.preemptLowerMode !== 'PREEMPT_LIQUIDATE'
+      ) {
+        fail(
+          `rules[${i}].preemptLowerMode must be FREEZE_NEW_ONLY or PREEMPT_LIQUIDATE, got ${String(rule.preemptLowerMode)}`,
+        );
+      }
+      if (
+        rule.quotaExhaustedMode !== undefined &&
+        rule.quotaExhaustedMode !== 'FREEZE_NEW_ONLY' &&
+        rule.quotaExhaustedMode !== 'PREEMPT_LIQUIDATE'
+      ) {
+        fail(
+          `rules[${i}].quotaExhaustedMode must be FREEZE_NEW_ONLY or PREEMPT_LIQUIDATE, got ${String(rule.quotaExhaustedMode)}`,
+        );
+      }
+      if (
+        rule.regimeExitMode !== undefined &&
+        rule.regimeExitMode !== 'FREEZE_NEW_ONLY' &&
+        rule.regimeExitMode !== 'LIQUIDATE_NON_LOCKED'
+      ) {
+        fail(
+          `rules[${i}].regimeExitMode must be FREEZE_NEW_ONLY or LIQUIDATE_NON_LOCKED, got ${String(rule.regimeExitMode)}`,
+        );
+      }
+      if (rule.drainBeforeActivate !== undefined) {
+        if (!Array.isArray(rule.drainBeforeActivate)) {
+          fail(`rules[${i}].drainBeforeActivate must be an array`);
+        }
+        for (const depId of rule.drainBeforeActivate) {
+          assertValidStrategyId(depId);
+        }
+      }
       return {
         ...rule,
         orderIndex: i,
@@ -306,6 +351,20 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
     const directives = new Map<StrategyId, StrategyBudgetDirective>();
     let remUnits = toUnits(this.totalBudgetRatio);
     let preemptedBy: StrategyId | null = null;
+    let preemptedByMode: PreemptionMode | null = null;
+
+    const findOpenBlockers = (
+      deps: readonly StrategyId[] | undefined,
+    ): StrategyId[] => {
+      if (!deps || deps.length === 0) return [];
+      const openStrategies = new Set<StrategyId>();
+      for (const pos of ledger.logicalPositions.values()) {
+        if (pos.lifecycleState === 'OPENED' && pos.shares > 0) {
+          openStrategies.add(pos.strategyId);
+        }
+      }
+      return deps.filter((id) => openStrategies.has(id));
+    };
 
     const emit = (
       strategyId: StrategyId,
@@ -313,8 +372,9 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
       allowNewEntries: boolean,
       reason: string,
       forceLiquidateNonLocked = false,
+      modeOverride?: PreemptionMode,
     ): void => {
-      const preemptionMode = this.preemptionMode;
+      const preemptionMode = modeOverride ?? this.preemptionMode;
       const d = {
         strategyId,
         maxBudgetRatio,
@@ -331,13 +391,18 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
       remUnits = remUnits > u ? remUnits - u : 0n;
     };
     const freeze = (rule: NormalizedRule, stats: ExposureStats): void => {
+      const isExclusivePreempt =
+        preemptedBy !== null && preemptedByMode !== null;
+      const effectiveMode = isExclusivePreempt
+        ? preemptedByMode!
+        : (rule.quotaExhaustedMode ?? this.preemptionMode);
       const base = preemptedBy
         ? `preempted_by:${preemptedBy}`
         : 'quota_exhausted';
-      const liq = this.preemptionMode === 'PREEMPT_LIQUIDATE';
+      const liq = effectiveMode === 'PREEMPT_LIQUIDATE';
       const r = liq ? stats.locked : stats.held;
       const reason = `${base}:${liq ? 'preempt_liquidate' : 'freeze_new_only'}`;
-      emit(rule.strategyId, r, false, reason, liq);
+      emit(rule.strategyId, r, false, reason, liq, effectiveMode);
       deduct(toUnits(r));
     };
 
@@ -367,9 +432,21 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
         const capUnits = toUnits(desired);
 
         if (!ok || capUnits <= 0n) {
-          const r = Math.min(1, Math.max(stats.held, stats.locked));
           const rsn = ok ? 'zero_budget_ratio' : 'regime_blocked';
-          emit(sid, r, false, rsn);
+          if (rule.regimeExitMode === 'LIQUIDATE_NON_LOCKED') {
+            emit(sid, stats.locked, false, rsn, true);
+            deduct(toUnits(stats.locked));
+          } else {
+            const r = Math.min(1, Math.max(stats.held, stats.locked));
+            emit(sid, r, false, rsn);
+            deduct(toUnits(stats.held));
+          }
+          continue;
+        }
+        const blockerIds = findOpenBlockers(rule.drainBeforeActivate);
+        if (blockerIds.length > 0) {
+          const r = Math.min(1, Math.max(stats.held, stats.locked));
+          emit(sid, r, false, `draining:${blockerIds.join(',')}`, false);
           deduct(toUnits(stats.held));
           continue;
         }
@@ -380,7 +457,10 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
           continue;
         }
         const excl = rule.exclusiveOnActive ?? desired >= 1.0 - RATIO_EPSILON;
-        const demandUnits = excl ? capUnits : dem.demandUnits;
+        const demandUnits =
+          excl || rule.reserveFullCapWhenActive === true
+            ? capUnits
+            : dem.demandUnits;
         active.push({
           rule,
           stats,
@@ -404,6 +484,7 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
           grant(cur.rule.strategyId, gU, cur.stats.locked, 'active_granted');
           remUnits = 0n;
           preemptedBy = cur.rule.strategyId;
+          preemptedByMode = cur.rule.preemptLowerMode ?? this.preemptionMode;
           cursor += 1;
           continue;
         }
@@ -427,8 +508,10 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
             );
         }
         deduct(allocSum > heldSum ? allocSum : heldSum);
-        if (remUnits <= 0n && cursor < active.length)
+        if (remUnits <= 0n && cursor < active.length) {
           preemptedBy = group[group.length - 1].rule.strategyId;
+          preemptedByMode = null;
+        }
       }
     }
 

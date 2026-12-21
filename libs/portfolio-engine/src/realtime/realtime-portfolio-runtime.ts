@@ -9,6 +9,11 @@ import {
 import { DecisionFlowAlphaPlugin } from '../adapter/decision-flow-alpha.plugin';
 import { TickBlackboard } from '../blackboard/tick-blackboard';
 import type {
+  EngineStateCheckpointV1,
+  ExportEngineStateCheckpointOptions,
+  RestoreEngineStateCheckpointOptions,
+} from '../checkpoint/engine-state-checkpoint';
+import type {
   BrokerExecutionMode,
   BrokerFillRecord,
   BrokerRejectionRecord,
@@ -45,7 +50,10 @@ import {
   seriesLookupKey,
 } from '../engine/panel-slice-shared';
 import { PortfolioEngine } from '../engine/portfolio-engine';
-import { InvalidPortfolioEngineConfigError } from '../portfolio-engine.errors';
+import {
+  InvalidEngineCheckpointError,
+  InvalidPortfolioEngineConfigError,
+} from '../portfolio-engine.errors';
 import {
   ASHARE_AFTERNOON_CLOSE_MINUTE,
   ASHARE_AFTERNOON_OPEN_MINUTE,
@@ -1599,6 +1607,88 @@ export class RealtimePortfolioRuntime {
       barKeyCount: this.processedIdempotencyKeys.size,
       minuteKeyCount: this.processedMinuteIdempotencyKeys.size,
     };
+  }
+
+  /**
+   * 导出实时组合运行时与底层引擎的原子状态检查点（不序列化 `RealtimePeriodBuilder` 半截桶内存态）。
+   */
+  exportStateCheckpoint(
+    options: ExportEngineStateCheckpointOptions = {},
+  ): EngineStateCheckpointV1 {
+    return this.engine.exportStateCheckpoint({
+      ...options,
+      runtime: {
+        lastCommittedEffectiveMs: this.lastCommittedEffectiveMs,
+        lastCommittedTickPriority: this.lastCommittedTickPriority,
+        lastMinuteBarTimestampMsBySecurity: new Map(
+          this.lastMinuteBarTimestampMsBySecurity,
+        ),
+      },
+    });
+  }
+
+  /**
+   * 恢复实时组合运行时与底层引擎状态检查点：
+   * - 推荐协作工作流：先完成外部元数据注册（如 `broker.registerSecurity`）与纯滑窗预热 `hydrate()`，
+   *   再调用 `restoreStateCheckpoint(checkpoint)`，最后仅重放 checkpoint 之后的增量事件；
+   * - 严格先于本方法完成 `broker.registerSecurity(...)`，避免静态 `preClose` 覆盖快照中的 `dailyPreCloseMap`。
+   */
+  restoreStateCheckpoint(
+    checkpoint: EngineStateCheckpointV1,
+    options?: RestoreEngineStateCheckpointOptions,
+  ): void {
+    const nextMinuteWatermarks = new Map<SecurityCode, number>();
+    if (checkpoint.runtime !== undefined) {
+      if (
+        checkpoint.runtime.lastCommittedEffectiveMs !== null &&
+        (typeof checkpoint.runtime.lastCommittedEffectiveMs !== 'number' ||
+          !Number.isFinite(checkpoint.runtime.lastCommittedEffectiveMs))
+      ) {
+        throw new InvalidEngineCheckpointError(
+          'checkpoint.runtime.lastCommittedEffectiveMs must be null or a finite number',
+        );
+      }
+      if (
+        checkpoint.runtime.lastCommittedTickPriority !== null &&
+        (typeof checkpoint.runtime.lastCommittedTickPriority !== 'number' ||
+          !Number.isFinite(checkpoint.runtime.lastCommittedTickPriority))
+      ) {
+        throw new InvalidEngineCheckpointError(
+          'checkpoint.runtime.lastCommittedTickPriority must be null or a finite number',
+        );
+      }
+      if (
+        !(checkpoint.runtime.lastMinuteBarTimestampMsBySecurity instanceof Map)
+      ) {
+        throw new InvalidEngineCheckpointError(
+          'checkpoint.runtime.lastMinuteBarTimestampMsBySecurity must be a Map',
+        );
+      }
+      for (const [code, ts] of checkpoint.runtime
+        .lastMinuteBarTimestampMsBySecurity) {
+        assertValidSecurityCode(code);
+        if (typeof ts !== 'number' || !Number.isFinite(ts)) {
+          throw new InvalidEngineCheckpointError(
+            `checkpoint.runtime.lastMinuteBarTimestampMsBySecurity[${code}] must be a finite number`,
+          );
+        }
+        nextMinuteWatermarks.set(code, ts);
+      }
+    }
+
+    this.engine.restoreStateCheckpoint(checkpoint, options);
+
+    if (checkpoint.runtime !== undefined) {
+      this.lastCommittedEffectiveMs =
+        checkpoint.runtime.lastCommittedEffectiveMs;
+      this.lastCommittedTickPriority =
+        checkpoint.runtime.lastCommittedTickPriority;
+      this.lastMinuteBarTimestampMsBySecurity.clear();
+      for (const [code, ts] of nextMinuteWatermarks) {
+        this.lastMinuteBarTimestampMsBySecurity.set(code, ts);
+      }
+    }
+    this.hydrated = true;
   }
 
   private resolveExpectedTradableCodesForPeriod(
