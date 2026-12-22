@@ -184,6 +184,40 @@ export interface RealtimeHydrationInput {
   readonly activeFromEffectiveMs?: number;
 }
 
+export interface OpeningAuctionOpenQuote {
+  readonly securityCode: SecurityCode;
+  readonly source: 'qmt' | 'tdx';
+  readonly assetClass: 'ETF' | 'STOCK' | 'INDEX';
+  readonly auctionStatus: 'MATCHED' | 'UNMATCHED' | 'SUSPENDED';
+  readonly preCloseLi: string;
+  readonly openPriceLi: string | null;
+  readonly auctionVolumeLots: number;
+  readonly bidVol1Lots: number;
+  readonly askVol1Lots: number;
+  readonly limitUpLi: string | null;
+  readonly limitDownLi: string | null;
+}
+
+export interface OpeningAuctionOpenBatch {
+  readonly schemaVersion: 1;
+  readonly phase: 'PREVIEW_0922' | 'OPEN_0925';
+  readonly tradingDay: string;
+  readonly batchId: string;
+  readonly quotes: readonly OpeningAuctionOpenQuote[];
+}
+
+export type OpeningAuctionSkipReason =
+  | 'ALREADY_COMMITTED'
+  | 'SELLER_UNMATCHED_DEFERRED_TO_0935';
+
+export interface OpeningAuctionIngestionResult {
+  readonly batchId: string;
+  readonly effectiveMs: number;
+  readonly skippedReason?: OpeningAuctionSkipReason;
+  readonly blockedSellCodes?: readonly SecurityCode[];
+  readonly steps: readonly PortfolioStepResult[];
+}
+
 export interface RealtimeCheckpointHydrationInput {
   /** 待恢复的原子检查点快照（含 `engine / broker / ledger / exitStateStore / lockoutRegistry / runtime`）。 */
   readonly checkpoint: import('../checkpoint/engine-state-checkpoint').EngineStateCheckpointV1;
@@ -191,8 +225,10 @@ export interface RealtimeCheckpointHydrationInput {
   readonly historicalEvents?: Iterable<RealtimeBarEvent>;
   /** 当日已封存 `1m` K 线流：重建半截 `5m/30m/1440m` 桶，仅严格晚于水位的派生桶触发增量步进。 */
   readonly intradayMinuteEvents?: Iterable<RealtimeMinuteBarEvent>;
-  /** Phase 4 预留缝隙 #2：可选集合竞价官方开盘存证事件（当前默认 `[]`，严格按 `(effectiveMs, tickPriority)` 水位过滤）。 */
-  readonly openingAuctionEvents?: Iterable<RealtimeBarEvent>;
+  /** Phase 4 集合竞价官方开盘存证（支持 `RealtimeBarEvent` 或与 `OpeningAuctionBatchV1` 结构兼容的批次对象，严格按 `(effectiveMs, tickPriority)` 水位过滤）。 */
+  readonly openingAuctionEvents?: Iterable<
+    RealtimeBarEvent | OpeningAuctionOpenBatch
+  >;
   /** 可选显式期望配置指纹（省略时使用当前运行时 `computeManifestHash()`）。 */
   readonly expectedManifestHash?: string;
   /** 是否校验 `manifestHash`（默认 `true`，fail-closed）。 */

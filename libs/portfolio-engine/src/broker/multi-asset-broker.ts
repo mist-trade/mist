@@ -25,6 +25,7 @@ import {
   assertValidSecurityCode,
   assertValidStrategyId,
   encodeStrategySecurityKey,
+  type AuctionExecutionHint,
   type NettingMode,
   type OrderRequest,
   type PanelSlice,
@@ -508,6 +509,23 @@ export class MultiAssetBroker {
   }
 
   /**
+   * 刷新指定标的当日权威昨收 / 除权参考价（用于涨跌停基准价计算，fail-closed 校验正有限数）。
+   */
+  setDailyPreClose(securityCode: SecurityCode, preClose: number): void {
+    assertValidSecurityCode(securityCode);
+    if (
+      typeof preClose !== 'number' ||
+      !Number.isFinite(preClose) ||
+      preClose <= 0
+    ) {
+      throw new InvalidBrokerOrderError(
+        `preClose for ${securityCode} must be a positive finite number, got ${String(preClose)}`,
+      );
+    }
+    this.dailyPreCloseMap.set(securityCode, preClose);
+  }
+
+  /**
    * 同步观察当前切片行情，用于跨交易日滚动 `dailyPreClose`（涨跌停判定基准）。
    */
   observeSliceBars(slice: PanelSlice, preformattedTradingDay?: string): void {
@@ -646,10 +664,16 @@ export class MultiAssetBroker {
         this.allowFractionalShares,
       );
       const bar = input.slice.barsBySecurity.get(securityCode);
-      if (!bar || bar.isSuspended === true) {
+      const auctionHint = this.getAuctionHint(input.slice, securityCode);
+      if (
+        !bar ||
+        bar.isSuspended === true ||
+        auctionHint?.auctionStatus === 'SUSPENDED'
+      ) {
         continue;
       }
       if (
+        auctionHint === undefined &&
         this.limitCheckMode === 'ONE_WORD' &&
         (this.isBarOneWordLimitDown(securityCode, bar) ||
           this.isBarOneWordLimitUp(securityCode, bar))
@@ -664,11 +688,24 @@ export class MultiAssetBroker {
       if (referencePriceLi <= 0n) {
         continue;
       }
-      if (
-        this.limitCheckMode === 'TOUCH' &&
-        (this.isTouchLimitDown(securityCode, bar, referencePriceLi) ||
-          this.isTouchLimitUp(securityCode, bar, referencePriceLi))
-      ) {
+      const limitBlocked =
+        auctionHint !== undefined
+          ? this.isAuctionLimitDownBlocked(
+              securityCode,
+              bar,
+              referencePriceLi,
+              auctionHint,
+            ) ||
+            this.isAuctionLimitUpBlocked(
+              securityCode,
+              bar,
+              referencePriceLi,
+              auctionHint,
+            )
+          : this.limitCheckMode === 'TOUCH' &&
+            (this.isTouchLimitDown(securityCode, bar, referencePriceLi) ||
+              this.isTouchLimitUp(securityCode, bar, referencePriceLi));
+      if (limitBlocked) {
         continue;
       }
 
@@ -961,7 +998,11 @@ export class MultiAssetBroker {
         continue;
       }
 
-      if (bar.isSuspended === true) {
+      const auctionHint = this.getAuctionHint(input.slice, order.securityCode);
+      if (
+        bar.isSuspended === true ||
+        auctionHint?.auctionStatus === 'SUSPENDED'
+      ) {
         nextDeferred.set(
           encodedKey,
           this.createDeferredSell(
@@ -1015,9 +1056,16 @@ export class MultiAssetBroker {
       }
 
       const isLimitDownBlocked =
-        this.limitCheckMode === 'TOUCH'
-          ? this.isTouchLimitDown(order.securityCode, bar, basePriceLi)
-          : this.isBarOneWordLimitDown(order.securityCode, bar);
+        auctionHint !== undefined
+          ? this.isAuctionLimitDownBlocked(
+              order.securityCode,
+              bar,
+              basePriceLi,
+              auctionHint,
+            )
+          : this.limitCheckMode === 'TOUCH'
+            ? this.isTouchLimitDown(order.securityCode, bar, basePriceLi)
+            : this.isBarOneWordLimitDown(order.securityCode, bar);
       if (isLimitDownBlocked) {
         nextDeferred.set(
           encodedKey,
@@ -1195,7 +1243,11 @@ export class MultiAssetBroker {
         continue;
       }
 
-      if (bar.isSuspended === true) {
+      const auctionHint = this.getAuctionHint(input.slice, order.securityCode);
+      if (
+        bar.isSuspended === true ||
+        auctionHint?.auctionStatus === 'SUSPENDED'
+      ) {
         rejections.push(
           this.recordRejection(
             input.ledger,
@@ -1209,6 +1261,7 @@ export class MultiAssetBroker {
       }
 
       if (
+        auctionHint === undefined &&
         this.limitCheckMode === 'ONE_WORD' &&
         this.isBarOneWordLimitUp(order.securityCode, bar)
       ) {
@@ -1239,16 +1292,25 @@ export class MultiAssetBroker {
       }
 
       let basePriceLi = yuanToLi(refYuan);
-      if (
-        this.limitCheckMode === 'TOUCH' &&
-        this.isTouchLimitUp(order.securityCode, bar, basePriceLi)
-      ) {
+      const isBuyLimitUpBlocked =
+        auctionHint !== undefined
+          ? this.isAuctionLimitUpBlocked(
+              order.securityCode,
+              bar,
+              basePriceLi,
+              auctionHint,
+            )
+          : this.limitCheckMode === 'TOUCH' &&
+            this.isTouchLimitUp(order.securityCode, bar, basePriceLi);
+      if (isBuyLimitUpBlocked) {
         rejections.push(
           this.recordRejection(
             input.ledger,
             order,
             'BUY_REJECTED_LIMIT_UP',
-            `Security ${order.securityCode} touched limit up`,
+            auctionHint !== undefined
+              ? `Security ${order.securityCode} blocked at auction limit up (askVol1Lots=${auctionHint.askVol1Lots})`
+              : `Security ${order.securityCode} touched limit up`,
             input.slice.effectiveTime,
           ),
         );
@@ -1499,6 +1561,76 @@ export class MultiAssetBroker {
       limitUpLi: yuanToLi(limits.limitUp),
       limitDownLi: yuanToLi(limits.limitDown),
     };
+  }
+
+  private getAuctionHint(
+    slice: PanelSlice,
+    securityCode: SecurityCode,
+  ): AuctionExecutionHint | undefined {
+    return slice.tickKind === 'MARKET_OPEN_0930'
+      ? slice.auctionExecutionHints?.get(securityCode)
+      : undefined;
+  }
+
+  private isAuctionLimitBlocked(
+    side: 'UP' | 'DOWN',
+    securityCode: SecurityCode,
+    bar: StrategyBar,
+    basePriceLi: Li,
+    hint: AuctionExecutionHint,
+  ): boolean {
+    if (
+      !this.enforcePriceLimits ||
+      hint.assetClass === 'INDEX' ||
+      hint.auctionStatus !== 'MATCHED'
+    ) {
+      return false;
+    }
+    const fallback = this.getLimitPricesLi(securityCode, bar);
+    const limitLi =
+      side === 'UP'
+        ? (hint.limitUpLi ?? fallback?.limitUpLi)
+        : (hint.limitDownLi ?? fallback?.limitDownLi);
+    if (limitLi === undefined || limitLi === null) {
+      return false;
+    }
+    const hitLimit =
+      side === 'UP' ? basePriceLi >= limitLi : basePriceLi <= limitLi;
+    if (!hitLimit) {
+      return false;
+    }
+    const opposingVol = side === 'UP' ? hint.askVol1Lots : hint.bidVol1Lots;
+    return opposingVol === 0 || this.limitCheckMode === 'TOUCH';
+  }
+
+  private isAuctionLimitUpBlocked(
+    securityCode: SecurityCode,
+    bar: StrategyBar,
+    basePriceLi: Li,
+    hint: AuctionExecutionHint,
+  ): boolean {
+    return this.isAuctionLimitBlocked(
+      'UP',
+      securityCode,
+      bar,
+      basePriceLi,
+      hint,
+    );
+  }
+
+  private isAuctionLimitDownBlocked(
+    securityCode: SecurityCode,
+    bar: StrategyBar,
+    basePriceLi: Li,
+    hint: AuctionExecutionHint,
+  ): boolean {
+    return this.isAuctionLimitBlocked(
+      'DOWN',
+      securityCode,
+      bar,
+      basePriceLi,
+      hint,
+    );
   }
 
   private isTouchLimitUp(

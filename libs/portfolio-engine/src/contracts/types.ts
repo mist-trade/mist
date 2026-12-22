@@ -223,6 +223,16 @@ export interface StrategySchedulePolicy {
 
 /* ───────────────────────── 面板切片与统一意图契约 ───────────────────────── */
 
+/** 09:25 集合竞价 L1 盘口执行提示（仅供 `MARKET_OPEN_0930` 切片撮合判定，不污染 K 线滑窗）。 */
+export interface AuctionExecutionHint {
+  readonly assetClass: 'ETF' | 'STOCK' | 'INDEX';
+  readonly auctionStatus: 'MATCHED' | 'UNMATCHED' | 'SUSPENDED';
+  readonly bidVol1Lots: number;
+  readonly askVol1Lots: number;
+  readonly limitUpLi?: Li | null;
+  readonly limitDownLi?: Li | null;
+}
+
 /**
  * 单时点横截面只读面板切片（`[0]` 冻结后向下游传递）。
  */
@@ -233,6 +243,10 @@ export interface PanelSlice {
   readonly tradableMask: ReadonlyMap<SecurityCode, boolean>;
   readonly blackboard: ReadonlyTickBlackboard;
   readonly featureRowRef?: unknown;
+  readonly auctionExecutionHints?: ReadonlyMap<
+    SecurityCode,
+    AuctionExecutionHint
+  >;
 }
 
 export type TargetIntentSource = 'ALPHA' | 'RISK_EXIT';

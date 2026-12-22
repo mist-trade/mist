@@ -26,7 +26,9 @@ import {
   DAILY_PERIOD_MINUTES,
   DEFAULT_SERIES_WINDOW_BUDGET,
   SERIES_LOOKUP_SEPARATOR,
+  TICK_KIND_MARKET_OPEN_0930,
 } from './panel-slice.constants';
+import { formatShanghaiTradingDay } from '../rebalancer/rebalancer-shared';
 import {
   assemblePanelSlice,
   BoundedSeriesWindowStore,
@@ -69,6 +71,8 @@ export interface PortfolioManifestBacktestInput extends PortfolioEngineOptions {
   readonly onPrewarmBar?: (
     event: ManifestPrewarmBarEvent,
   ) => void | Promise<void>;
+  /** 可选：对纯日线回测在每个交易日首事件前用日线 `bar.open` 合成 `MARKET_OPEN_0930` 切片（默认 `false`）。 */
+  readonly synthesizeOpeningAuctionFromDailyOpen?: boolean;
   /** 可选步进进度回调。 */
   readonly onProgress?: (processedTicks: number) => void | Promise<void>;
 }
@@ -506,9 +510,60 @@ export async function runPortfolioManifestBacktest(
 
   // 活跃段：按 comparePanelBarEvents 同源时序组装 PanelSlice 驱动 engine.step(slice)
   const steps: PortfolioStepResult[] = [];
+  const synthesizeOpen = input.synthesizeOpeningAuctionFromDailyOpen === true;
+  const dailyOpenBarsByDay = new Map<string, Map<SecurityCode, StrategyBar>>();
+  const synthesizedOpenDays = new Set<string>();
+  if (synthesizeOpen) {
+    for (const ev of activeEvents) {
+      if (
+        ev.isExternalContext ||
+        ev.period !== DAILY_PERIOD_MINUTES ||
+        !Number.isFinite(ev.bar.open) ||
+        ev.bar.open <= 0
+      ) {
+        continue;
+      }
+      const day = formatShanghaiTradingDay(ev.bar.timestamp);
+      const openEffectiveMs = Date.parse(`${day}T09:25:00.000+08:00`);
+      let byCode = dailyOpenBarsByDay.get(day);
+      if (!byCode) {
+        byCode = new Map<SecurityCode, StrategyBar>();
+        dailyOpenBarsByDay.set(day, byCode);
+      }
+      byCode.set(ev.securityCode, {
+        ...ev.bar,
+        timestamp: new Date(openEffectiveMs),
+        high: ev.bar.open,
+        low: ev.bar.open,
+        close: ev.bar.open,
+        volume: '0',
+        amount: '0',
+        type: 'complete',
+      });
+    }
+  }
+
   let cursor = 0;
   while (cursor < activeEvents.length) {
     const cur = activeEvents[cursor];
+    if (synthesizeOpen) {
+      const day = formatShanghaiTradingDay(new Date(cur.effectiveMs));
+      const openBars = dailyOpenBarsByDay.get(day);
+      if (openBars && openBars.size > 0 && !synthesizedOpenDays.has(day)) {
+        synthesizedOpenDays.add(day);
+        const openSlice = assemblePanelSlice({
+          effectiveMs: Date.parse(`${day}T09:25:00.000+08:00`),
+          tickKind: TICK_KIND_MARKET_OPEN_0930,
+          barsBySecurity: openBars,
+          windowStore,
+        });
+        const openStep = await engine.step(openSlice);
+        steps.push(openStep);
+        if (input.onProgress !== undefined) {
+          await input.onProgress(steps.length);
+        }
+      }
+    }
     if (!cur.isEngineTick) {
       const bgEffectiveMs = cur.effectiveMs;
       while (

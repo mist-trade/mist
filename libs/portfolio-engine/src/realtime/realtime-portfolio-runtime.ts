@@ -1,6 +1,7 @@
 import type { StrategyBar, StrategyTrigger } from '@app/market-data';
 import {
   availabilityKey,
+  liToYuan,
   REALTIME_STRATEGY_PERIODS,
   RealtimePeriodBuilder,
   resolveSessionPosition,
@@ -21,6 +22,7 @@ import type {
 } from '../broker/broker.types';
 import {
   assertValidSecurityCode,
+  type AuctionExecutionHint,
   type EngineTickKind,
   type PanelSlice,
   type PortfolioLedgerSnapshot,
@@ -40,6 +42,7 @@ import {
   BACKGROUND_TICK_PRIORITY,
   DAILY_PERIOD_MINUTES,
   DEFAULT_SERIES_WINDOW_BUDGET,
+  TICK_KIND_MARKET_OPEN_0930,
 } from '../engine/panel-slice.constants';
 import {
   assemblePanelSlice,
@@ -88,6 +91,9 @@ import {
   ZERO_QUANTITY_CANONICAL,
 } from './realtime-portfolio.constants';
 import type {
+  OpeningAuctionIngestionResult,
+  OpeningAuctionOpenBatch,
+  OpeningAuctionOpenQuote,
   RealtimeBarEvent,
   RealtimeBarStatus,
   RealtimeBeforeStepInfo,
@@ -177,6 +183,12 @@ interface ValidatedMinuteBarEvent {
   readonly status: RealtimeBarStatus;
   readonly normalizedBar: StrategyBar | null;
   readonly rawSource: StrategyBar['source'] | undefined;
+}
+
+interface ScheduledAuctionBatch {
+  readonly batch: OpeningAuctionOpenBatch;
+  readonly effectiveMs: number;
+  readonly tickPriority: number;
 }
 
 function toCanonicalStrategyBar(bar: StrategyBar): StrategyBar {
@@ -339,6 +351,31 @@ function resolveContainingSlotEffectiveMs(
     period,
     timestamp: new Date(slotEndMs),
   }).getTime();
+}
+
+function isOpeningAuctionOpenBatch(
+  value: unknown,
+): value is OpeningAuctionOpenBatch {
+  if (!value || typeof value !== 'object') return false;
+  const b = value as Record<string, unknown>;
+  return (
+    b.schemaVersion === 1 &&
+    (b.phase === 'OPEN_0925' || b.phase === 'PREVIEW_0922') &&
+    typeof b.tradingDay === 'string' &&
+    typeof b.batchId === 'string' &&
+    Array.isArray(b.quotes)
+  );
+}
+
+/** 计算指定交易日 `OPEN_0925` 集合竞价的规范可用时刻（`09:25:00+08:00`）。 */
+export function resolveOpeningAuctionEffectiveMs(tradingDay: string): number {
+  const ms = Date.parse(`${tradingDay}T09:25:00.000+08:00`);
+  if (!Number.isFinite(ms)) {
+    throw new InvalidPortfolioEngineConfigError(
+      `Invalid opening auction tradingDay: ${JSON.stringify(tradingDay)}`,
+    );
+  }
+  return ms;
 }
 
 /**
@@ -1051,6 +1088,180 @@ export class RealtimePortfolioRuntime {
   }
 
   /**
+   * 接入 `OPEN_0925` 官方集合竞价批量存证执行旁路开盘结算：
+   * - 严禁污染 `windowStore` 或 `minuteBarBuilders`；
+   * - 水位 `(effectiveMs, TICK_KIND_PRIORITY.MARKET_OPEN_0930)` 幂等保护；
+   * - 卖方 `UNMATCHED` / 缺失（非停牌）时整批跳过并留待 `09:35` 兜底；
+   * - 结算前先用权威 `preCloseLi` 刷新 `broker.setDailyPreClose`。
+   */
+  async ingestOpeningAuctionOpen(
+    batch: OpeningAuctionOpenBatch,
+  ): Promise<OpeningAuctionIngestionResult> {
+    this.hasConsumedRealtimeEvent = true;
+    return this.executeOpeningAuctionBatch(batch);
+  }
+
+  private async executeOpeningAuctionBatch(
+    batch: OpeningAuctionOpenBatch,
+  ): Promise<OpeningAuctionIngestionResult> {
+    if (!isOpeningAuctionOpenBatch(batch) || batch.phase !== 'OPEN_0925') {
+      throw new InvalidPortfolioEngineConfigError(
+        'ingestOpeningAuctionOpen requires a valid OpeningAuctionOpenBatch with phase=OPEN_0925',
+      );
+    }
+    const effectiveMs = resolveOpeningAuctionEffectiveMs(batch.tradingDay);
+    const tickPriority = getTickPriority(TICK_KIND_MARKET_OPEN_0930);
+    if (this.isPhaseCommitted(effectiveMs, tickPriority)) {
+      return Object.freeze({
+        batchId: batch.batchId,
+        effectiveMs,
+        skippedReason: 'ALREADY_COMMITTED' as const,
+        steps: EMPTY_STEPS,
+      });
+    }
+
+    const quoteByCode = new Map<SecurityCode, OpeningAuctionOpenQuote>();
+    for (const q of batch.quotes) {
+      quoteByCode.set(q.securityCode, q);
+    }
+
+    // 卖方 unmatched 原子性守卫：任一待卖标的（非停牌）缺失或 UNMATCHED → 整批跳过
+    const pendingSellCodes = new Set<SecurityCode>();
+    const pendingBatch = this.engine.getPendingNextBarBatchSnapshot();
+    if (pendingBatch) {
+      for (const ord of pendingBatch.sellOrders) {
+        pendingSellCodes.add(ord.securityCode);
+      }
+      const weightStrategyIds = new Set<StrategyId>();
+      for (const intent of pendingBatch.finalIntents) {
+        if (
+          intent.source === 'RISK_EXIT' ||
+          (intent.targetWeight !== undefined && intent.targetWeight <= 0) ||
+          (intent.scaleCurrentPosition !== undefined &&
+            intent.scaleCurrentPosition < 1)
+        ) {
+          pendingSellCodes.add(intent.securityCode);
+        }
+        if (intent.mode === 'WEIGHT') {
+          weightStrategyIds.add(intent.strategyId);
+        }
+      }
+      if (weightStrategyIds.size > 0) {
+        const ledgerSnapshot = this.engine.ledger.snapshot();
+        for (const pos of ledgerSnapshot.logicalPositions.values()) {
+          if (pos.shares > 0 && weightStrategyIds.has(pos.strategyId)) {
+            const phys = ledgerSnapshot.physicalPositions.get(pos.securityCode);
+            if ((phys?.totalShares ?? 0) > 0) {
+              pendingSellCodes.add(pos.securityCode);
+            }
+          }
+        }
+      }
+    }
+    for (const deferred of this.engine.broker.getDeferredSellOrders()) {
+      pendingSellCodes.add(deferred.order.securityCode);
+    }
+    const blockedSellCodes: SecurityCode[] = [];
+    for (const code of pendingSellCodes) {
+      const q = quoteByCode.get(code);
+      if (q === undefined || q.auctionStatus === 'UNMATCHED') {
+        blockedSellCodes.push(code);
+      }
+    }
+    if (blockedSellCodes.length > 0) {
+      blockedSellCodes.sort();
+      return Object.freeze({
+        batchId: batch.batchId,
+        effectiveMs,
+        skippedReason: 'SELLER_UNMATCHED_DEFERRED_TO_0935' as const,
+        blockedSellCodes: Object.freeze(blockedSellCodes),
+        steps: EMPTY_STEPS,
+      });
+    }
+
+    // 先刷新本组合标的权威昨收 / 除权参考价
+    for (const q of batch.quotes) {
+      if (!this.tradableCodeSet.has(q.securityCode)) continue;
+      const preCloseLi = BigInt(q.preCloseLi);
+      if (preCloseLi > 0n) {
+        this.engine.broker.setDailyPreClose(
+          q.securityCode,
+          liToYuan(preCloseLi),
+        );
+      }
+    }
+
+    const barsBySecurity = new Map<SecurityCode, StrategyBar>();
+    const auctionExecutionHints = new Map<SecurityCode, AuctionExecutionHint>();
+    for (const q of batch.quotes) {
+      if (!this.tradableCodeSet.has(q.securityCode)) continue;
+      auctionExecutionHints.set(q.securityCode, {
+        assetClass: q.assetClass,
+        auctionStatus: q.auctionStatus,
+        bidVol1Lots: q.bidVol1Lots,
+        askVol1Lots: q.askVol1Lots,
+        limitUpLi: q.limitUpLi !== null ? BigInt(q.limitUpLi) : null,
+        limitDownLi: q.limitDownLi !== null ? BigInt(q.limitDownLi) : null,
+      });
+      if (q.auctionStatus === 'MATCHED' && q.openPriceLi !== null) {
+        const openPrice = liToYuan(BigInt(q.openPriceLi));
+        if (openPrice > 0) {
+          barsBySecurity.set(q.securityCode, {
+            securityCode: q.securityCode,
+            source: q.source,
+            period: MINUTE_PERIOD_MINUTES,
+            timestamp: new Date(effectiveMs),
+            open: openPrice,
+            high: openPrice,
+            low: openPrice,
+            close: openPrice,
+            volume: String(q.auctionVolumeLots * 100),
+            amount: ZERO_QUANTITY_CANONICAL,
+            type: STRATEGY_BAR_TYPE_COMPLETE,
+            isSuspended: false,
+          });
+        }
+      } else if (q.auctionStatus === 'SUSPENDED') {
+        const refPrice = liToYuan(BigInt(q.preCloseLi));
+        barsBySecurity.set(q.securityCode, {
+          securityCode: q.securityCode,
+          source: q.source,
+          period: MINUTE_PERIOD_MINUTES,
+          timestamp: new Date(effectiveMs),
+          open: refPrice,
+          high: refPrice,
+          low: refPrice,
+          close: refPrice,
+          volume: ZERO_QUANTITY_CANONICAL,
+          amount: ZERO_QUANTITY_CANONICAL,
+          type: STRATEGY_BAR_TYPE_COMPLETE,
+          isSuspended: true,
+        });
+      }
+      // UNMATCHED 非停牌标的严禁伪造开盘价，不写入 barsBySecurity
+    }
+
+    const slice: PanelSlice = {
+      ...assemblePanelSlice({
+        effectiveMs,
+        tickKind: TICK_KIND_MARKET_OPEN_0930,
+        barsBySecurity,
+        windowStore: this.windowStore,
+      }),
+      auctionExecutionHints,
+    };
+    const stepResult = await this.engine.step(slice);
+    this.stepCount += 1;
+    this.committedBucketCount += 1;
+    this.advanceWatermark(effectiveMs, tickPriority);
+    return Object.freeze({
+      batchId: batch.batchId,
+      effectiveMs,
+      steps: Object.freeze([stepResult]),
+    });
+  }
+
+  /**
    * 增量喂入单根 `1m` 实时 Bar 事件：
    * 1. 先检查 `1m` 层精确幂等键 `${securityCode}:1:${barTimestampMs}`（防重复累加或提前闭合桶）；
    * 2. 再检查该标的 `1m` 高水位与引擎已提交高水位乱序守卫；
@@ -1546,11 +1757,43 @@ export class RealtimePortfolioRuntime {
         true,
         (ev) => routePostRestoreEvent(ev, true),
       );
-      // Phase 4 预留缝隙 #2：可选集合竞价官方开盘存证事件（默认 []）
-      this.collectClassifiedEvents(
-        input.openingAuctionEvents,
-        seenInHydration,
-        (ev) => routePostRestoreEvent(ev, false),
+      // Phase 4：统一支持 RealtimeBarEvent 与 OpeningAuctionOpenBatch 重放（严禁两份逻辑）
+      const rawAuctionBarEvents: RealtimeBarEvent[] = [];
+      const scheduledAuctionBatches: ScheduledAuctionBatch[] = [];
+      const auctionPriority = getTickPriority(TICK_KIND_MARKET_OPEN_0930);
+      for (const item of input.openingAuctionEvents ?? []) {
+        if (isOpeningAuctionOpenBatch(item)) {
+          if (item.phase !== 'OPEN_0925') {
+            throw new InvalidPortfolioEngineConfigError(
+              'ingestOpeningAuctionOpen requires a valid OpeningAuctionOpenBatch with phase=OPEN_0925',
+            );
+          }
+          const effectiveMs = resolveOpeningAuctionEffectiveMs(item.tradingDay);
+          if (
+            isAfterWatermark({ effectiveMs, tickPriority: auctionPriority })
+          ) {
+            scheduledAuctionBatches.push({
+              batch: item,
+              effectiveMs,
+              tickPriority: auctionPriority,
+            });
+          }
+        } else {
+          rawAuctionBarEvents.push(item);
+        }
+      }
+      this.collectClassifiedEvents(rawAuctionBarEvents, seenInHydration, (ev) =>
+        routePostRestoreEvent(ev, false),
+      );
+      scheduledAuctionBatches.sort(
+        (a, b) =>
+          a.effectiveMs - b.effectiveMs ||
+          a.tickPriority - b.tickPriority ||
+          (a.batch.batchId < b.batch.batchId
+            ? -1
+            : a.batch.batchId > b.batch.batchId
+              ? 1
+              : 0),
       );
 
       activeEvents.sort(comparePanelBarEvents);
@@ -1558,6 +1801,7 @@ export class RealtimePortfolioRuntime {
         activeEvents,
         intradayDerivedKeys,
         prewarmCount,
+        scheduledAuctionBatches,
       );
     } catch (error) {
       this.hydrated = false;
@@ -1745,15 +1989,44 @@ export class RealtimePortfolioRuntime {
     activeEvents: readonly ClassifiedRealtimeBarEvent[],
     intradayDerivedKeys: ReadonlySet<string>,
     prewarmCount: number,
+    auctionBatches: readonly ScheduledAuctionBatch[] = [],
   ): Promise<RealtimeHydrationSummary> {
     const { readyActiveEvents, deferredTailEvents } =
       this.partitionInFlightIntradayTail(activeEvents, intradayDerivedKeys);
     let activeCount = 0;
     let hydrationSteps = 0;
     let cursor = 0;
+    let auctionCursor = 0;
 
-    while (cursor < readyActiveEvents.length) {
-      const cur = readyActiveEvents[cursor];
+    while (
+      cursor < readyActiveEvents.length ||
+      auctionCursor < auctionBatches.length
+    ) {
+      const nextEv = readyActiveEvents[cursor];
+      const nextAuction = auctionBatches[auctionCursor];
+
+      const runAuctionNext =
+        nextAuction !== undefined &&
+        (nextEv === undefined ||
+          nextAuction.effectiveMs < nextEv.effectiveMs ||
+          (nextAuction.effectiveMs === nextEv.effectiveMs &&
+            nextAuction.tickPriority <
+              (nextEv.isEngineTick
+                ? nextEv.tickPriority
+                : BACKGROUND_TICK_PRIORITY)));
+
+      if (runAuctionNext) {
+        auctionCursor += 1;
+        const res = await this.executeOpeningAuctionBatch(nextAuction.batch);
+        if (res.skippedReason === undefined) {
+          activeCount += 1;
+          this.activeHydrationEventCount += 1;
+          hydrationSteps += res.steps.length;
+        }
+        continue;
+      }
+
+      const cur = nextEv;
       const tickEffectiveMs = cur.effectiveMs;
       const isEngine = cur.isEngineTick;
       const tickKind = isEngine ? cur.tickKind! : undefined;

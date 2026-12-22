@@ -1253,4 +1253,281 @@ describe('MultiAssetBroker ([6] & [7])', () => {
     expect(buyRes.rejections).toHaveLength(1);
     expect(buyRes.rejections[0].reason).toBe('INVALID_LOT_SIZE');
   });
+
+  describe('Phase 4A: Opening Auction L1 broker rules & setDailyPreClose', () => {
+    const openTime = new Date('2026-12-22T09:25:00.000+08:00');
+    const makeAuctionSlice = (
+      bars: readonly StrategyBar[],
+      hints: NonNullable<PanelSlice['auctionExecutionHints']>,
+    ): PanelSlice => ({
+      ...makeSlice(bars, openTime),
+      tickKind: 'MARKET_OPEN_0930',
+      auctionExecutionHints: hints,
+    });
+
+    it('rejects buy at one-word limit up (askVol1Lots=0) and defers sell at one-word limit down (bidVol1Lots=0)', () => {
+      const broker = new MultiAssetBroker({
+        executionMode: 'next_bar_open',
+        limitCheckMode: 'ONE_WORD',
+        feeEnabled: false,
+      });
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(200_000),
+        strategyIds: ['s1'],
+      });
+      // 先前日买入 511260.SH 100 股并结算解锁
+      broker.executeBuys({
+        slice: makeSlice(
+          [
+            makeBar(
+              '511260.SH',
+              { open: 134.859, high: 134.859, low: 134.859, close: 134.859 },
+              new Date('2026-12-21T15:00:00.000+08:00'),
+            ),
+          ],
+          new Date('2026-12-21T15:00:00.000+08:00'),
+        ),
+        orders: [
+          {
+            strategyId: 's1',
+            securityCode: '511260.SH',
+            side: 'BUY',
+            sizing: { kind: 'EXACT_SHARES', shares: 100 },
+            priorityScore: 10,
+            entryAnchors: anchor(134_859n),
+          },
+        ],
+        ledger,
+      });
+      ledger.settleDayClose();
+
+      const slice = makeAuctionSlice(
+        [
+          makeBar(
+            '518880.SH',
+            { open: 7.407, high: 7.407, low: 7.407, close: 7.407 },
+            openTime,
+          ),
+          makeBar(
+            '511260.SH',
+            { open: 121.373, high: 121.373, low: 121.373, close: 121.373 },
+            openTime,
+          ),
+        ],
+        new Map([
+          [
+            '518880.SH',
+            {
+              assetClass: 'ETF',
+              auctionStatus: 'MATCHED',
+              bidVol1Lots: 5000,
+              askVol1Lots: 0,
+              limitUpLi: 7407n,
+              limitDownLi: 6060n,
+            },
+          ],
+          [
+            '511260.SH',
+            {
+              assetClass: 'ETF',
+              auctionStatus: 'MATCHED',
+              bidVol1Lots: 0,
+              askVol1Lots: 3000,
+              limitUpLi: 148345n,
+              limitDownLi: 121373n,
+            },
+          ],
+        ]),
+      );
+
+      const sellRes = broker.executeSells({
+        slice,
+        orders: [
+          {
+            strategyId: 's1',
+            securityCode: '511260.SH',
+            side: 'SELL',
+            sizing: { kind: 'EXACT_SHARES', shares: 100 },
+            priorityScore: 10,
+          },
+        ],
+        ledger,
+      });
+      expect(sellRes.fills).toHaveLength(0);
+      expect(sellRes.deferredSells[0].reason).toBe('SELL_BLOCKED_LIMIT_DOWN');
+
+      const buyRes = broker.executeBuys({
+        slice,
+        orders: [
+          {
+            strategyId: 's1',
+            securityCode: '518880.SH',
+            side: 'BUY',
+            sizing: { kind: 'EXACT_SHARES', shares: 100 },
+            priorityScore: 10,
+            entryAnchors: anchor(7407n),
+          },
+        ],
+        ledger,
+      });
+      expect(buyRes.fills).toHaveLength(0);
+      expect(buyRes.rejections[0].reason).toBe('BUY_REJECTED_LIMIT_UP');
+    });
+
+    it('allows touch limit-up with opposing book in ONE_WORD mode, rejects in TOUCH mode', () => {
+      const slice = makeAuctionSlice(
+        [
+          makeBar(
+            '510300.SH',
+            { open: 4.06, high: 4.06, low: 4.06, close: 4.06 },
+            openTime,
+          ),
+        ],
+        new Map([
+          [
+            '510300.SH',
+            {
+              assetClass: 'ETF',
+              auctionStatus: 'MATCHED',
+              bidVol1Lots: 1000,
+              askVol1Lots: 25,
+              limitUpLi: 4060n,
+              limitDownLi: 3322n,
+            },
+          ],
+        ]),
+      );
+      const buyOrder: OrderRequest = {
+        strategyId: 's1',
+        securityCode: '510300.SH',
+        side: 'BUY',
+        sizing: { kind: 'EXACT_SHARES', shares: 100 },
+        priorityScore: 10,
+        entryAnchors: anchor(4060n),
+      };
+
+      const oneWordBroker = new MultiAssetBroker({
+        executionMode: 'next_bar_open',
+        limitCheckMode: 'ONE_WORD',
+        feeEnabled: false,
+      });
+      const oneWordLedger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(100_000),
+        strategyIds: ['s1'],
+      });
+      expect(
+        oneWordBroker.executeBuys({
+          slice,
+          orders: [buyOrder],
+          ledger: oneWordLedger,
+        }).fills,
+      ).toHaveLength(1);
+
+      const touchBroker = new MultiAssetBroker({
+        executionMode: 'next_bar_open',
+        limitCheckMode: 'TOUCH',
+        feeEnabled: false,
+      });
+      const touchLedger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(100_000),
+        strategyIds: ['s1'],
+      });
+      const touchRes = touchBroker.executeBuys({
+        slice,
+        orders: [buyOrder],
+        ledger: touchLedger,
+      });
+      expect(touchRes.fills).toHaveLength(0);
+      expect(touchRes.rejections[0].reason).toBe('BUY_REJECTED_LIMIT_UP');
+    });
+
+    it('treats SUSPENDED hint as suspended, exempts INDEX (000001.SH) from book check, and refreshes ex-dividend preClose via setDailyPreClose', () => {
+      const broker = new MultiAssetBroker({
+        executionMode: 'next_bar_open',
+        limitCheckMode: 'ONE_WORD',
+        feeEnabled: false,
+        lotSizeBySecurity: { '000001.SH': 1 },
+      });
+      broker.setDailyPreClose('159980.SZ', 1.865);
+      expect(broker.getSecurityPriceLimits('159980.SZ')?.limitUp).toBe(2.052);
+      broker.setDailyPreClose('159980.SZ', 1.8);
+      expect(broker.getSecurityPriceLimits('159980.SZ')?.limitUp).toBe(1.98);
+      expect(() => broker.setDailyPreClose('159980.SZ', 0)).toThrow(
+        InvalidBrokerOrderError,
+      );
+
+      const ledger = new PortfolioLedger({
+        cashPoolMode: 'SHARED_POOL',
+        initialCashLi: yuanToLi(100_000),
+        strategyIds: ['s1'],
+      });
+      const slice = makeAuctionSlice(
+        [
+          makeBar(
+            '000001.SH',
+            { open: 3620.391, high: 3620.391, low: 3620.391, close: 3620.391 },
+            openTime,
+          ),
+          makeBar(
+            '159981.SZ',
+            { open: 1.875, high: 1.875, low: 1.875, close: 1.875 },
+            openTime,
+          ),
+        ],
+        new Map([
+          [
+            '000001.SH',
+            {
+              assetClass: 'INDEX',
+              auctionStatus: 'MATCHED',
+              bidVol1Lots: 0,
+              askVol1Lots: 0,
+              limitUpLi: 3620391n,
+              limitDownLi: 3620391n,
+            },
+          ],
+          [
+            '159981.SZ',
+            {
+              assetClass: 'ETF',
+              auctionStatus: 'SUSPENDED',
+              bidVol1Lots: 0,
+              askVol1Lots: 0,
+            },
+          ],
+        ]),
+      );
+
+      const buyRes = broker.executeBuys({
+        slice,
+        orders: [
+          {
+            strategyId: 's1',
+            securityCode: '000001.SH',
+            side: 'BUY',
+            sizing: { kind: 'EXACT_SHARES', shares: 1 },
+            priorityScore: 10,
+            entryAnchors: anchor(3_620_391n),
+          },
+          {
+            strategyId: 's1',
+            securityCode: '159981.SZ',
+            side: 'BUY',
+            sizing: { kind: 'EXACT_SHARES', shares: 100 },
+            priorityScore: 5,
+            entryAnchors: anchor(1875n),
+          },
+        ],
+        ledger,
+      });
+
+      expect(buyRes.fills).toHaveLength(1);
+      expect(buyRes.fills[0].securityCode).toBe('000001.SH');
+      expect(buyRes.rejections).toHaveLength(1);
+      expect(buyRes.rejections[0].reason).toBe('BUY_REJECTED_SUSPENDED');
+    });
+  });
 });
