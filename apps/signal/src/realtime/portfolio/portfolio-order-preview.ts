@@ -204,6 +204,49 @@ export function buildPreviewLedgerAfterSells(
   };
 }
 
+/**
+ * 只读预演辅助：在多个独立 `rebalancer` 同日共买时，按前序调仓器已规划买单的估算占用金额
+ * 递减后续调仓器看到的 `previewLedger` 可用现金（零真实账本副作用）。
+ */
+function buildPreviewLedgerAfterBuys(
+  base: PortfolioLedgerSnapshot,
+  slice: PlanSellOrdersInput['slice'],
+  buyOrders: readonly OrderRequest[],
+): PortfolioLedgerSnapshot {
+  if (buyOrders.length === 0) return base;
+  const availableCashByStrategyLi = new Map(base.availableCashByStrategyLi);
+  let totalPhysicalCashLi = base.totalPhysicalCashLi;
+
+  for (const o of buyOrders) {
+    const shares = extractOrderShares(o);
+    if (shares <= 0) continue;
+    const refPriceLi = resolveMarkPriceLi(o.securityCode, slice, base);
+    if (refPriceLi <= 0n) continue;
+    const costLi = refPriceLi * BigInt(shares);
+    totalPhysicalCashLi =
+      totalPhysicalCashLi > costLi ? totalPhysicalCashLi - costLi : 0n;
+    const cashKey = availableCashByStrategyLi.has(o.strategyId)
+      ? o.strategyId
+      : availableCashByStrategyLi.has(SHARED_CASH_POOL_KEY)
+        ? SHARED_CASH_POOL_KEY
+        : null;
+    if (cashKey !== null) {
+      const prior = availableCashByStrategyLi.get(cashKey)!;
+      availableCashByStrategyLi.set(
+        cashKey,
+        prior > costLi ? prior - costLi : 0n,
+      );
+    }
+  }
+  return {
+    effectiveTime: base.effectiveTime,
+    totalPhysicalCashLi,
+    availableCashByStrategyLi,
+    logicalPositions: base.logicalPositions,
+    physicalPositions: base.physicalPositions,
+  };
+}
+
 /** 收盘预演：基于当前步捕获的卖单计划、卖后模拟账本与各策略调仓器，计算每笔意向的估算方向/股数/金额。 */
 export function resolvePlannedOrderPreviewsForStep(params: {
   readonly step: PortfolioStepResult;
@@ -269,7 +312,7 @@ export function resolvePlannedOrderPreviewsForStep(params: {
     baseSlice &&
     baseLedger
   ) {
-    const previewLedger = buildPreviewLedgerAfterSells(
+    let previewLedger = buildPreviewLedgerAfterSells(
       baseLedger,
       baseSlice,
       allSells,
@@ -286,22 +329,26 @@ export function resolvePlannedOrderPreviewsForStep(params: {
             i.priorityScore !== undefined),
       );
       if (!hasBuy) continue;
-      c.rebalancer
-        .planBuyOrders({
-          slice: c.input.slice,
-          finalIntents: c.input.finalIntents,
-          ledgerAfterSells: previewLedger,
-          ...lotOpt,
-        })
-        .forEach((o) =>
-          addPreview(
-            o,
-            PORTFOLIO_ALERT_SIDE_BUY,
-            c.input.slice,
-            previewLedger,
-            baseEquityLi,
-          ),
-        );
+      const plannedBuys = c.rebalancer.planBuyOrders({
+        slice: c.input.slice,
+        finalIntents: c.input.finalIntents,
+        ledgerAfterSells: previewLedger,
+        ...lotOpt,
+      });
+      plannedBuys.forEach((o) =>
+        addPreview(
+          o,
+          PORTFOLIO_ALERT_SIDE_BUY,
+          c.input.slice,
+          previewLedger,
+          baseEquityLi,
+        ),
+      );
+      previewLedger = buildPreviewLedgerAfterBuys(
+        previewLedger,
+        c.input.slice,
+        plannedBuys,
+      );
     }
   } else if (executionMode === 'same_bar_close') {
     step.sellOrders.forEach((o) =>
@@ -418,14 +465,38 @@ export function buildPendingBatchDiagnostic(params: {
     ...extraSells,
   ]);
   const totalEquityLi = computeTotalPortfolioEquityLi(slice, ledger);
-  collectOrders(buyOrderByKey, (reb, pending) =>
-    reb.planBuyOrders({
+  let buyPreviewLedger = buildPreviewLedgerAfterBuys(
+    ledgerAfterSells,
+    slice,
+    batch.presizedCashBufferBuys,
+  );
+  for (const [reb, intents] of intentsByRebalancer) {
+    const pending = intents.filter(
+      (i) =>
+        !sellOrderByKey.has(`${i.strategyId}:${i.securityCode}`) &&
+        !buyOrderByKey.has(`${i.strategyId}:${i.securityCode}`),
+    );
+    if (pending.length === 0) continue;
+    const plannedBuys = reb.planBuyOrders({
       slice,
       finalIntents: pending,
-      ledgerAfterSells,
+      ledgerAfterSells: buyPreviewLedger,
       ...lotOpt,
-    }),
-  );
+    });
+    const acceptedBuys: OrderRequest[] = [];
+    for (const o of plannedBuys) {
+      const k = `${o.strategyId}:${o.securityCode}`;
+      if (!buyOrderByKey.has(k)) {
+        buyOrderByKey.set(k, o);
+        acceptedBuys.push(o);
+      }
+    }
+    buyPreviewLedger = buildPreviewLedgerAfterBuys(
+      buyPreviewLedger,
+      slice,
+      acceptedBuys,
+    );
+  }
 
   const intentPreviews: PendingIntentPreviewDiagnostic[] =
     batch.finalIntents.map((intent) => {

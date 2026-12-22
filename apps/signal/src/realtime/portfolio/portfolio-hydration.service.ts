@@ -20,7 +20,9 @@ import {
 } from '@app/market-data';
 import {
   buildRealtimeBarIdempotencyKey,
+  deserializeEngineStateCheckpoint,
   type BrokerFillRecord,
+  type EngineStateCheckpointV1,
   type RealtimeBarEvent,
   type RealtimeMinuteBarEvent,
   type SecurityCode,
@@ -28,6 +30,7 @@ import {
 import {
   K,
   normalizeVirtualFillTradingDay,
+  PortfolioStateCheckpointEntity,
   VirtualFillEventEntity,
 } from '@app/shared-data';
 import {
@@ -125,6 +128,9 @@ export class PortfolioHydrationService {
     @Optional()
     @Inject(SIGNAL_CLOCK)
     clock?: SignalClock,
+    @Optional()
+    @InjectRepository(PortfolioStateCheckpointEntity)
+    private readonly checkpointRepository?: Repository<PortfolioStateCheckpointEntity>,
   ) {
     this.lookbackDays = parsePositiveInteger(
       this.config.get<number | string>(CONFIG_KEY_HYDRATION_LOOKBACK_DAYS),
@@ -157,37 +163,79 @@ export class PortfolioHydrationService {
       }
 
       const streamSpecs = this.host.getHydrationStreamSpecs();
+      const currentManifestHash = this.host.getManifestHash?.() ?? null;
+      const checkpoint = await this.loadValidMatchingCheckpoint(
+        currentManifestHash,
+        currentTradingDayIso,
+      );
+      const useCheckpoint =
+        checkpoint !== null &&
+        typeof this.host.hydrateRuntimeFromCheckpoint === 'function';
+
       const historicalEvents = await this.loadHistoricalEvents(
         streamSpecs,
         currentDayStart,
+        !useCheckpoint,
       );
       const intradayMinuteEvents = await this.loadIntradayMinuteEvents(
         streamSpecs,
         currentTradingDayYmd,
       );
 
-      const { activeFromTradingDay, activeFromEffectiveMs } =
-        resolveActiveFromWindow(
+      let activeFromTradingDay: string;
+      let activeFromEffectiveMs: number;
+      let summary: Awaited<
+        ReturnType<RealtimePortfolioHostService['hydrateRuntime']>
+      >;
+      let reconciliation: PortfolioFillReconciliationReport;
+
+      if (useCheckpoint) {
+        // Phase 4 预留缝隙 #2：结构化入参预留 openingAuctionEvents（当前默认 []）
+        const openingAuctionEvents: readonly RealtimeBarEvent[] = [];
+        activeFromEffectiveMs =
+          checkpoint.runtime?.lastCommittedEffectiveMs ??
+          currentDayStart.getTime();
+        activeFromTradingDay = formatShanghaiDateString(
+          new Date(activeFromEffectiveMs),
+        );
+        summary = await this.host.hydrateRuntimeFromCheckpoint!({
+          checkpoint,
+          historicalEvents,
+          intradayMinuteEvents,
+          openingAuctionEvents,
+          ...(currentManifestHash !== null
+            ? { expectedManifestHash: currentManifestHash }
+            : {}),
+        });
+        reconciliation = await this.reconcileIncrementalFromCheckpoint(
+          checkpoint,
+          activeFromTradingDay,
+          currentTradingDayIso,
+          activeFromEffectiveMs,
+          this.host.getAllFills(),
+        );
+      } else {
+        const window = resolveActiveFromWindow(
           now,
           this.lookbackDays,
           historicalEvents,
           intradayMinuteEvents,
         );
-
-      const summary = await this.host.hydrateRuntime({
-        historicalEvents,
-        intradayMinuteEvents,
-        activeFromEffectiveMs,
-      });
-
-      const ledgerEpoch = this.host.getActiveLedgerEpoch?.() ?? null;
-      const reconciliation = await this.reconcileFills(
-        activeFromTradingDay,
-        currentTradingDayIso,
-        activeFromEffectiveMs,
-        this.host.getAllFills(),
-        ledgerEpoch,
-      );
+        activeFromTradingDay = window.activeFromTradingDay;
+        activeFromEffectiveMs = window.activeFromEffectiveMs;
+        summary = await this.host.hydrateRuntime({
+          historicalEvents,
+          intradayMinuteEvents,
+          activeFromEffectiveMs,
+        });
+        reconciliation = await this.reconcileFills(
+          activeFromTradingDay,
+          currentTradingDayIso,
+          activeFromEffectiveMs,
+          this.host.getAllFills(),
+          this.host.getActiveLedgerEpoch?.() ?? null,
+        );
+      }
 
       if (reconciliation.mismatchCount > 0) {
         this.host.recordHydrationDiagnostics({
@@ -196,31 +244,52 @@ export class PortfolioHydrationService {
         });
         this.logger.error(
           {
-            code: 'portfolio_hydration_reconciliation_mismatch',
+            code: useCheckpoint
+              ? 'portfolio_checkpoint_reconciliation_mismatch'
+              : 'portfolio_hydration_reconciliation_mismatch',
             mode: this.host.mode,
             tradingDay: currentTradingDayIso,
-            activeFromTradingDay,
-            activeFromEffectiveMs,
+            ...(useCheckpoint
+              ? {
+                  manifestHash: currentManifestHash,
+                  watermarkMs: activeFromEffectiveMs,
+                }
+              : { activeFromTradingDay, activeFromEffectiveMs }),
             dbFillCount: reconciliation.dbFillCount,
             runtimeFillCount: reconciliation.runtimeFillCount,
             matchedCount: reconciliation.matchedCount,
             mismatchCount: reconciliation.mismatchCount,
             mismatches: reconciliation.mismatches,
           },
-          'portfolio startup hydration detected reconciliation mismatch against virtual_fill_events',
+          useCheckpoint
+            ? 'portfolio checkpoint hydration detected reconciliation mismatch'
+            : 'portfolio startup hydration detected reconciliation mismatch against virtual_fill_events',
         );
       } else {
         this.host.recordHydrationDiagnostics({
           reconciliationMismatchCount: 0,
           lastFailureCode: null,
         });
+        if (
+          !useCheckpoint &&
+          typeof this.host.saveBaselineCheckpointIfLive === 'function'
+        ) {
+          await this.host.saveBaselineCheckpointIfLive(currentTradingDayIso);
+        }
         this.logger.log(
           {
-            code: 'portfolio_hydration_completed',
+            code: useCheckpoint
+              ? 'portfolio_checkpoint_hydration_completed'
+              : 'portfolio_hydration_completed',
             mode: this.host.mode,
             tradingDay: currentTradingDayIso,
-            activeFromTradingDay,
-            activeFromEffectiveMs,
+            ...(useCheckpoint
+              ? {
+                  manifestHash: currentManifestHash,
+                  watermarkMs: activeFromEffectiveMs,
+                  openingAuctionEventCount: 0,
+                }
+              : { activeFromTradingDay, activeFromEffectiveMs }),
             historicalEventCount: historicalEvents.length,
             intradayMinuteEventCount: intradayMinuteEvents.length,
             prewarmEventCount: summary?.prewarmEventCount ?? 0,
@@ -229,12 +298,16 @@ export class PortfolioHydrationService {
             fillCount: summary?.fillCount ?? 0,
             reconciliationMatchedCount: reconciliation.matchedCount,
           },
-          'portfolio startup hydration and reconciliation completed',
+          useCheckpoint
+            ? 'portfolio checkpoint hydration and incremental reconciliation completed'
+            : 'portfolio startup hydration and reconciliation completed',
         );
       }
 
       return Object.freeze({
         hydrated: true,
+        hydratedFromCheckpoint: useCheckpoint,
+        manifestHash: currentManifestHash,
         tradingDay: currentTradingDayIso,
         activeFromTradingDay,
         activeFromEffectiveMs,
@@ -310,16 +383,119 @@ export class PortfolioHydrationService {
     );
   }
 
+  private async loadValidMatchingCheckpoint(
+    currentManifestHash: string | null,
+    currentTradingDayIso: string,
+  ): Promise<EngineStateCheckpointV1 | null> {
+    if (!this.checkpointRepository || !currentManifestHash) {
+      return null;
+    }
+    const row = await this.checkpointRepository.findOne({
+      where: { portfolioId: DEFAULT_PORTFOLIO_ID },
+    });
+    if (!row) {
+      return null;
+    }
+
+    let checkpoint: EngineStateCheckpointV1;
+    try {
+      checkpoint = deserializeEngineStateCheckpoint(row.checkpointJson);
+    } catch (error) {
+      this.logger.warn(
+        {
+          code: 'portfolio_checkpoint_deserialize_failed',
+          portfolioId: DEFAULT_PORTFOLIO_ID,
+          tradingDay: currentTradingDayIso,
+          storedManifestHash: row.manifestHash,
+          error: error instanceof Error ? error.message : String(error),
+        },
+        'stored portfolio checkpoint failed deserialization; falling back to cold start hydration',
+      );
+      return null;
+    }
+
+    if (checkpoint.manifestHash !== currentManifestHash) {
+      this.logger.warn(
+        {
+          code: 'portfolio_checkpoint_manifest_mismatch',
+          portfolioId: DEFAULT_PORTFOLIO_ID,
+          tradingDay: currentTradingDayIso,
+          storedManifestHash: checkpoint.manifestHash,
+          currentManifestHash,
+        },
+        'stored portfolio checkpoint manifestHash mismatch; refusing stale snapshot and falling back to cold start hydration',
+      );
+      return null;
+    }
+
+    return checkpoint;
+  }
+
+  private async reconcileIncrementalFromCheckpoint(
+    checkpoint: EngineStateCheckpointV1,
+    activeFromTradingDay: string,
+    currentTradingDayIso: string,
+    watermarkMs: number,
+    runtimeFills: readonly BrokerFillRecord[],
+  ): Promise<PortfolioFillReconciliationReport> {
+    const rawDbFills = await this.virtualFillRepository
+      .createQueryBuilder(HYDRATION_VFE_ALIAS)
+      .where(WHERE_VFE_PORTFOLIO_ID, { portfolioId: DEFAULT_PORTFOLIO_ID })
+      .andWhere(WHERE_VFE_FROM_DAY, { activeFromTradingDay })
+      .andWhere(WHERE_VFE_TO_DAY, { currentTradingDay: currentTradingDayIso })
+      .orderBy(ORDER_VFE_TRADING_DAY, SQL_ORDER_ASC)
+      .addOrderBy(ORDER_VFE_ID, SQL_ORDER_ASC)
+      .getMany();
+
+    const incrementalDbFills = rawDbFills.filter((fill) => {
+      const fillMs = extractVirtualFillEffectiveMs(fill);
+      if (fillMs === null) {
+        return false;
+      }
+      return fillMs > watermarkMs;
+    });
+
+    const incrementalRuntimeFills = runtimeFills.filter(
+      (fill) => fill.effectiveTime.getTime() > watermarkMs,
+    );
+
+    const fillReport = compareVirtualFillsAgainstRuntime(
+      activeFromTradingDay,
+      incrementalDbFills,
+      incrementalRuntimeFills,
+    );
+
+    const ledgerCheckMismatches = verifyLedgerConservationAfterRestore(
+      checkpoint,
+      this.host.getRuntime()?.getLedgerSnapshot() ?? null,
+    );
+    if (ledgerCheckMismatches.length === 0) {
+      return fillReport;
+    }
+
+    return Object.freeze({
+      ...fillReport,
+      mismatchCount: fillReport.mismatchCount + ledgerCheckMismatches.length,
+      mismatches: Object.freeze([
+        ...fillReport.mismatches,
+        ...ledgerCheckMismatches,
+      ]),
+    });
+  }
+
   private async loadHistoricalEvents(
     streamSpecs: readonly PortfolioHydrationStreamSpec[],
     currentDayStart: Date,
+    includeLookbackReplay = true,
   ): Promise<readonly RealtimeBarEvent[]> {
     const events: RealtimeBarEvent[] = [];
     const seenKeys = new Set<string>();
 
     for (const spec of streamSpecs) {
       const barsPerDay = BARS_PER_TRADING_DAY_BY_PERIOD[spec.period] ?? 1;
-      const requiredBars = spec.windowBudget + this.lookbackDays * barsPerDay;
+      const requiredBars = includeLookbackReplay
+        ? spec.windowBudget + this.lookbackDays * barsPerDay
+        : spec.windowBudget;
       const bars = await this.loadHistoricalBarsForStream(
         spec,
         currentDayStart,
@@ -797,6 +973,24 @@ function parsePositiveInteger(
   return Number.isSafeInteger(num) && num > 0 ? num : fallback;
 }
 
+function extractVirtualFillEffectiveMs(
+  fill: VirtualFillEventEntity,
+): number | null {
+  const rawFillTime =
+    fill.instruction !== null &&
+    typeof fill.instruction === 'object' &&
+    'fillTime' in fill.instruction
+      ? (fill.instruction as { readonly fillTime?: unknown }).fillTime
+      : undefined;
+  if (typeof rawFillTime === 'string') {
+    const parsedMs = Date.parse(rawFillTime);
+    if (!Number.isNaN(parsedMs)) {
+      return parsedMs;
+    }
+  }
+  return null;
+}
+
 function isDbFillAtOrAfterLedgerEpoch(
   fill: VirtualFillEventEntity,
   epochMs: number,
@@ -809,17 +1003,47 @@ function isDbFillAtOrAfterLedgerEpoch(
   if (day < epochDay) {
     return false;
   }
-  const rawFillTime =
-    fill.instruction !== null &&
-    typeof fill.instruction === 'object' &&
-    'fillTime' in fill.instruction
-      ? (fill.instruction as { readonly fillTime?: unknown }).fillTime
-      : undefined;
-  if (typeof rawFillTime === 'string') {
-    const parsedMs = Date.parse(rawFillTime);
-    if (!Number.isNaN(parsedMs)) {
-      return parsedMs >= epochMs;
+  const parsedMs = extractVirtualFillEffectiveMs(fill);
+  return parsedMs !== null && parsedMs >= epochMs;
+}
+
+function verifyLedgerConservationAfterRestore(
+  _checkpoint: EngineStateCheckpointV1,
+  snapshot: ReturnType<
+    NonNullable<
+      ReturnType<RealtimePortfolioHostService['getRuntime']>
+    >['getLedgerSnapshot']
+  > | null,
+): PortfolioFillReconciliationMismatch[] {
+  if (!snapshot) {
+    return [];
+  }
+  const mismatches: PortfolioFillReconciliationMismatch[] = [];
+  let sumAvailableCash = 0n;
+  for (const value of snapshot.availableCashByStrategyLi.values()) {
+    sumAvailableCash += value;
+  }
+  if (sumAvailableCash !== snapshot.totalPhysicalCashLi) {
+    mismatches.push({
+      index: 0,
+      reason: RECONCILE_REASON_FIELD_MISMATCH,
+    });
+  }
+
+  const logicalByCode = new Map<string, number>();
+  for (const pos of snapshot.logicalPositions.values()) {
+    logicalByCode.set(
+      pos.securityCode,
+      (logicalByCode.get(pos.securityCode) ?? 0) + pos.shares,
+    );
+  }
+  for (const [code, phys] of snapshot.physicalPositions) {
+    if ((logicalByCode.get(code) ?? 0) !== phys.totalShares) {
+      mismatches.push({
+        index: mismatches.length,
+        reason: RECONCILE_REASON_FIELD_MISMATCH,
+      });
     }
   }
-  return false;
+  return mismatches;
 }

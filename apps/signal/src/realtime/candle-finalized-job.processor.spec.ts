@@ -726,6 +726,95 @@ describe('CandleFinalizedJobProcessor (single portfolio path)', () => {
       expect.objectContaining({ alertEventId: 302 }),
     ]);
   });
+
+  it('clears pendingCommit after persistBatch rollback so BullMQ retry re-evaluates and keeps memory aligned with postStepCheckpoint', async () => {
+    const bar = makeBar('2026-08-04T01:34:00.000Z', 35);
+    const cand1 = makeCandidate({ period: 1, triggerPrice: 35 });
+    const cand2 = makeCandidate({ period: 5, triggerPrice: 35 });
+    const preCkpt = { schemaVersion: 1, manifestHash: 'h-pre' } as never;
+    const postCkpt = { schemaVersion: 1, manifestHash: 'h-post' } as never;
+    const checkpointWriteInput = {
+      portfolioId: 'default',
+      schemaVersion: 1,
+      manifestHash: 'h-post',
+      lastCommittedEffectiveMs: 1_700_000_000_000,
+      tradingDay: '2026-08-04',
+      checkpointJson: '{"state":"post"}',
+    };
+
+    let memoryState: 'pre' | 'post' = 'pre';
+    const onMinuteCandleTrigger = jest.fn(async () => {
+      memoryState = 'post';
+      return makePortfolioOutput([cand1, cand2], {
+        mode: 'on',
+        hasStateChange: true,
+        preStepCheckpoint: preCkpt,
+        postStepCheckpoint: postCkpt,
+        checkpointWriteInput,
+      });
+    });
+    const rollbackToCheckpoint = jest.fn((ckpt) => {
+      if (ckpt === preCkpt) {
+        memoryState = 'pre';
+      }
+    });
+    const committedCheckpoints: unknown[] = [];
+    const persistBatch = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('mysql deadlock'))
+      .mockImplementationOnce(
+        async (
+          candidates: readonly ShadowStrategyCandidate[],
+          opts?: { readonly checkpoint?: unknown },
+        ) => {
+          committedCheckpoints.push(opts?.checkpoint);
+          return candidates.map((candidate, idx) => ({
+            outcome: 'created' as const,
+            alertEventId: 401 + idx,
+            candidate,
+          }));
+        },
+      );
+    const publishGroupedDeliveries = jest.fn(async () => undefined);
+
+    const processor = new CandleFinalizedJobProcessor(
+      sequentialMarketData(bar, bar),
+      {
+        mode: 'on',
+        onMinuteCandleTrigger,
+        rollbackToCheckpoint,
+      },
+      () => new Date('2026-08-04T02:00:00.000Z'),
+      30_000,
+      'on',
+      {
+        persist: jest.fn(),
+        persistBatch,
+        publishGroupedDeliveries,
+      },
+    );
+
+    // Attempt 1 fails on persistBatch -> rolls back memory to pre and clears pendingCommit
+    await expect(
+      processor.process(CANDLE_FINALIZED_JOB_NAME, sealedPayload(bar)),
+    ).rejects.toThrow('mysql deadlock');
+    expect(rollbackToCheckpoint).toHaveBeenCalledTimes(1);
+    expect(rollbackToCheckpoint).toHaveBeenCalledWith(preCkpt);
+    expect(memoryState).toBe('pre');
+    expect(publishGroupedDeliveries).not.toHaveBeenCalled();
+
+    // Attempt 2 retries same job -> re-runs onMinuteCandleTrigger so memory advances to post before committing
+    const retryResult = await processor.process(
+      CANDLE_FINALIZED_JOB_NAME,
+      sealedPayload(bar),
+    );
+    expect(retryResult.outcome).toBe('completed');
+    expect(onMinuteCandleTrigger).toHaveBeenCalledTimes(2);
+    expect(persistBatch).toHaveBeenCalledTimes(2);
+    expect(memoryState).toBe('post');
+    expect(committedCheckpoints).toEqual([checkpointWriteInput]);
+    expect(publishGroupedDeliveries).toHaveBeenCalledTimes(1);
+  });
 });
 
 function makeBar(timestamp: string, close: number): StrategyBar {

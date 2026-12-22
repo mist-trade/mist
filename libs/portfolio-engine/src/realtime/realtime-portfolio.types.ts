@@ -184,6 +184,21 @@ export interface RealtimeHydrationInput {
   readonly activeFromEffectiveMs?: number;
 }
 
+export interface RealtimeCheckpointHydrationInput {
+  /** 待恢复的原子检查点快照（含 `engine / broker / ledger / exitStateStore / lockoutRegistry / runtime`）。 */
+  readonly checkpoint: import('../checkpoint/engine-state-checkpoint').EngineStateCheckpointV1;
+  /** 用于纯预热滑窗及增量重放水位后历史 Bar 的多周期事件集合（预热阶段严禁调用 `engine.step()`）。 */
+  readonly historicalEvents?: Iterable<RealtimeBarEvent>;
+  /** 当日已封存 `1m` K 线流：重建半截 `5m/30m/1440m` 桶，仅严格晚于水位的派生桶触发增量步进。 */
+  readonly intradayMinuteEvents?: Iterable<RealtimeMinuteBarEvent>;
+  /** Phase 4 预留缝隙 #2：可选集合竞价官方开盘存证事件（当前默认 `[]`，严格按 `(effectiveMs, tickPriority)` 水位过滤）。 */
+  readonly openingAuctionEvents?: Iterable<RealtimeBarEvent>;
+  /** 可选显式期望配置指纹（省略时使用当前运行时 `computeManifestHash()`）。 */
+  readonly expectedManifestHash?: string;
+  /** 是否校验 `manifestHash`（默认 `true`，fail-closed）。 */
+  readonly verifyManifestHash?: boolean;
+}
+
 export interface RealtimeHydrationSummary {
   readonly prewarmEventCount: number;
   readonly activeEventCount: number;

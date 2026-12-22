@@ -17,3 +17,4 @@ export * from './collector-sync-event.entity';
 export * from './etf-metadata.entity';
 export * from './strategy-signal-parity.interface';
 export * from './virtual-fill-event.entity';
+export * from './portfolio-state-checkpoint.entity';

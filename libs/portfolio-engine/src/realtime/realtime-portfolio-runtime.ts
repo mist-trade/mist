@@ -91,6 +91,7 @@ import type {
   RealtimeBarEvent,
   RealtimeBarStatus,
   RealtimeBeforeStepInfo,
+  RealtimeCheckpointHydrationInput,
   RealtimeFlushResult,
   RealtimeHydrationInput,
   RealtimeHydrationSummary,
@@ -937,21 +938,7 @@ export class RealtimePortfolioRuntime {
   async hydrate(
     input: RealtimeHydrationInput,
   ): Promise<RealtimeHydrationSummary> {
-    if (this.hydrated || this.hydrating) {
-      throw new InvalidPortfolioEngineConfigError(
-        'RealtimePortfolioRuntime.hydrate() can only be called once',
-      );
-    }
-    if (this.hasConsumedRealtimeEvent) {
-      throw new InvalidPortfolioEngineConfigError(
-        'RealtimePortfolioRuntime.hydrate() cannot be called after realtime ingestion has started',
-      );
-    }
-    if (!input || typeof input !== 'object') {
-      throw new InvalidPortfolioEngineConfigError(
-        'RealtimeHydrationInput must be a non-null object',
-      );
-    }
+    this.assertCanHydrate('hydrate', input);
     if (
       input.events !== undefined &&
       typeof input.events?.[Symbol.iterator] !== 'function'
@@ -1001,87 +988,33 @@ export class RealtimePortfolioRuntime {
       const intradayDerivedKeys = new Set<string>();
       const seenInHydration = new Set<string>();
 
-      const collectHistoricalIterable = (
-        iterable: Iterable<RealtimeBarEvent> | undefined,
-      ): void => {
-        if (iterable === undefined) {
-          return;
-        }
-        for (const rawEvent of iterable) {
-          const classified = this.validateAndClassifyEvent(rawEvent);
-          if (classified === null) {
-            this.ignoredCount += 1;
-            continue;
-          }
-          if (seenInHydration.has(classified.idempotencyKey)) {
-            this.duplicateCount += 1;
-            continue;
-          }
-          seenInHydration.add(classified.idempotencyKey);
-          classifiedEvents.push(classified);
-        }
+      const pushClassified = (ev: ClassifiedRealtimeBarEvent): void => {
+        classifiedEvents.push(ev);
       };
-
-      collectHistoricalIterable(input.events);
-      collectHistoricalIterable(input.historicalEvents);
+      this.collectClassifiedEvents(
+        input.events,
+        seenInHydration,
+        pushClassified,
+      );
+      this.collectClassifiedEvents(
+        input.historicalEvents,
+        seenInHydration,
+        pushClassified,
+      );
 
       // 预先校验全部盘中 1m 事件，确保非法输入 fail-fast 不污染 builder
-      const validatedMinuteEvents: ValidatedMinuteBarEvent[] = [];
-      if (input.intradayMinuteEvents !== undefined) {
-        for (const rawMinuteEvent of input.intradayMinuteEvents) {
-          const validated = this.validateMinuteBarEvent(rawMinuteEvent);
-          if (!this.minuteSpecBySecurity.has(validated.securityCode)) {
-            this.ignoredCount += 1;
-            continue;
-          }
-          validatedMinuteEvents.push(validated);
-        }
-      }
-
-      validatedMinuteEvents.sort((a, b) => {
-        if (a.barTimestampMs !== b.barTimestampMs) {
-          return a.barTimestampMs - b.barTimestampMs;
-        }
-        return a.securityCode < b.securityCode
-          ? -1
-          : a.securityCode > b.securityCode
-            ? 1
-            : 0;
-      });
-
-      const seenMinuteKeysInHydration = new Set<string>();
-      for (const minuteEv of validatedMinuteEvents) {
-        if (seenMinuteKeysInHydration.has(minuteEv.idempotencyKey)) {
-          this.duplicateCount += 1;
-          continue;
-        }
-        seenMinuteKeysInHydration.add(minuteEv.idempotencyKey);
-
-        const spec = this.minuteSpecBySecurity.get(minuteEv.securityCode)!;
-        const derivedEvents = this.deriveEventsFromMinuteBar(minuteEv, spec);
-        this.recordProcessedMinuteKey(
-          minuteEv.idempotencyKey,
-          minuteEv.effectiveMs,
-        );
-        this.lastMinuteBarTimestampMsBySecurity.set(
-          minuteEv.securityCode,
-          minuteEv.barTimestampMs,
-        );
-
-        for (const derivedEvent of derivedEvents) {
-          const classified = this.validateAndClassifyEvent(derivedEvent);
-          if (classified === null) {
-            continue;
-          }
-          if (seenInHydration.has(classified.idempotencyKey)) {
-            this.duplicateCount += 1;
-            continue;
-          }
-          seenInHydration.add(classified.idempotencyKey);
+      const validatedMinuteEvents = this.collectAndSortMinuteEvents(
+        input.intradayMinuteEvents,
+      );
+      this.ingestMinuteEventsIntoBuilders(
+        validatedMinuteEvents,
+        seenInHydration,
+        false,
+        (classified) => {
           intradayDerivedKeys.add(classified.idempotencyKey);
           classifiedEvents.push(classified);
-        }
-      }
+        },
+      );
 
       classifiedEvents.sort(comparePanelBarEvents);
 
@@ -1101,179 +1034,15 @@ export class RealtimePortfolioRuntime {
         this.prewarmBoundaryEffectiveMs = activeFrom;
       }
 
-      let prewarmCount = 0;
-      const prewarmedDecisionKeys = new Set<string>();
-      const crossSectionalPrewarmByTick =
-        this.buildCrossSectionalPrewarmStrategiesByTick();
-
-      if (crossSectionalPrewarmByTick.size === 0) {
-        for (const ev of prewarmEvents) {
-          prewarmCount += 1;
-          await this.processPrewarmEvent(ev, prewarmedDecisionKeys);
-        }
-      } else {
-        let prewarmCursor = 0;
-        while (prewarmCursor < prewarmEvents.length) {
-          const head = prewarmEvents[prewarmCursor];
-          const groupEffectiveMs = head.effectiveMs;
-          const groupTickKind = head.isEngineTick ? head.tickKind : undefined;
-          const subscribedStrategies =
-            groupTickKind !== undefined
-              ? crossSectionalPrewarmByTick.get(groupTickKind)
-              : undefined;
-          const groupBars =
-            subscribedStrategies !== undefined
-              ? new Map<SecurityCode, StrategyBar>()
-              : null;
-
-          while (
-            prewarmCursor < prewarmEvents.length &&
-            prewarmEvents[prewarmCursor].effectiveMs === groupEffectiveMs &&
-            (prewarmEvents[prewarmCursor].isEngineTick
-              ? prewarmEvents[prewarmCursor].tickKind
-              : undefined) === groupTickKind
-          ) {
-            const ev = prewarmEvents[prewarmCursor];
-            prewarmCursor += 1;
-            prewarmCount += 1;
-            await this.processPrewarmEvent(ev, prewarmedDecisionKeys);
-            if (
-              groupBars !== null &&
-              ev.status !== REALTIME_BAR_STATUS_DISCARDED
-            ) {
-              groupBars.set(ev.securityCode, ev.bar);
-            }
-          }
-
-          if (
-            subscribedStrategies !== undefined &&
-            groupTickKind !== undefined &&
-            groupBars !== null &&
-            groupBars.size > 0
-          ) {
-            const rawSlice = assemblePanelSlice({
-              effectiveMs: groupEffectiveMs,
-              tickKind: groupTickKind,
-              barsBySecurity: groupBars,
-              windowStore: this.windowStore,
-            });
-            if (
-              rawSlice.blackboard instanceof TickBlackboard &&
-              !rawSlice.blackboard.isFrozen()
-            ) {
-              rawSlice.blackboard.freeze();
-            }
-            const frozenSlice = Object.freeze(rawSlice);
-            for (const cfg of subscribedStrategies) {
-              await cfg.crossSectionalPlugin!.prewarmSlice!(frozenSlice);
-            }
-          }
-        }
-      }
-
-      if (prewarmedDecisionKeys.size > 0) {
-        await this.runSilentPrewarmForDecisionFlowPlugins(
-          prewarmedDecisionKeys,
-        );
-      }
-
-      // 识别因跨标的水合快照微秒级偏移导致的「部分标的已闭合、另一些标的仍在半截桶内」尾槽，
-      // 将其留存在 pendingByEffectiveMs 等待实时补齐，避免过早缺席提交。
-      const { readyActiveEvents, deferredTailEvents } =
-        this.partitionInFlightIntradayTail(activeEvents, intradayDerivedKeys);
-
-      let activeCount = 0;
-      let hydrationSteps = 0;
-      let cursor = 0;
-
-      while (cursor < readyActiveEvents.length) {
-        const cur = readyActiveEvents[cursor];
-        if (!cur.isEngineTick) {
-          const bgEffectiveMs = cur.effectiveMs;
-          while (
-            cursor < readyActiveEvents.length &&
-            readyActiveEvents[cursor].effectiveMs === bgEffectiveMs &&
-            !readyActiveEvents[cursor].isEngineTick
-          ) {
-            const item = readyActiveEvents[cursor];
-            cursor += 1;
-            this.recordProcessedBarKey(item.idempotencyKey, item.effectiveMs);
-            activeCount += 1;
-            this.activeHydrationEventCount += 1;
-            if (item.status !== REALTIME_BAR_STATUS_DISCARDED) {
-              this.windowStore.pushBarByKey(item.lookupKey, item.bar);
-            }
-          }
-          this.committedBucketCount += 1;
-          this.advanceWatermark(bgEffectiveMs, BACKGROUND_TICK_PRIORITY);
-          continue;
-        }
-
-        const tickEffectiveMs = cur.effectiveMs;
-        const tickKind = cur.tickKind!;
-        const tickPriority = cur.tickPriority;
-        const tickBars = new Map<SecurityCode, StrategyBar>();
-
-        while (
-          cursor < readyActiveEvents.length &&
-          readyActiveEvents[cursor].effectiveMs === tickEffectiveMs &&
-          readyActiveEvents[cursor].tickKind === tickKind
-        ) {
-          const item = readyActiveEvents[cursor];
-          cursor += 1;
-          this.recordProcessedBarKey(item.idempotencyKey, item.effectiveMs);
-          activeCount += 1;
-          this.activeHydrationEventCount += 1;
-          if (item.status !== REALTIME_BAR_STATUS_DISCARDED) {
-            this.windowStore.pushBarByKey(item.lookupKey, item.bar);
-            tickBars.set(item.securityCode, item.bar);
-          }
-        }
-
-        if (tickBars.size > 0) {
-          const slice = assemblePanelSlice({
-            effectiveMs: tickEffectiveMs,
-            tickKind,
-            barsBySecurity: tickBars,
-            windowStore: this.windowStore,
-          });
-          await this.engine.step(slice);
-          hydrationSteps += 1;
-          this.stepCount += 1;
-        }
-
-        this.committedBucketCount += 1;
-        this.advanceWatermark(tickEffectiveMs, tickPriority);
-      }
-
-      for (const deferredEv of deferredTailEvents) {
-        this.recordProcessedBarKey(
-          deferredEv.idempotencyKey,
-          deferredEv.effectiveMs,
-        );
-        this.bufferClassifiedEvent(deferredEv);
-      }
-
-      this.hydrated = true;
-      this.pruneCommittedIdempotencyKeys();
-
-      return Object.freeze({
-        prewarmEventCount: prewarmCount,
-        activeEventCount: activeCount,
-        stepCount: hydrationSteps,
-        lastCommittedEffectiveMs: this.lastCommittedEffectiveMs,
-        fillCount: this.engine.getFills().length,
-        ledgerSnapshot: this.getLedgerSnapshot(),
-        activeLockoutCount: this.engine.lockoutRegistry.getActiveLocks().length,
-        hasPendingNextBarBatch: this.engine.hasPendingNextBarBatch(),
-      });
+      const prewarmCount = await this.executePrewarmWindow(prewarmEvents);
+      return await this.replayActiveEvents(
+        activeEvents,
+        intradayDerivedKeys,
+        prewarmCount,
+      );
     } catch (error) {
       if (!this.hydrated) {
-        this.processedMinuteIdempotencyKeys.clear();
-        this.lastMinuteBarTimestampMsBySecurity.clear();
-        for (const spec of this.minuteSpecBySecurity.values()) {
-          spec.builder?.reset();
-        }
+        this.resetHydrationMinuteState();
       }
       throw error;
     } finally {
@@ -1610,6 +1379,13 @@ export class RealtimePortfolioRuntime {
   }
 
   /**
+   * 计算当前组合运行时底层引擎的配置指纹（SHA-256 hex），供 checkpoint 持久化与恢复校验。
+   */
+  computeManifestHash(): string {
+    return this.engine.computeManifestHash();
+  }
+
+  /**
    * 导出实时组合运行时与底层引擎的原子状态检查点（不序列化 `RealtimePeriodBuilder` 半截桶内存态）。
    */
   exportStateCheckpoint(
@@ -1689,6 +1465,362 @@ export class RealtimePortfolioRuntime {
       }
     }
     this.hydrated = true;
+  }
+
+  /**
+   * 基于 Checkpoint 的快速恢复编排（Mist v2.0 Phase 3）：
+   * 1. 纯预热历史滑窗（严禁调用 `engine.step()`）；
+   * 2. 调用 `restoreStateCheckpoint()`（fail-closed 校验 `manifestHash` 并还原账本/券商/锁/水位）；
+   * 3. 喂入当日 Redis `1m` 重建半截桶，仅对严格晚于 `(lastCommittedEffectiveMs, lastCommittedTickPriority)` 的
+   *    历史 Bar、派生桶与可选 `openingAuctionEvents`（Phase 4 缝隙 #2）执行增量步进重放。
+   */
+  async hydrateFromCheckpoint(
+    input: RealtimeCheckpointHydrationInput,
+  ): Promise<RealtimeHydrationSummary> {
+    this.assertCanHydrate('hydrateFromCheckpoint', input);
+    if (!input.checkpoint) {
+      throw new InvalidPortfolioEngineConfigError(
+        'RealtimeCheckpointHydrationInput.checkpoint is required',
+      );
+    }
+
+    const watermarkMs =
+      input.checkpoint.runtime?.lastCommittedEffectiveMs ?? null;
+    const watermarkPriority =
+      input.checkpoint.runtime?.lastCommittedTickPriority ?? null;
+    const isAfterWatermark = (
+      ev: Pick<ClassifiedRealtimeBarEvent, 'effectiveMs' | 'tickPriority'>,
+    ): boolean =>
+      watermarkMs === null ||
+      ev.effectiveMs > watermarkMs ||
+      (ev.effectiveMs === watermarkMs &&
+        (watermarkPriority === null || ev.tickPriority > watermarkPriority));
+
+    this.hydrating = true;
+    try {
+      const seenInHydration = new Set<string>();
+      const prewarmEvents: ClassifiedRealtimeBarEvent[] = [];
+      const activeEvents: ClassifiedRealtimeBarEvent[] = [];
+      const intradayDerivedKeys = new Set<string>();
+      const routePostRestoreEvent = (
+        ev: ClassifiedRealtimeBarEvent,
+        isIntradayDerived: boolean,
+      ): void => {
+        if (isAfterWatermark(ev)) {
+          if (isIntradayDerived) intradayDerivedKeys.add(ev.idempotencyKey);
+          activeEvents.push(ev);
+        } else {
+          this.recordProcessedBarKey(ev.idempotencyKey, ev.effectiveMs);
+          if (ev.status !== REALTIME_BAR_STATUS_DISCARDED) {
+            this.windowStore.pushBarByKey(ev.lookupKey, ev.bar);
+          }
+        }
+      };
+
+      this.collectClassifiedEvents(
+        input.historicalEvents,
+        seenInHydration,
+        (ev) => (isAfterWatermark(ev) ? activeEvents : prewarmEvents).push(ev),
+      );
+      prewarmEvents.sort(comparePanelBarEvents);
+      if (watermarkMs !== null) {
+        this.prewarmBoundaryEffectiveMs = watermarkMs;
+      }
+
+      const prewarmCount = await this.executePrewarmWindow(prewarmEvents);
+      this.restoreStateCheckpoint(input.checkpoint, {
+        ...(input.expectedManifestHash !== undefined
+          ? { expectedManifestHash: input.expectedManifestHash }
+          : {}),
+        ...(input.verifyManifestHash !== undefined
+          ? { verifyManifestHash: input.verifyManifestHash }
+          : {}),
+      });
+
+      const validatedMinuteEvents = this.collectAndSortMinuteEvents(
+        input.intradayMinuteEvents,
+      );
+      this.ingestMinuteEventsIntoBuilders(
+        validatedMinuteEvents,
+        seenInHydration,
+        true,
+        (ev) => routePostRestoreEvent(ev, true),
+      );
+      // Phase 4 预留缝隙 #2：可选集合竞价官方开盘存证事件（默认 []）
+      this.collectClassifiedEvents(
+        input.openingAuctionEvents,
+        seenInHydration,
+        (ev) => routePostRestoreEvent(ev, false),
+      );
+
+      activeEvents.sort(comparePanelBarEvents);
+      return await this.replayActiveEvents(
+        activeEvents,
+        intradayDerivedKeys,
+        prewarmCount,
+      );
+    } catch (error) {
+      this.hydrated = false;
+      this.resetHydrationMinuteState();
+      throw error;
+    } finally {
+      this.hydrating = false;
+    }
+  }
+
+  private assertCanHydrate(
+    methodName: 'hydrate' | 'hydrateFromCheckpoint',
+    input: unknown,
+  ): void {
+    if (this.hydrated || this.hydrating) {
+      throw new InvalidPortfolioEngineConfigError(
+        `RealtimePortfolioRuntime.${methodName}() can only be called once`,
+      );
+    }
+    if (this.hasConsumedRealtimeEvent) {
+      throw new InvalidPortfolioEngineConfigError(
+        `RealtimePortfolioRuntime.${methodName}() cannot be called after realtime ingestion has started`,
+      );
+    }
+    if (!input || typeof input !== 'object') {
+      throw new InvalidPortfolioEngineConfigError(
+        `Realtime${methodName === 'hydrate' ? 'Hydration' : 'CheckpointHydration'}Input must be a non-null object`,
+      );
+    }
+  }
+
+  private collectClassifiedEvents(
+    iterable: Iterable<RealtimeBarEvent> | undefined,
+    seenInHydration: Set<string>,
+    onEvent: (ev: ClassifiedRealtimeBarEvent) => void,
+  ): void {
+    if (iterable === undefined) {
+      return;
+    }
+    for (const rawEvent of iterable) {
+      const classified = this.validateAndClassifyEvent(rawEvent);
+      if (classified === null) {
+        this.ignoredCount += 1;
+        continue;
+      }
+      if (seenInHydration.has(classified.idempotencyKey)) {
+        this.duplicateCount += 1;
+        continue;
+      }
+      seenInHydration.add(classified.idempotencyKey);
+      onEvent(classified);
+    }
+  }
+
+  private collectAndSortMinuteEvents(
+    iterable: Iterable<RealtimeMinuteBarEvent> | undefined,
+  ): ValidatedMinuteBarEvent[] {
+    const out: ValidatedMinuteBarEvent[] = [];
+    if (iterable !== undefined) {
+      for (const raw of iterable) {
+        const v = this.validateMinuteBarEvent(raw);
+        if (this.minuteSpecBySecurity.has(v.securityCode)) out.push(v);
+        else this.ignoredCount += 1;
+      }
+    }
+    return out.sort((a, b) =>
+      a.barTimestampMs !== b.barTimestampMs
+        ? a.barTimestampMs - b.barTimestampMs
+        : a.securityCode < b.securityCode
+          ? -1
+          : a.securityCode > b.securityCode
+            ? 1
+            : 0,
+    );
+  }
+
+  private ingestMinuteEventsIntoBuilders(
+    validatedMinuteEvents: readonly ValidatedMinuteBarEvent[],
+    seenInHydration: Set<string>,
+    advanceOnlyForward: boolean,
+    onDerived: (ev: ClassifiedRealtimeBarEvent) => void,
+  ): void {
+    const seenMinuteKeys = new Set<string>();
+    for (const minuteEv of validatedMinuteEvents) {
+      if (seenMinuteKeys.has(minuteEv.idempotencyKey)) {
+        this.duplicateCount += 1;
+        continue;
+      }
+      seenMinuteKeys.add(minuteEv.idempotencyKey);
+      const spec = this.minuteSpecBySecurity.get(minuteEv.securityCode)!;
+      const derivedEvents = this.deriveEventsFromMinuteBar(minuteEv, spec);
+      this.recordProcessedMinuteKey(
+        minuteEv.idempotencyKey,
+        minuteEv.effectiveMs,
+      );
+      const priorTs = this.lastMinuteBarTimestampMsBySecurity.get(
+        minuteEv.securityCode,
+      );
+      if (
+        !advanceOnlyForward ||
+        priorTs === undefined ||
+        minuteEv.barTimestampMs > priorTs
+      ) {
+        this.lastMinuteBarTimestampMsBySecurity.set(
+          minuteEv.securityCode,
+          minuteEv.barTimestampMs,
+        );
+      }
+      for (const derivedEvent of derivedEvents) {
+        const classified = this.validateAndClassifyEvent(derivedEvent);
+        if (classified === null) continue;
+        if (seenInHydration.has(classified.idempotencyKey)) {
+          this.duplicateCount += 1;
+          continue;
+        }
+        seenInHydration.add(classified.idempotencyKey);
+        onDerived(classified);
+      }
+    }
+  }
+
+  private async executePrewarmWindow(
+    prewarmEvents: readonly ClassifiedRealtimeBarEvent[],
+  ): Promise<number> {
+    let prewarmCount = 0;
+    const prewarmedDecisionKeys = new Set<string>();
+    const crossSectionalByTick =
+      this.buildCrossSectionalPrewarmStrategiesByTick();
+    let i = 0;
+    while (i < prewarmEvents.length) {
+      const head = prewarmEvents[i];
+      const groupMs = head.effectiveMs;
+      const groupTick = head.isEngineTick ? head.tickKind : undefined;
+      const subscribed =
+        groupTick !== undefined
+          ? crossSectionalByTick.get(groupTick)
+          : undefined;
+      const groupBars =
+        subscribed !== undefined ? new Map<SecurityCode, StrategyBar>() : null;
+      while (
+        i < prewarmEvents.length &&
+        prewarmEvents[i].effectiveMs === groupMs &&
+        (prewarmEvents[i].isEngineTick
+          ? prewarmEvents[i].tickKind
+          : undefined) === groupTick
+      ) {
+        const ev = prewarmEvents[i++];
+        prewarmCount += 1;
+        await this.processPrewarmEvent(ev, prewarmedDecisionKeys);
+        if (groupBars !== null && ev.status !== REALTIME_BAR_STATUS_DISCARDED) {
+          groupBars.set(ev.securityCode, ev.bar);
+        }
+      }
+      if (
+        subscribed &&
+        groupTick !== undefined &&
+        groupBars &&
+        groupBars.size > 0
+      ) {
+        const rawSlice = assemblePanelSlice({
+          effectiveMs: groupMs,
+          tickKind: groupTick,
+          barsBySecurity: groupBars,
+          windowStore: this.windowStore,
+        });
+        if (
+          rawSlice.blackboard instanceof TickBlackboard &&
+          !rawSlice.blackboard.isFrozen()
+        ) {
+          rawSlice.blackboard.freeze();
+        }
+        const frozenSlice = Object.freeze(rawSlice);
+        for (const cfg of subscribed) {
+          await cfg.crossSectionalPlugin!.prewarmSlice!(frozenSlice);
+        }
+      }
+    }
+    if (prewarmedDecisionKeys.size > 0) {
+      await this.runSilentPrewarmForDecisionFlowPlugins(prewarmedDecisionKeys);
+    }
+    return prewarmCount;
+  }
+
+  private async replayActiveEvents(
+    activeEvents: readonly ClassifiedRealtimeBarEvent[],
+    intradayDerivedKeys: ReadonlySet<string>,
+    prewarmCount: number,
+  ): Promise<RealtimeHydrationSummary> {
+    const { readyActiveEvents, deferredTailEvents } =
+      this.partitionInFlightIntradayTail(activeEvents, intradayDerivedKeys);
+    let activeCount = 0;
+    let hydrationSteps = 0;
+    let cursor = 0;
+
+    while (cursor < readyActiveEvents.length) {
+      const cur = readyActiveEvents[cursor];
+      const tickEffectiveMs = cur.effectiveMs;
+      const isEngine = cur.isEngineTick;
+      const tickKind = isEngine ? cur.tickKind! : undefined;
+      const tickPriority = isEngine
+        ? cur.tickPriority
+        : BACKGROUND_TICK_PRIORITY;
+      const tickBars = isEngine ? new Map<SecurityCode, StrategyBar>() : null;
+
+      while (
+        cursor < readyActiveEvents.length &&
+        readyActiveEvents[cursor].effectiveMs === tickEffectiveMs &&
+        (isEngine
+          ? readyActiveEvents[cursor].tickKind === tickKind
+          : !readyActiveEvents[cursor].isEngineTick)
+      ) {
+        const item = readyActiveEvents[cursor++];
+        this.recordProcessedBarKey(item.idempotencyKey, item.effectiveMs);
+        activeCount += 1;
+        this.activeHydrationEventCount += 1;
+        if (item.status !== REALTIME_BAR_STATUS_DISCARDED) {
+          this.windowStore.pushBarByKey(item.lookupKey, item.bar);
+          tickBars?.set(item.securityCode, item.bar);
+        }
+      }
+      if (tickBars && tickBars.size > 0) {
+        const slice = assemblePanelSlice({
+          effectiveMs: tickEffectiveMs,
+          tickKind: tickKind!,
+          barsBySecurity: tickBars,
+          windowStore: this.windowStore,
+        });
+        await this.engine.step(slice);
+        hydrationSteps += 1;
+        this.stepCount += 1;
+      }
+      this.committedBucketCount += 1;
+      this.advanceWatermark(tickEffectiveMs, tickPriority);
+    }
+
+    for (const deferredEv of deferredTailEvents) {
+      this.recordProcessedBarKey(
+        deferredEv.idempotencyKey,
+        deferredEv.effectiveMs,
+      );
+      this.bufferClassifiedEvent(deferredEv);
+    }
+    this.hydrated = true;
+    this.pruneCommittedIdempotencyKeys();
+
+    return Object.freeze({
+      prewarmEventCount: prewarmCount,
+      activeEventCount: activeCount,
+      stepCount: hydrationSteps,
+      lastCommittedEffectiveMs: this.lastCommittedEffectiveMs,
+      fillCount: this.engine.getFills().length,
+      ledgerSnapshot: this.getLedgerSnapshot(),
+      activeLockoutCount: this.engine.lockoutRegistry.getActiveLocks().length,
+      hasPendingNextBarBatch: this.engine.hasPendingNextBarBatch(),
+    });
+  }
+
+  private resetHydrationMinuteState(): void {
+    this.processedMinuteIdempotencyKeys.clear();
+    this.lastMinuteBarTimestampMsBySecurity.clear();
+    for (const spec of this.minuteSpecBySecurity.values()) {
+      spec.builder?.reset();
+    }
   }
 
   private resolveExpectedTradableCodesForPeriod(

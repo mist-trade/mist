@@ -629,4 +629,132 @@ describe('2. Startup lossless hydration (MySQL multi-period + Redis 1m + virtual
       'bull:register',
     ]);
   });
+
+  it('Phase 3: resumes from matching checkpoint with 0-li exact match and refuses mismatched manifestHash with cold start fallback', async () => {
+    const config = new ConfigService({
+      REALTIME_STRATEGY_MODE: 'on',
+      REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 100_000,
+      REALTIME_PORTFOLIO_HYDRATION_LOOKBACK_DAYS: 5,
+    });
+    const clock: SignalClock = {
+      now: () => new Date('2026-09-08T09:30:00.000+08:00'),
+    };
+    const savePortfolioCheckpoint = jest.fn().mockResolvedValue(undefined);
+    const makeHost = () =>
+      new RealtimePortfolioHostService(
+        config,
+        new SignalRuntimeMutex(),
+        new HealthStateService(),
+        makeMockSecurityRepo([
+          { id: 101, code: '600000.SH', name: '浦发银行' },
+        ]) as never,
+        undefined,
+        {
+          persist: jest.fn(),
+          persistBatch: jest.fn(),
+          publishGroupedDeliveries: jest.fn(),
+          savePortfolioCheckpoint,
+        },
+        clock,
+      );
+
+    const kRows: K[] = [
+      makeKEntity({
+        id: 1,
+        securityId: 101,
+        source: DataSource.TDX,
+        period: Period.FIVE_MIN,
+        shanghaiIso: '2026-09-07T09:35:00.000+08:00',
+        open: 10.6,
+        close: 10.7,
+      }),
+    ];
+    const snapshot = makeRegistrySnapshot([
+      makeRuleDefinition({
+        definitionId: 91,
+        versionId: 1,
+        universe: [{ id: 101, code: '600000.SH' }],
+        periods: [Period.FIVE_MIN],
+        closeGt: 10.5,
+      }),
+    ]);
+
+    // 1) Seed cold start and capture valid checkpoint JSON
+    const seedHost = makeHost();
+    const seedHydration = new PortfolioHydrationService(
+      config,
+      seedHost,
+      makeMockKRepo(kRows) as never,
+      makeMockVirtualFillRepo([]) as never,
+      { client: { hgetall: jest.fn().mockResolvedValue({}) } } as never,
+      clock,
+    );
+    const coldResult = await seedHydration.hydrateOnStartup(snapshot);
+    expect(coldResult.hydrated).toBe(true);
+    expect(coldResult.hydratedFromCheckpoint).toBe(false);
+    expect(savePortfolioCheckpoint).toHaveBeenCalledTimes(1);
+    const savedCheckpoint = savePortfolioCheckpoint.mock.calls[0][0];
+
+    // 2) Restart brand-new host from matching checkpoint
+    const resumedHost = makeHost();
+    const matchingCheckpointRepo = {
+      findOne: jest.fn().mockResolvedValue({
+        portfolioId: 'default',
+        schemaVersion: savedCheckpoint.schemaVersion,
+        manifestHash: savedCheckpoint.manifestHash,
+        lastCommittedEffectiveMs:
+          savedCheckpoint.lastCommittedEffectiveMs === null
+            ? null
+            : String(savedCheckpoint.lastCommittedEffectiveMs),
+        tradingDay: savedCheckpoint.tradingDay,
+        checkpointJson: savedCheckpoint.checkpointJson,
+        updatedAt: new Date(),
+      }),
+    };
+    const resumedHydration = new PortfolioHydrationService(
+      config,
+      resumedHost,
+      makeMockKRepo(kRows) as never,
+      makeMockVirtualFillRepo([]) as never,
+      { client: { hgetall: jest.fn().mockResolvedValue({}) } } as never,
+      clock,
+      matchingCheckpointRepo as never,
+    );
+    const ckptResult = await resumedHydration.hydrateOnStartup(snapshot);
+    expect(ckptResult.hydrated).toBe(true);
+    expect(ckptResult.hydratedFromCheckpoint).toBe(true);
+    expect(ckptResult.reconciliation?.mismatchCount).toBe(0);
+    expect(
+      resumedHost.getRuntime()!.getLedgerSnapshot().totalPhysicalCashLi,
+    ).toBe(seedHost.getRuntime()!.getLedgerSnapshot().totalPhysicalCashLi);
+
+    // 3) Restart with mismatched manifestHash -> fail-closed fallback to cold start
+    const mismatchHost = makeHost();
+    const mismatchCheckpointRepo = {
+      findOne: jest.fn().mockResolvedValue({
+        portfolioId: 'default',
+        schemaVersion: 1,
+        manifestHash: 'stale-hash-mismatch',
+        lastCommittedEffectiveMs: null,
+        tradingDay: '2026-09-07',
+        checkpointJson: savedCheckpoint.checkpointJson.replace(
+          savedCheckpoint.manifestHash,
+          'stale-hash-mismatch',
+        ),
+        updatedAt: new Date(),
+      }),
+    };
+    const mismatchHydration = new PortfolioHydrationService(
+      config,
+      mismatchHost,
+      makeMockKRepo(kRows) as never,
+      makeMockVirtualFillRepo([]) as never,
+      { client: { hgetall: jest.fn().mockResolvedValue({}) } } as never,
+      clock,
+      mismatchCheckpointRepo as never,
+    );
+    const fallbackResult = await mismatchHydration.hydrateOnStartup(snapshot);
+    expect(fallbackResult.hydrated).toBe(true);
+    expect(fallbackResult.hydratedFromCheckpoint).toBe(false);
+  });
 });

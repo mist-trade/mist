@@ -9,6 +9,7 @@ import type {
   BrokerFillRecord,
   BrokerRejectionRecord,
   DecisionFlowCapturedSignal,
+  EngineStateCheckpointV1,
   EngineTickKind,
   PortfolioExitSignalEvent,
   PortfolioStepResult,
@@ -17,6 +18,7 @@ import type {
   SecurityCode,
 } from '@app/portfolio-engine';
 import type { ShadowStrategyCandidate } from '@app/signal';
+import type { PortfolioCheckpointWriteInput } from '../live-strategy-persistence.service';
 
 export const SIGNAL_PORTFOLIO_DECISION_SINK = Symbol(
   'SIGNAL_PORTFOLIO_DECISION_SINK',
@@ -48,12 +50,20 @@ export interface RealtimePortfolioDecisionOutput
     readonly outcome: 'sealed' | 'discarded';
   };
   readonly ingestStatus: RealtimeIngestStatus;
+  readonly hasStateChange?: boolean;
+  readonly preStepCheckpoint?: EngineStateCheckpointV1 | null;
+  readonly postStepCheckpoint?: EngineStateCheckpointV1 | null;
+  readonly checkpointWriteInput?: PortfolioCheckpointWriteInput | null;
 }
 
 export interface RealtimePortfolioFlushOutput
   extends RealtimePortfolioStepPayload {
   readonly targetEffectiveMs: number;
   readonly flushedBucketCount: number;
+  readonly hasStateChange?: boolean;
+  readonly preStepCheckpoint?: EngineStateCheckpointV1 | null;
+  readonly postStepCheckpoint?: EngineStateCheckpointV1 | null;
+  readonly checkpointWriteInput?: PortfolioCheckpointWriteInput | null;
 }
 
 /**
@@ -73,6 +83,7 @@ export interface RealtimePortfolioTriggerPort {
   onMinuteCandleTrigger(
     input: RealtimePortfolioTriggerInput,
   ): Promise<RealtimePortfolioDecisionOutput | null>;
+  rollbackToCheckpoint?(checkpoint: EngineStateCheckpointV1): void;
 }
 
 export interface PortfolioHydrationStreamSpec {
@@ -127,6 +138,8 @@ export interface PortfolioFillReconciliationReport {
 
 export interface PortfolioHydrationResult {
   readonly hydrated: boolean;
+  readonly hydratedFromCheckpoint?: boolean;
+  readonly manifestHash?: string | null;
   readonly tradingDay: string;
   readonly activeFromTradingDay: string;
   readonly activeFromEffectiveMs: number;

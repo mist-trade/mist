@@ -220,4 +220,122 @@ describe('portfolio-order-preview (G-05 pendingNextBarBatch diagnostic)', () => 
     // Read-only invariant: base ledger snapshot untouched
     expect(ledger.totalPhysicalCashLi).toBe(yuanToLi(200_000));
   });
+
+  it('decrements previewLedger available cash sequentially across distinct rebalancers sharing cash pool and keeps buildPendingBatchDiagnostic pure read-only with override gap prices', () => {
+    const t0 = new Date('2026-12-15T15:01:00.000+08:00');
+    const codeA = '510300.SH';
+    const codeB = '518880.SH';
+    const seenCashByRebalancer: bigint[] = [];
+
+    const makeSpyRebalancer = (label: string) =>
+      new (class {
+        readonly id = label;
+        planSellOrders() {
+          return [];
+        }
+        planBuyOrders(input: {
+          readonly slice: {
+            readonly barsBySecurity: ReadonlyMap<string, StrategyBar>;
+          };
+          readonly finalIntents: readonly TargetIntent[];
+          readonly ledgerAfterSells: PortfolioLedgerSnapshot;
+        }) {
+          seenCashByRebalancer.push(input.ledgerAfterSells.totalPhysicalCashLi);
+          const intent = input.finalIntents[0];
+          const bar = input.slice.barsBySecurity.get(intent.securityCode);
+          const fallbackLastPriceLi =
+            input.ledgerAfterSells.physicalPositions.get(
+              intent.securityCode,
+            )?.lastPriceLi;
+          const priceYuan =
+            bar?.close ??
+            (fallbackLastPriceLi ? Number(fallbackLastPriceLi) / 1000 : 10);
+          const availYuan =
+            Number(input.ledgerAfterSells.totalPhysicalCashLi) / 1000;
+          const shares =
+            Math.floor(Math.min(availYuan, 60_000) / priceYuan / 100) * 100;
+          if (shares <= 0) return [];
+          return [
+            {
+              strategyId: intent.strategyId,
+              securityCode: intent.securityCode,
+              side: 'BUY' as const,
+              orderType: 'MARKET' as const,
+              sizing: { kind: 'EXACT_SHARES' as const, shares },
+            },
+          ];
+        }
+      })();
+
+    const rebA = makeSpyRebalancer('reb-a');
+    const rebB = makeSpyRebalancer('reb-b');
+
+    const ledger: PortfolioLedgerSnapshot = {
+      effectiveTime: t0,
+      totalPhysicalCashLi: yuanToLi(100_000),
+      availableCashByStrategyLi: new Map([
+        [SHARED_CASH_POOL_KEY, yuanToLi(100_000)],
+      ]),
+      logicalPositions: new Map(),
+      physicalPositions: new Map([
+        [
+          codeB,
+          {
+            securityCode: codeB,
+            totalShares: 0,
+            sellableShares: 0,
+            frozenT1Shares: 0,
+            avgCostLi: yuanToLi(5),
+            actualAvgCostLi: yuanToLi(5),
+            accumulatedBuyFeesLi: 0n,
+            realizedPnlLi: 0n,
+            lastPriceLi: yuanToLi(5),
+          },
+        ],
+      ]),
+    };
+
+    const batch: PendingNextBarBatchSnapshot = {
+      signalTime: t0,
+      sellOrders: [],
+      presizedCashBufferBuys: [],
+      finalIntents: [
+        {
+          strategyId: 'strat-a',
+          securityCode: codeA,
+          effectiveTime: t0,
+          source: 'ALPHA',
+          mode: 'WEIGHT',
+          targetWeight: 0.6,
+        },
+        {
+          strategyId: 'strat-b',
+          securityCode: codeB,
+          effectiveTime: t0,
+          source: 'ALPHA',
+          mode: 'WEIGHT',
+          targetWeight: 0.6,
+        },
+      ],
+    };
+
+    // codeA uses simulated 09:22 gap override price (4.0), codeB omitted -> falls back to ledger.physicalPositions lastPriceLi (5.0)
+    const diag = buildPendingBatchDiagnostic({
+      batch,
+      ledger,
+      latestBars: new Map([[codeA, makeBar(codeA, 4)]]),
+      lotSizeBySecurity: new Map(),
+      getRebalancer: (strategyId) =>
+        (strategyId === 'strat-a' ? rebA : rebB) as never,
+    });
+
+    expect(seenCashByRebalancer).toEqual([yuanToLi(100_000), yuanToLi(40_000)]);
+    expect(diag.intentPreviews[0].estimatedShares).toBe(15_000);
+    expect(diag.intentPreviews[0].estimatedAmountYuan).toBe(60_000);
+    expect(diag.intentPreviews[1].referencePriceYuan).toBe(5);
+    expect(diag.intentPreviews[1].estimatedShares).toBe(8_000);
+    expect(diag.intentPreviews[1].estimatedAmountYuan).toBe(40_000);
+    // Pure read-only: ledger cash untouched
+    expect(ledger.totalPhysicalCashLi).toBe(yuanToLi(100_000));
+  });
 });

@@ -4203,4 +4203,82 @@ describe('RealtimePortfolioRuntime', () => {
       1,
     );
   });
+
+  it('Phase 4 seam #1 & #2: preserves MARKET_OPEN_0930 priority=1 and restores checkpoint with monotonic (effectiveMs, tickPriority) filtering and optional openingAuctionEvents', async () => {
+    const { BACKGROUND_TICK_PRIORITY, TICK_KIND_PRIORITY } = await import(
+      '../engine/panel-slice.constants'
+    );
+    expect(BACKGROUND_TICK_PRIORITY).toBe(0);
+    expect(TICK_KIND_PRIORITY.MARKET_OPEN_0930).toBe(1);
+    expect(TICK_KIND_PRIORITY.BAR_CLOSE_5M).toBe(2);
+
+    const code = '510300.SH';
+    const d1Bar = makeDailyBar(code, '2026-09-01', 4.0, 4.1);
+    const d2Bar = makeDailyBar(code, '2026-09-02', 4.1, 4.2);
+
+    const makeRuntime = () =>
+      new RealtimePortfolioRuntime({
+        tradableSecurityCodes: [code],
+        decisionPeriods: [1440],
+        executionMode: 'next_bar_open',
+        strategies: [
+          {
+            strategyId: 's1',
+            schedule: {
+              strategyId: 's1',
+              decisionTicks: ['MARKET_CLOSE_1500'],
+              exitTicks: ['MARKET_CLOSE_1500'],
+            },
+            universeCodes: [code],
+            timeSeriesPlugins: [],
+            optimizer: new PassThroughEventOptimizer(),
+          },
+        ],
+        ledgerOptions: {
+          cashPoolMode: 'SHARED_POOL',
+          initialCashLi: 100_000_000n,
+          strategyIds: ['s1'],
+        },
+        brokerOptions: { executionMode: 'next_bar_open', feeEnabled: false },
+      });
+
+    const continuous = makeRuntime();
+    await continuous.hydrate({
+      historicalEvents: [toEvent(d1Bar)],
+      activeFromEffectiveMs: toEvent(d1Bar).effectiveMs,
+    });
+    const ckpt = continuous.exportStateCheckpoint();
+    const expectedHash = continuous.computeManifestHash();
+    expect(ckpt.manifestHash).toBe(expectedHash);
+    expect(ckpt.runtime?.lastCommittedEffectiveMs).toBe(
+      toEvent(d1Bar).effectiveMs,
+    );
+    expect(ckpt.runtime?.lastCommittedTickPriority).toBe(
+      TICK_KIND_PRIORITY.MARKET_CLOSE_1500,
+    );
+
+    const resumed = makeRuntime();
+    const summary = await resumed.hydrateFromCheckpoint({
+      checkpoint: ckpt,
+      historicalEvents: [toEvent(d1Bar), toEvent(d2Bar)],
+      // openingAuctionEvents intentionally omitted (defaults to [])
+    });
+    expect(summary.prewarmEventCount).toBe(1);
+    expect(summary.activeEventCount).toBe(1);
+    expect(summary.stepCount).toBe(1);
+    expect(resumed.getRuntimeStats().lastCommittedEffectiveMs).toBe(
+      toEvent(d2Bar).effectiveMs,
+    );
+    expect(resumed.getRuntimeStats().lastCommittedTickPriority).toBe(
+      TICK_KIND_PRIORITY.MARKET_CLOSE_1500,
+    );
+
+    // Confirm Phase 4 seam: MARKET_OPEN_0930 at 09:25:00 precedes 09:31 1m and 09:35 5m strictly
+    const open0925Ms = Date.parse('2026-09-03T09:25:00.000+08:00');
+    const bar0935Ms = Date.parse('2026-09-03T09:35:00.000+08:00');
+    expect(open0925Ms).toBeLessThan(bar0935Ms);
+    expect(TICK_KIND_PRIORITY.MARKET_OPEN_0930).toBeLessThan(
+      TICK_KIND_PRIORITY.BAR_CLOSE_5M,
+    );
+  });
 });

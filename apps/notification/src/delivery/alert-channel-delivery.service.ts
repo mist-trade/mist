@@ -15,6 +15,7 @@ import { PERIOD_MINUTES } from '@app/constants';
 import { toErrorMessage } from '@app/utils';
 import {
   decodePortfolioAlertPayloadV1,
+  isInternalNettingFillPayload,
   isOvernightAuctionSettlementFillPayload,
   PORTFOLIO_ALERT_CONTEXT_KEY,
   type AlertDeliveryChannel,
@@ -512,7 +513,9 @@ export class AlertChannelDeliveryService {
     if (channel === NotificationChannel.BARK) {
       const barkEligibleItems = portfolioDecoded
         .filter(
-          ({ payload }) => !isOvernightAuctionSettlementFillPayload(payload),
+          ({ payload }) =>
+            !isOvernightAuctionSettlementFillPayload(payload) &&
+            !isInternalNettingFillPayload(payload),
         )
         .map(({ item, payload }) => ({
           payload,

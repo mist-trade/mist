@@ -2,7 +2,7 @@ import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { resolveRealtimeStrategyMode, signalEnvSchema } from '@app/config';
 import {
-  buildPortfolioAlertDedupeKeyV1,
+  buildPortfolioAlertDedupeKeyV2,
   CANDLE_FINALIZED_JOB_NAME,
   closedCandleKey,
   decodePortfolioAlertPayloadV1,
@@ -1152,12 +1152,13 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService', () => {
       ]);
 
       const expectedKeys = decodedPayloads.map((p) =>
-        buildPortfolioAlertDedupeKeyV1({
+        buildPortfolioAlertDedupeKeyV2({
           definitionId: 77,
           versionId: 3,
           securityId: 101,
           period: p!.period,
           tickKind: p!.tickKind,
+          strategyId: p!.strategyId,
           eventCategory: p!.eventCategory,
           side: p!.fill?.side ?? p!.intent?.side ?? 'SELL',
           effectiveMs: Date.parse(p!.effectiveTime),
@@ -1290,6 +1291,483 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService', () => {
       expect(persistence.persistBatch).not.toHaveBeenCalled();
       expect(persistence.publishGroupedDeliveries).not.toHaveBeenCalled();
       expect(decisionSink.onDecision).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Phase 3: INTERNAL_NETTING mapping, rollback, hot-reload guard & multi-definition manifest', () => {
+    it('maps InternalNettingReceipt to dual zero-fee SELL_FILL/BUY_FILL candidates with portfolio-v2 dedupe keys', async () => {
+      const { mapStepsToCandidates } = await import('./portfolio-alert-mapper');
+      const { SecurityIdentityMap } = await import('@app/market-data');
+      const identityMap = new SecurityIdentityMap();
+      identityMap.register(101, '510300.SH');
+
+      const effectiveTime = new Date('2026-12-16T07:01:00.000Z');
+      const metaBase = {
+        definitionId: 7,
+        versionId: 2,
+        period: 1440,
+        universeCodes: ['510300.SH'],
+        sources: ['qmt' as const],
+        realtimeSources: ['qmt' as const],
+        ruleSnapshot: {},
+      };
+      const strategyMetaById = new Map([
+        ['seller-strat', { ...metaBase, strategyId: 'seller-strat' }],
+        ['buyer-strat', { ...metaBase, strategyId: 'buyer-strat' }],
+      ]);
+
+      const step = {
+        effectiveTime,
+        tradingDay: '2026-12-16',
+        tickKind: 'MARKET_CLOSE_1500' as const,
+        fills: [],
+        nettingFills: [
+          {
+            securityCode: '510300.SH',
+            sellerStrategyId: 'seller-strat',
+            buyerStrategyId: 'buyer-strat',
+            shares: 1000,
+            referencePriceLi: 4000n,
+            notionalLi: 4_000_000n,
+            externalFeesLi: 0n,
+            effectiveTime,
+          },
+        ],
+        finalIntents: [],
+        sellOrders: [],
+        buyOrders: [],
+        rejections: [],
+        deferredSells: [],
+        ledgerSnapshot: {
+          effectiveTime,
+          totalPhysicalCashLi: 100_000_000n,
+          availableCashByStrategyLi: new Map(),
+          logicalPositions: new Map(),
+          physicalPositions: new Map(),
+        },
+        navPoint: { totalEquityLi: 100_000_000n },
+      };
+
+      const mapped = mapStepsToCandidates({
+        steps: [step as never],
+        captured: {
+          alphaSignals: [],
+          exitSignals: [],
+          barCloseByKey: new Map(),
+          sellPlans: [],
+          directPlannedBuyKeys: new Set(),
+        },
+        triggerSource: 'qmt',
+        context: {
+          mode: 'on',
+          executionMode: 'next_bar_open',
+          lotSizeBySecurity: new Map(),
+          identityMap,
+          strategyMetaById,
+          lockoutRegistry: null,
+          priorDeferredSellKeys: new Set(),
+        },
+      });
+
+      expect(mapped.candidates).toHaveLength(2);
+      const [sellCand, buyCand] = mapped.candidates;
+      expect(sellCand.dedupeKey).toMatch(
+        /^portfolio-v2:7:2:101:1440:MARKET_CLOSE_1500:seller-strat:SELL_FILL:SELL:/,
+      );
+      expect(buyCand.dedupeKey).toMatch(
+        /^portfolio-v2:7:2:101:1440:MARKET_CLOSE_1500:buyer-strat:BUY_FILL:BUY:/,
+      );
+      const sellAlert = decodePortfolioAlertPayloadV1(
+        sellCand.contextSnapshot?.portfolioAlert,
+      );
+      const buyAlert = decodePortfolioAlertPayloadV1(
+        buyCand.contextSnapshot?.portfolioAlert,
+      );
+      expect(sellAlert?.fill?.feesLi).toBe('0');
+      expect(buyAlert?.fill?.feesLi).toBe('0');
+      expect(sellAlert?.fill?.settlementSource).toBe('internal_netting');
+      expect(buyAlert?.fill?.settlementSource).toBe('internal_netting');
+      expect(
+        BigInt(sellAlert!.fill!.netAmountLi) +
+          BigInt(buyAlert!.fill!.netAmountLi),
+      ).toBe(0n);
+    });
+
+    it('rolls back runtime memory and pluginStates when persistBatch throws', async () => {
+      const config = new ConfigService({
+        REALTIME_STRATEGY_MODE: 'on',
+        REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 100_000,
+      });
+      const host = new RealtimePortfolioHostService(
+        config,
+        new SignalRuntimeMutex(),
+        new HealthStateService(),
+        makeMockSecurityRepo([
+          { id: 101, code: '600000.SH', name: '浦发银行' },
+        ]) as never,
+      );
+      await host.assembleFromRegistry(
+        makeRegistrySnapshot([
+          makeRuleDefinition({
+            definitionId: 12,
+            versionId: 1,
+            universe: [{ id: 101, code: '600000.SH' }],
+            periods: [Period.DAY],
+            closeGt: 10,
+          }),
+        ]),
+      );
+
+      const preCkpt = host.exportRuntimeCheckpoint()!;
+      expect(preCkpt).not.toBeNull();
+
+      const persistBatch = jest
+        .fn()
+        .mockRejectedValue(new Error('mysql transaction failed'));
+      const rollbackSpy = jest.spyOn(host, 'rollbackToCheckpoint');
+
+      const processor = new CandleFinalizedJobProcessor(
+        {
+          resolveRealtimeObservation: jest.fn().mockResolvedValue({
+            outcome: 'sealed',
+            bar: {
+              securityId: 101,
+              securityCode: '600000.SH',
+              source: 'tdx',
+              period: 1,
+              timestamp: new Date('2026-09-08T09:30:00.000+08:00'),
+              open: 11,
+              high: 11,
+              low: 11,
+              close: 11,
+              volume: '100',
+              amount: '1100',
+              type: 'complete',
+            },
+          }),
+        },
+        {
+          mode: 'on',
+          onMinuteCandleTrigger: jest.fn().mockResolvedValue({
+            mode: 'on',
+            trigger: {
+              securityId: 101,
+              securityCode: '600000.SH',
+              source: 'tdx',
+              barTimestampMs: Date.parse('2026-09-08T09:30:00.000+08:00'),
+              effectiveMs: Date.parse('2026-09-08T09:31:00.000+08:00'),
+              outcome: 'sealed',
+            },
+            ingestStatus: 'committed',
+            steps: [],
+            alphaSignals: [],
+            exitSignals: [],
+            fills: [],
+            rejections: [],
+            candidates: [
+              {
+                definitionId: 12,
+                versionId: 1,
+                securityId: 101,
+                source: 'tdx',
+                period: 1440,
+                signalKind: 'entry',
+                signalTime: new Date('2026-09-08T00:00:00.000+08:00'),
+                triggerPrice: 11,
+                pivotTime: null,
+                pivotPrice: null,
+                signalType: 'BUY_INTENT',
+                barType: 'complete',
+                decisionTrace: {},
+                contextSnapshot: {},
+                ruleSnapshot: {},
+              },
+              {
+                definitionId: 12,
+                versionId: 1,
+                securityId: 101,
+                source: 'tdx',
+                period: 1440,
+                signalKind: 'entry',
+                signalTime: new Date('2026-09-08T00:00:00.000+08:00'),
+                triggerPrice: 11,
+                pivotTime: null,
+                pivotPrice: null,
+                signalType: 'BUY_FILL',
+                barType: 'complete',
+                decisionTrace: {},
+                contextSnapshot: {},
+                ruleSnapshot: {},
+              },
+            ],
+            hasStateChange: true,
+            preStepCheckpoint: preCkpt,
+            postStepCheckpoint: preCkpt,
+            checkpointWriteInput: host.buildCheckpointWriteInput(
+              preCkpt,
+              '2026-09-08',
+            ),
+          }),
+          rollbackToCheckpoint: (ckpt) => host.rollbackToCheckpoint(ckpt),
+        },
+        () => new Date('2026-09-08T09:31:00.000+08:00'),
+        10_000,
+        'on',
+        {
+          persist: jest.fn(),
+          persistBatch,
+          publishGroupedDeliveries: jest.fn(),
+        },
+      );
+
+      await expect(
+        processor.process(CANDLE_FINALIZED_JOB_NAME, {
+          contractVersion: 1,
+          securityId: 101,
+          source: 'tdx',
+          period: '1m',
+          triggerTime: '2026-09-08T09:30:00.000+08:00',
+          outcome: 'sealed',
+          triggerPrice: 11,
+        }),
+      ).rejects.toThrow('mysql transaction failed');
+
+      expect(persistBatch).toHaveBeenCalledWith(
+        expect.any(Array),
+        expect.objectContaining({
+          checkpoint: expect.objectContaining({
+            portfolioId: 'default',
+            manifestHash: preCkpt.manifestHash,
+          }),
+        }),
+      );
+      expect(rollbackSpy).toHaveBeenCalledWith(preCkpt);
+    });
+
+    it('fails closed in onRegistryUpdated under runtimeMutex when active manifest changes while running', async () => {
+      const config = new ConfigService({
+        REALTIME_STRATEGY_MODE: 'shadow',
+        REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 100_000,
+      });
+      const mutex = new SignalRuntimeMutex();
+      const health = new HealthStateService();
+      const host = new RealtimePortfolioHostService(
+        config,
+        mutex,
+        health,
+        makeMockSecurityRepo([
+          { id: 101, code: '600000.SH', name: '浦发银行' },
+        ]) as never,
+      );
+
+      const initialSnapshot = makeRegistrySnapshot([
+        makeRuleDefinition({
+          definitionId: 10,
+          versionId: 1,
+          universe: [{ id: 101, code: '600000.SH' }],
+          periods: [Period.DAY],
+          closeGt: 10,
+        }),
+      ]);
+      const originalRuntime = await host.assembleFromRegistry(initialSnapshot);
+      expect(originalRuntime).not.toBeNull();
+
+      const changedSnapshot = makeRegistrySnapshot([
+        makeRuleDefinition({
+          definitionId: 10,
+          versionId: 2,
+          universe: [{ id: 101, code: '600000.SH' }],
+          periods: [Period.DAY],
+          closeGt: 10,
+        }),
+      ]);
+      host.onRegistryUpdated(changedSnapshot);
+      await mutex.run(async () => {});
+
+      expect(host.getRuntime()).toBe(originalRuntime);
+      expect(health.snapshot().portfolio?.lastFailureCode).toBe(
+        'PORTFOLIO_REGISTRY_CHANGED_REQUIRES_RESTART',
+      );
+    });
+
+    it('assembles multi-definition PortfolioManifest sharing one ledger with INTERNAL_NETTING passthrough', async () => {
+      const loaderSpy = jest
+        .spyOn(ExternalFactorPluginLoader, 'createPortfolioAssembly')
+        .mockImplementation(
+          (input) =>
+            ({
+              engineOptions: {
+                strategies: [
+                  {
+                    strategyId: `asm-${input.assemblyId}`,
+                    schedule: {
+                      strategyId: `asm-${input.assemblyId}`,
+                      decisionTicks: ['MARKET_CLOSE_1500'],
+                      exitTicks: ['MARKET_CLOSE_1500'],
+                    },
+                    universeCodes: ['510300.SH'],
+                    timeSeriesPlugins: [],
+                    optimizer: {
+                      id: 'noop-opt',
+                      optimize: () => [],
+                    },
+                  },
+                ],
+              },
+              tradableWindowBudgets: { 1440: 60 },
+            }) as never,
+        );
+
+      try {
+        const config = new ConfigService({
+          REALTIME_STRATEGY_MODE: 'shadow',
+          REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 200_000,
+        });
+        const host = new RealtimePortfolioHostService(
+          config,
+          new SignalRuntimeMutex(),
+          new HealthStateService(),
+          makeMockSecurityRepo([
+            { id: 101, code: '510300.SH', name: '沪深300ETF' },
+          ]) as never,
+        );
+        const defA = makeRuleDefinition({
+          definitionId: 201,
+          versionId: 1,
+          universe: [{ id: 101, code: '510300.SH' }],
+          periods: [Period.DAY],
+          closeGt: 1,
+        });
+        const defB = makeRuleDefinition({
+          definitionId: 202,
+          versionId: 1,
+          universe: [{ id: 101, code: '510300.SH' }],
+          periods: [Period.DAY],
+          closeGt: 1,
+        });
+        const manifestSnapshot = makeRegistrySnapshot([
+          {
+            ...defA,
+            executionPlan: {
+              ...defA.executionPlan,
+              portfolioAssembly: {
+                assemblyId: 'alpha-a',
+                options: { nettingMode: 'INTERNAL_NETTING' },
+              },
+            },
+          },
+          {
+            ...defB,
+            executionPlan: {
+              ...defB.executionPlan,
+              portfolioAssembly: {
+                assemblyId: 'alpha-b',
+              },
+            },
+          },
+        ]);
+
+        const runtime = await host.assembleFromRegistry(manifestSnapshot);
+        expect(runtime).not.toBeNull();
+        expect(runtime!.computeManifestHash()).toHaveLength(64);
+        expect(loaderSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        loaderSpy.mockRestore();
+      }
+    });
+
+    it('does not roll back runtime state in flushUpTo when DB commit succeeds but publishGroupedDeliveries throws', async () => {
+      const config = new ConfigService({
+        REALTIME_STRATEGY_MODE: 'on',
+        REALTIME_PORTFOLIO_SEED_CAPITAL_YUAN: 100_000,
+        REALTIME_PORTFOLIO_FLUSH_GRACE_MS: 0,
+      });
+      const persist = jest.fn(async (candidate: unknown) => ({
+        outcome: 'created' as const,
+        alertEventId: 901,
+        candidate,
+      }));
+      const persistBatch = jest.fn(async (candidates: readonly unknown[]) =>
+        candidates.map((candidate, idx) => ({
+          outcome: 'created' as const,
+          alertEventId: 901 + idx,
+          candidate,
+        })),
+      );
+      const publishGroupedDeliveries = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('delivery queue down'));
+      const host = new RealtimePortfolioHostService(
+        config,
+        new SignalRuntimeMutex(),
+        new HealthStateService(),
+        makeMockSecurityRepo([
+          { id: 101, code: '600000.SH', name: '浦发银行' },
+          { id: 102, code: '000001.SZ', name: '平安银行' },
+        ]) as never,
+        undefined,
+        {
+          persist,
+          persistBatch,
+          publishGroupedDeliveries,
+        } as never,
+      );
+      await host.assembleFromRegistry(
+        makeRegistrySnapshot([
+          makeRuleDefinition({
+            definitionId: 301,
+            versionId: 1,
+            universe: [
+              { id: 101, code: '600000.SH' },
+              { id: 102, code: '000001.SZ' },
+            ],
+            periods: [Period.FIVE_MIN],
+            closeGt: 10,
+          }),
+        ]),
+      );
+
+      const preFlushWatermark = host.getStats()!.lastCommittedEffectiveMs;
+      // 仅喂入一只标的 5m 收盘序列，制造跨标的未齐套 pending 槽
+      for (const hhmm of ['09:30', '09:31', '09:32', '09:33', '09:34']) {
+        const bar = makeMinuteBarWithSecurityId({
+          securityId: 101,
+          securityCode: '600000.SH',
+          shanghaiIso: `2026-09-08T${hhmm}:00.000+08:00`,
+          open: 11.5,
+          close: 12.0,
+        });
+        await host.onMinuteCandleTrigger({
+          trigger: {
+            securityId: 101,
+            source: 'tdx',
+            period: 1,
+            timestamp: bar.timestamp,
+            outcome: 'sealed',
+          },
+          sealedBar: bar,
+        });
+      }
+      expect(host.getStats()!.pendingBucketCount).toBe(1);
+
+      const rollbackSpy = jest.spyOn(host, 'rollbackToCheckpoint');
+      const targetEffectiveMs = new Date(
+        '2026-09-08T09:35:00.000+08:00',
+      ).getTime();
+
+      await expect(host.flushUpTo(targetEffectiveMs)).rejects.toThrow(
+        'delivery queue down',
+      );
+
+      expect(
+        persist.mock.calls.length + persistBatch.mock.calls.length,
+      ).toBeGreaterThan(0);
+      expect(publishGroupedDeliveries).toHaveBeenCalledTimes(1);
+      expect(rollbackSpy).not.toHaveBeenCalled();
+      expect(host.getStats()!.lastCommittedEffectiveMs).toBe(targetEffectiveMs);
+      expect(host.getStats()!.lastCommittedEffectiveMs).not.toBe(
+        preFlushWatermark,
+      );
     });
   });
 });

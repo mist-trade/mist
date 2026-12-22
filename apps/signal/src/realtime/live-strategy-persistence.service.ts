@@ -32,6 +32,19 @@ import {
 
 export type LiveStrategyPersistenceOutcome = 'created' | 'duplicate_skipped';
 
+export interface PortfolioCheckpointWriteInput {
+  readonly portfolioId: string;
+  readonly schemaVersion: number;
+  readonly manifestHash: string;
+  readonly lastCommittedEffectiveMs: number | null;
+  readonly tradingDay: string | null;
+  readonly checkpointJson: string;
+}
+
+export interface LiveStrategyPersistenceOptions {
+  readonly checkpoint?: PortfolioCheckpointWriteInput;
+}
+
 export interface LiveStrategyPersistenceResult {
   readonly outcome: LiveStrategyPersistenceOutcome;
   /** AlertEvent id when a new row was created; null on duplicate_skipped. */
@@ -42,6 +55,16 @@ export interface LiveStrategyPersistenceResult {
 
 const ALERT_DEDUPE_CONSTRAINT = 'uq_strategy_alert_events_dedupe_key';
 const INNODB_LOCK_WAIT_TIMEOUT_SQL = 'SET SESSION innodb_lock_wait_timeout = 3';
+const UPSERT_PORTFOLIO_CHECKPOINT_SQL = `INSERT INTO \`portfolio_state_checkpoints\`
+  (\`portfolio_id\`, \`schema_version\`, \`manifest_hash\`, \`last_committed_effective_ms\`, \`trading_day\`, \`checkpoint_json\`, \`updated_at\`)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON DUPLICATE KEY UPDATE
+  \`schema_version\` = VALUES(\`schema_version\`),
+  \`manifest_hash\` = VALUES(\`manifest_hash\`),
+  \`last_committed_effective_ms\` = VALUES(\`last_committed_effective_ms\`),
+  \`trading_day\` = VALUES(\`trading_day\`),
+  \`checkpoint_json\` = VALUES(\`checkpoint_json\`),
+  \`updated_at\` = VALUES(\`updated_at\`)`;
 const SAVEPOINT_PREFIX = 'sp_candidate_';
 const OUTCOME_CREATED = 'created';
 const OUTCOME_DUPLICATE_SKIPPED = 'duplicate_skipped';
@@ -59,12 +82,16 @@ export class LiveStrategyPersistenceService {
 
   async persist(
     candidate: ShadowStrategyCandidate,
+    options?: LiveStrategyPersistenceOptions,
   ): Promise<LiveStrategyPersistenceResult> {
     let alertEventId: number | null = null;
     try {
       await this.dataSource.transaction(async (manager) => {
         await manager.query(INNODB_LOCK_WAIT_TIMEOUT_SQL);
         alertEventId = await this.insertSignalAndAlert(manager, candidate);
+        if (options?.checkpoint) {
+          await this.upsertPortfolioCheckpoint(manager, options.checkpoint);
+        }
       });
       return {
         outcome: OUTCOME_CREATED,
@@ -91,10 +118,16 @@ export class LiveStrategyPersistenceService {
    */
   async persistBatch(
     candidates: readonly ShadowStrategyCandidate[],
+    options?: LiveStrategyPersistenceOptions,
   ): Promise<LiveStrategyPersistenceResult[]> {
-    if (candidates.length === 0) return [];
+    if (candidates.length === 0) {
+      if (options?.checkpoint) {
+        await this.savePortfolioCheckpoint(options.checkpoint);
+      }
+      return [];
+    }
     if (candidates.length === 1) {
-      return [await this.persist(candidates[0])];
+      return [await this.persist(candidates[0], options)];
     }
 
     return await this.dataSource.transaction(async (manager) => {
@@ -129,8 +162,38 @@ export class LiveStrategyPersistenceService {
           throw error;
         }
       }
+      if (options?.checkpoint) {
+        await this.upsertPortfolioCheckpoint(manager, options.checkpoint);
+      }
       return results;
     });
+  }
+
+  /**
+   * 独立原子落盘组合引擎状态检查点（用于无交割单/候选落库但内存状态发生变更的步进）。
+   */
+  async savePortfolioCheckpoint(
+    checkpoint: PortfolioCheckpointWriteInput,
+  ): Promise<void> {
+    await this.dataSource.transaction(async (manager) => {
+      await manager.query(INNODB_LOCK_WAIT_TIMEOUT_SQL);
+      await this.upsertPortfolioCheckpoint(manager, checkpoint);
+    });
+  }
+
+  private async upsertPortfolioCheckpoint(
+    manager: EntityManager,
+    checkpoint: PortfolioCheckpointWriteInput,
+  ): Promise<void> {
+    await manager.query(UPSERT_PORTFOLIO_CHECKPOINT_SQL, [
+      checkpoint.portfolioId,
+      checkpoint.schemaVersion,
+      checkpoint.manifestHash,
+      checkpoint.lastCommittedEffectiveMs,
+      checkpoint.tradingDay,
+      checkpoint.checkpointJson,
+      new Date(),
+    ]);
   }
 
   private async insertSignalAndAlert(

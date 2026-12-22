@@ -17,6 +17,7 @@ import {
   StrategySignal,
   StrategyVersion,
   VirtualFillEventEntity,
+  PortfolioStateCheckpointEntity,
 } from './entities';
 
 /**
@@ -48,6 +49,7 @@ export const MIST_ENTITIES = [
   StrategyAlertEvent,
   StrategyAlertDelivery,
   VirtualFillEventEntity,
+  PortfolioStateCheckpointEntity,
   MarketMacroIndicator,
   CollectorSyncEvent,
   EtfMetadata,

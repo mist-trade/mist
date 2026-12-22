@@ -7,6 +7,7 @@ import {
   PORTFOLIO_ALERT_CONTRACT_VERSION,
   PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
   PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_EXIT,
+  PORTFOLIO_ALERT_SETTLEMENT_INTERNAL_NETTING,
   PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
   type AlertDeliveryChannel,
   type PortfolioAlertPayloadV1,
@@ -1227,6 +1228,103 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
       expect(finalSnap.circuitOpen[NotificationChannel.BARK]).toBe(1);
       expect(finalSnap.successRate[NotificationChannel.FEISHU]).toBe(0.5);
       expect(finalSnap.failureRate[NotificationChannel.FEISHU]).toBe(0.5);
+    });
+
+    it('Phase 3: suppresses Bark HTTP push on internal_netting fills while keeping Feishu audit receipt', async () => {
+      const barkAdapter: ChannelAdapter = {
+        channel: NotificationChannel.BARK,
+        send: jest.fn().mockResolvedValue({
+          status: 'sent',
+          providerMessageId: 'bark-ok',
+        }),
+      };
+      const feishuAdapter: ChannelAdapter = {
+        channel: NotificationChannel.FEISHU,
+        send: jest.fn().mockResolvedValue({
+          status: 'sent',
+          providerMessageId: 'feishu-netting-ok',
+        }),
+      };
+      const svc = new AlertChannelDeliveryService(
+        alertEvents as never,
+        signals as never,
+        securities as never,
+        deliveries as never,
+        strategyDefinitions as never,
+        [barkAdapter, feishuAdapter],
+        counters,
+      );
+
+      const nettingPayload: PortfolioAlertPayloadV1 = {
+        contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+        eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+        securityCode: '510300.SH',
+        period: 1440,
+        tickKind: 'MARKET_CLOSE_1500',
+        effectiveTime: '2026-12-16T07:01:00.000Z',
+        tradingDay: '2026-12-16',
+        strategyId: 'buyer-strat',
+        fill: {
+          side: 'BUY',
+          quantity: 1000,
+          priceLi: '4000',
+          grossAmountLi: '4000000',
+          feesLi: '0',
+          netAmountLi: '-4000000',
+          fillTime: '2026-12-16T07:01:00.000Z',
+          executionMode: PORTFOLIO_ALERT_EXECUTION_MODE_NEXT_BAR_OPEN,
+          settlementSource: PORTFOLIO_ALERT_SETTLEMENT_INTERNAL_NETTING,
+        },
+      };
+      const nettingSignal = makeSignal({ id: 901 }, nettingPayload);
+      deliveries.find.mockImplementation(
+        (opts: { where?: { channel?: NotificationChannel } }) => {
+          if (opts?.where?.channel === NotificationChannel.BARK) {
+            return Promise.resolve([
+              delivery({
+                id: 91,
+                strategyAlertEventId: 501,
+                channel: NotificationChannel.BARK,
+                status: StrategyAlertDeliveryStatus.PENDING,
+              }),
+            ]);
+          }
+          if (opts?.where?.channel === NotificationChannel.FEISHU) {
+            return Promise.resolve([
+              delivery({
+                id: 92,
+                strategyAlertEventId: 501,
+                channel: NotificationChannel.FEISHU,
+                status: StrategyAlertDeliveryStatus.PENDING,
+              }),
+            ]);
+          }
+          return Promise.resolve([
+            {
+              channel: NotificationChannel.BARK,
+              status: StrategyAlertDeliveryStatus.SENT,
+            },
+            {
+              channel: NotificationChannel.FEISHU,
+              status: StrategyAlertDeliveryStatus.SENT,
+            },
+          ]);
+        },
+      );
+      alertEvents.find.mockResolvedValue([{ id: 501, strategySignalId: 901 }]);
+      signals.find.mockResolvedValue([nettingSignal]);
+      securities.find.mockResolvedValue([
+        { id: 9, code: '510300.SH', name: '沪深300ETF' },
+      ]);
+      strategyDefinitions.find.mockResolvedValue([
+        { id: 3, name: 'Portfolio Manifest' },
+      ]);
+
+      await svc.run(groupJob('bark', [501]), 0, 5);
+      expect(barkAdapter.send).not.toHaveBeenCalled();
+
+      await svc.run(groupJob('feishu', [501]), 0, 5);
+      expect(feishuAdapter.send).toHaveBeenCalledTimes(1);
     });
   });
 });

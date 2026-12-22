@@ -20,7 +20,9 @@ import {
   type LiveStrategyPersistenceOutcome,
   type LiveStrategyPersistenceResult,
   LiveStrategyPersistenceService,
+  type PortfolioCheckpointWriteInput,
 } from './live-strategy-persistence.service';
+import type { EngineStateCheckpointV1 } from '@app/portfolio-engine';
 import type { RuntimeObservabilityService } from '../observability/runtime-observability.service';
 import { formatShanghaiDateString } from '@app/timezone';
 import {
@@ -89,6 +91,9 @@ interface PendingFinalizationCommit {
   readonly bar: StrategyBar | null;
   evaluatedCandidates: readonly ShadowStrategyCandidate[] | null;
   hasMatchedActivity: boolean;
+  hasStateChange: boolean;
+  preStepCheckpoint: EngineStateCheckpointV1 | null;
+  checkpointWriteInput: PortfolioCheckpointWriteInput | null;
   readonly persistedByCandidate: Map<string, LiveStrategyPersistenceResult>;
 }
 
@@ -134,7 +139,12 @@ export class CandleFinalizedJobProcessor {
       LiveStrategyPersistenceService,
       'persist' | 'publishGroupedDeliveries'
     > &
-      Partial<Pick<LiveStrategyPersistenceService, 'persistBatch'>>,
+      Partial<
+        Pick<
+          LiveStrategyPersistenceService,
+          'persistBatch' | 'savePortfolioCheckpoint'
+        >
+      >,
     private readonly runtimeObservability?: Pick<
       RuntimeObservabilityService,
       'recordTradingDayRollover' | 'recordConsumerRemoval'
@@ -226,6 +236,9 @@ export class CandleFinalizedJobProcessor {
         bar: sealedBar,
         evaluatedCandidates: null,
         hasMatchedActivity: false,
+        hasStateChange: false,
+        preStepCheckpoint: null,
+        checkpointWriteInput: null,
         persistedByCandidate: new Map(),
       };
       this.pendingCommits.set(cursorKey, pendingCommit);
@@ -252,6 +265,11 @@ export class CandleFinalizedJobProcessor {
           (portfolioOutput.alphaSignals.length > 0 ||
             portfolioOutput.exitSignals.length > 0 ||
             portfolioOutput.fills.length > 0));
+      pendingCommit.hasStateChange = portfolioOutput?.hasStateChange === true;
+      pendingCommit.preStepCheckpoint =
+        portfolioOutput?.preStepCheckpoint ?? null;
+      pendingCommit.checkpointWriteInput =
+        portfolioOutput?.checkpointWriteInput ?? null;
     }
     this.lastJobEvaluated = true;
     this.lastPortfolioOutcome = pendingCommit.hasMatchedActivity
@@ -285,6 +303,9 @@ export class CandleFinalizedJobProcessor {
       const uncached = indexedCandidates.filter(
         (item) => !pendingCommit.persistedByCandidate.has(item.candKey),
       );
+      const checkpointOption = pendingCommit.checkpointWriteInput
+        ? { checkpoint: pendingCommit.checkpointWriteInput }
+        : undefined;
       if (
         uncached.length > 1 &&
         typeof this.persistence.persistBatch === 'function'
@@ -296,6 +317,7 @@ export class CandleFinalizedJobProcessor {
             () =>
               this.persistence!.persistBatch!(
                 uncached.map((item) => item.candidate),
+                checkpointOption,
               ),
           );
           for (let i = 0; i < uncached.length; i += 1) {
@@ -310,10 +332,20 @@ export class CandleFinalizedJobProcessor {
           }
         } catch (error) {
           this.lastPersistenceOutcome = PERSISTENCE_OUTCOME_FAILED;
+          if (pendingCommit.preStepCheckpoint) {
+            this.portfolioHost.rollbackToCheckpoint?.(
+              pendingCommit.preStepCheckpoint,
+            );
+            if (pendingCommit.persistedByCandidate.size === 0) {
+              this.pendingCommits.delete(cursorKey);
+            }
+          }
           throw error;
         }
       } else {
-        for (const item of uncached) {
+        for (let idx = 0; idx < uncached.length; idx += 1) {
+          const item = uncached[idx];
+          const isLast = idx === uncached.length - 1;
           try {
             const result = await this.runStage(
               deadlineAt,
@@ -321,6 +353,7 @@ export class CandleFinalizedJobProcessor {
               async (): Promise<LiveStrategyPersistenceResult> => {
                 const persisted = await this.persistence!.persist(
                   item.candidate,
+                  isLast ? checkpointOption : undefined,
                 );
                 pendingCommit.persistedByCandidate.set(item.candKey, persisted);
                 return persisted;
@@ -329,6 +362,14 @@ export class CandleFinalizedJobProcessor {
             this.lastPersistenceOutcome = result.outcome;
           } catch (error) {
             this.lastPersistenceOutcome = PERSISTENCE_OUTCOME_FAILED;
+            if (idx === 0 && pendingCommit.persistedByCandidate.size === 0) {
+              if (pendingCommit.preStepCheckpoint) {
+                this.portfolioHost.rollbackToCheckpoint?.(
+                  pendingCommit.preStepCheckpoint,
+                );
+                this.pendingCommits.delete(cursorKey);
+              }
+            }
             throw error;
           }
         }
@@ -340,6 +381,31 @@ export class CandleFinalizedJobProcessor {
           this.lastPersistenceOutcome = persisted.outcome;
           allResults.push(persisted);
         }
+      }
+    } else if (
+      this.mode === PORTFOLIO_MODE_ON &&
+      indexedCandidates.length === 0 &&
+      pendingCommit.hasStateChange &&
+      pendingCommit.checkpointWriteInput &&
+      typeof this.persistence?.savePortfolioCheckpoint === 'function'
+    ) {
+      try {
+        await this.runStage(deadlineAt, STAGE_PERSISTENCE, () =>
+          this.persistence!.savePortfolioCheckpoint!(
+            pendingCommit.checkpointWriteInput!,
+          ),
+        );
+      } catch (error) {
+        this.lastPersistenceOutcome = PERSISTENCE_OUTCOME_FAILED;
+        if (pendingCommit.preStepCheckpoint) {
+          this.portfolioHost.rollbackToCheckpoint?.(
+            pendingCommit.preStepCheckpoint,
+          );
+          if (pendingCommit.persistedByCandidate.size === 0) {
+            this.pendingCommits.delete(cursorKey);
+          }
+        }
+        throw error;
       }
     }
 

@@ -515,7 +515,7 @@ describe('Generic external portfolio assembly (S3-04A / S3-06 / S3-08 G-03)', ()
       host.assembleFromRegistry(
         makeRegistrySnapshot([assemblyDef, regularDef]),
       ),
-    ).rejects.toThrow(/single exclusive enabled strategy definition/);
+    ).rejects.toThrow(/could not be resolved/);
   });
 
   it('fails fast on startup when multi-source portfolioAssembly omits sourcesBySecurity for any universe or external security', async () => {

@@ -1,5 +1,5 @@
 import {
-  buildPortfolioAlertDedupeKeyV1,
+  buildPortfolioAlertDedupeKeyV2,
   DEFAULT_PORTFOLIO_ID,
   PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
   PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
@@ -7,6 +7,7 @@ import {
   PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
   PORTFOLIO_ALERT_CATEGORY_SELL_INTENT,
   PORTFOLIO_ALERT_CONTRACT_VERSION,
+  PORTFOLIO_ALERT_SETTLEMENT_INTERNAL_NETTING,
   PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_ENTRY,
   PORTFOLIO_ALERT_SETTLEMENT_INTRADAY_EXIT,
   PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
@@ -33,6 +34,7 @@ import {
   type BrokerFillRecord,
   type DecisionFlowCapturedSignal,
   type InMemoryRiskLockoutRegistry,
+  type InternalNettingReceipt,
   type PortfolioExitSignalEvent,
   type PortfolioStepResult,
   type PositionExitEvaluationInput,
@@ -182,13 +184,14 @@ function makeCandidateDedupeKey(
   effectiveMs: number,
   nextOrdinal: (tupleKey: string) => number,
 ): string {
-  const tupleKey = `${meta.definitionId}:${meta.versionId}:${securityId}:${period}:${tickKind}:${eventCategory}:${side}:${effectiveMs}`;
-  return buildPortfolioAlertDedupeKeyV1({
+  const tupleKey = `${meta.definitionId}:${meta.versionId}:${securityId}:${period}:${tickKind}:${meta.strategyId}:${eventCategory}:${side}:${effectiveMs}`;
+  return buildPortfolioAlertDedupeKeyV2({
     definitionId: meta.definitionId,
     versionId: meta.versionId,
     securityId,
     period,
     tickKind,
+    strategyId: meta.strategyId,
     eventCategory,
     side,
     effectiveMs,
@@ -232,6 +235,17 @@ export function mapStepsToCandidates(params: {
       if (c !== null) candidates.push(c);
     }
 
+    for (const receipt of step.nettingFills ?? []) {
+      const netted = mapInternalNettingToCandidates(
+        step,
+        receipt,
+        triggerSource,
+        nextOrdinal,
+        stepCtx,
+      );
+      candidates.push(...netted);
+    }
+
     const plannedPreviews =
       step.finalIntents.length > 0
         ? resolvePlannedOrderPreviewsForStep({
@@ -267,6 +281,126 @@ export function mapStepsToCandidates(params: {
     candidates: Object.freeze(candidates),
     nextDeferredSellKeys: new Set(currentDeferredSellKeys),
   };
+}
+
+export function mapInternalNettingToCandidates(
+  step: PortfolioStepResult,
+  receipt: InternalNettingReceipt,
+  triggerSource: StrategyRealtimeSource | undefined,
+  nextOrdinal: (tupleKey: string) => number,
+  context: PortfolioAlertMapperContext,
+): readonly ShadowStrategyCandidate[] {
+  const securityId = context.identityMap.findId(receipt.securityCode);
+  if (securityId === undefined) return [];
+
+  const legs: Array<{
+    readonly strategyId: StrategyId;
+    readonly side: PortfolioAlertSide;
+    readonly eventCategory: PortfolioAlertEventCategory;
+    readonly signalKind: typeof SIGNAL_KIND_ENTRY | typeof SIGNAL_KIND_EXIT;
+    readonly netAmountLi: bigint;
+  }> = [
+    {
+      strategyId: receipt.sellerStrategyId,
+      side: PORTFOLIO_ALERT_SIDE_SELL,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+      signalKind: SIGNAL_KIND_EXIT,
+      netAmountLi: receipt.notionalLi,
+    },
+    {
+      strategyId: receipt.buyerStrategyId,
+      side: PORTFOLIO_ALERT_SIDE_BUY,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+      signalKind: SIGNAL_KIND_ENTRY,
+      netAmountLi: -receipt.notionalLi,
+    },
+  ];
+
+  const out: ShadowStrategyCandidate[] = [];
+  for (const leg of legs) {
+    const meta = context.strategyMetaById.get(leg.strategyId);
+    if (!meta) continue;
+
+    const period = resolveStepPeriod(step.tickKind, meta.period);
+    const portfolioAlert: PortfolioAlertPayloadV1 = Object.freeze({
+      ...makePortfolioAlertBase(
+        step,
+        leg.strategyId,
+        receipt.securityCode,
+        period,
+        leg.eventCategory,
+        receipt.effectiveTime,
+      ),
+      fill: Object.freeze(
+        omitUndefined({
+          side: leg.side,
+          quantity: receipt.shares,
+          priceLi: receipt.referencePriceLi.toString(),
+          grossAmountLi: receipt.notionalLi.toString(),
+          feesLi: '0',
+          netAmountLi: leg.netAmountLi.toString(),
+          fillTime: receipt.effectiveTime.toISOString(),
+          originReason: PORTFOLIO_ALERT_SETTLEMENT_INTERNAL_NETTING,
+          executionMode: context.executionMode,
+          settlementSource: PORTFOLIO_ALERT_SETTLEMENT_INTERNAL_NETTING,
+        }),
+      ),
+    });
+
+    out.push(
+      Object.freeze({
+        definitionId: meta.definitionId,
+        versionId: meta.versionId,
+        securityId,
+        source: resolveCandidateSource(meta.realtimeSources, triggerSource),
+        period,
+        signalKind: leg.signalKind,
+        signalTime: resolveCanonicalSignalTime(
+          period,
+          receipt.effectiveTime,
+          step.tradingDay,
+        ),
+        triggerPrice: liToYuan(receipt.referencePriceLi),
+        pivotTime: null,
+        pivotPrice: null,
+        signalType: portfolioSignalTypeForCategory(leg.eventCategory),
+        barType: STRATEGY_BAR_TYPE_COMPLETE,
+        decisionTrace: {
+          status: DECISION_STATUS_EMITTED,
+          eventCategory: leg.eventCategory,
+          action: leg.side,
+          portfolioStrategyId: leg.strategyId,
+          counterpartyStrategyId:
+            leg.side === PORTFOLIO_ALERT_SIDE_SELL
+              ? receipt.buyerStrategyId
+              : receipt.sellerStrategyId,
+          shares: receipt.shares,
+          priceLi: receipt.referencePriceLi.toString(),
+          grossAmountLi: receipt.notionalLi.toString(),
+          feesLi: '0',
+          netAmountLi: leg.netAmountLi.toString(),
+          settlementSource: PORTFOLIO_ALERT_SETTLEMENT_INTERNAL_NETTING,
+        },
+        contextSnapshot: Object.freeze({
+          portfolioMode: context.mode,
+          portfolioStrategyId: leg.strategyId,
+          portfolioAlert,
+        }),
+        ruleSnapshot: meta.ruleSnapshot,
+        dedupeKey: makeCandidateDedupeKey(
+          meta,
+          securityId,
+          period,
+          step.tickKind,
+          leg.eventCategory,
+          leg.side,
+          receipt.effectiveTime.getTime(),
+          nextOrdinal,
+        ),
+      }),
+    );
+  }
+  return out;
 }
 
 export function mapFillToCandidate(

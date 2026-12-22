@@ -734,6 +734,78 @@ describe('LiveStrategyPersistenceService', () => {
       expect(dataSource.transaction).toHaveBeenCalledTimes(1);
       expect(vfeSaveCount(manager)).toBe(1);
     });
+
+    it('upserts portfolio_state_checkpoints atomically in the same transaction for persist, persistBatch, and standalone savePortfolioCheckpoint', async () => {
+      const checkpointInput = {
+        portfolioId: 'default',
+        schemaVersion: 1,
+        manifestHash: 'abc123',
+        lastCommittedEffectiveMs: 1785825840000,
+        tradingDay: '2026-08-04',
+        checkpointJson: '{"schemaVersion":1}',
+      };
+
+      const singleManager = {
+        query: jest.fn().mockResolvedValue(undefined),
+        create: jest.fn((_entity, value) => value),
+        save: jest
+          .fn()
+          .mockResolvedValueOnce({ id: 1 })
+          .mockResolvedValueOnce({ id: 2 }),
+      };
+      const singleService = new LiveStrategyPersistenceService({
+        transaction: jest.fn((op) => op(singleManager)),
+      } as never);
+      await singleService.persist(candidate(), { checkpoint: checkpointInput });
+      expect(singleManager.query).toHaveBeenCalledWith(
+        expect.stringContaining('INSERT INTO `portfolio_state_checkpoints`'),
+        expect.arrayContaining([
+          'default',
+          1,
+          'abc123',
+          1785825840000,
+          '2026-08-04',
+          '{"schemaVersion":1}',
+        ]),
+      );
+
+      const batchManager = {
+        query: jest.fn().mockResolvedValue(undefined),
+        create: jest.fn((_entity, value) => value),
+        save: jest
+          .fn()
+          .mockResolvedValueOnce({ id: 11 })
+          .mockResolvedValueOnce({ id: 12 })
+          .mockResolvedValueOnce({ id: 21 })
+          .mockResolvedValueOnce({ id: 22 }),
+      };
+      const batchService = new LiveStrategyPersistenceService({
+        transaction: jest.fn((op) => op(batchManager)),
+      } as never);
+      await batchService.persistBatch(
+        [candidate(), { ...candidate(), signalType: 'LEGACY_DSL_2' }],
+        {
+          checkpoint: checkpointInput,
+        },
+      );
+      const upsertCalls = batchManager.query.mock.calls.filter(
+        ([sql]: [string]) =>
+          sql.includes('INSERT INTO `portfolio_state_checkpoints`'),
+      );
+      expect(upsertCalls).toHaveLength(1);
+
+      const standaloneManager = {
+        query: jest.fn().mockResolvedValue(undefined),
+      };
+      const standaloneService = new LiveStrategyPersistenceService({
+        transaction: jest.fn((op) => op(standaloneManager)),
+      } as never);
+      await standaloneService.savePortfolioCheckpoint(checkpointInput);
+      expect(standaloneManager.query).toHaveBeenCalledWith(
+        expect.stringContaining('ON DUPLICATE KEY UPDATE'),
+        expect.arrayContaining(['default', 1, 'abc123']),
+      );
+    });
   });
 });
 
