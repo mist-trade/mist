@@ -27,6 +27,7 @@ import {
   PORTFOLIO_ALERT_SIGNAL_TYPE_MAX_LENGTH,
   PORTFOLIO_ID_MAX_LENGTH,
   DEFAULT_PORTFOLIO_ID,
+  PORTFOLIO_SIGNAL_TYPE_AUCTION_PREVIEW_0922,
   PORTFOLIO_SIGNAL_TYPE_BUY_FILL,
   PORTFOLIO_SIGNAL_TYPE_BUY_INTENT,
   PORTFOLIO_SIGNAL_TYPE_RISK_EXIT,
@@ -88,13 +89,14 @@ function baseBuyFillPayload(overrides: Record<string, unknown> = {}) {
 }
 
 describe('portfolio-alert.contract (V1)', () => {
-  it('defines all 5 signal_type constants strictly within VARCHAR(32)', () => {
+  it('defines all 6 signal_type constants strictly within VARCHAR(32)', () => {
     expect(PORTFOLIO_ALERT_EVENT_CATEGORIES).toEqual([
       'BUY_INTENT',
       'SELL_INTENT',
       'RISK_EXIT',
       'BUY_FILL',
       'SELL_FILL',
+      'AUCTION_PREVIEW_0922',
     ]);
     expect(PORTFOLIO_SIGNAL_TYPES).toEqual({
       BUY_INTENT: PORTFOLIO_SIGNAL_TYPE_BUY_INTENT,
@@ -102,6 +104,7 @@ describe('portfolio-alert.contract (V1)', () => {
       RISK_EXIT: PORTFOLIO_SIGNAL_TYPE_RISK_EXIT,
       BUY_FILL: PORTFOLIO_SIGNAL_TYPE_BUY_FILL,
       SELL_FILL: PORTFOLIO_SIGNAL_TYPE_SELL_FILL,
+      AUCTION_PREVIEW_0922: PORTFOLIO_SIGNAL_TYPE_AUCTION_PREVIEW_0922,
     });
     for (const category of PORTFOLIO_ALERT_EVENT_CATEGORIES) {
       const signalType = portfolioSignalTypeForCategory(category);
