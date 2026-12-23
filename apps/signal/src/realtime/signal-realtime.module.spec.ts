@@ -1,6 +1,12 @@
 import { Logger } from '@nestjs/common';
+import { MODULE_METADATA } from '@nestjs/common/constants';
 import { ConfigService } from '@nestjs/config';
-import { redisConnectionOptions } from './signal-realtime.module';
+import { getRepositoryToken } from '@nestjs/typeorm';
+import { PortfolioStateCheckpointEntity } from '@app/shared-data';
+import {
+  redisConnectionOptions,
+  SignalRealtimeModule,
+} from './signal-realtime.module';
 import { SignalRealtimeRedisService } from './signal-realtime-redis.service';
 
 const mockSignalRedisClients: Array<{
@@ -55,6 +61,18 @@ describe('Signal realtime module Redis connection', () => {
       expect(() => redisConnectionOptions(value)).toThrow();
     },
   );
+
+  it('registers getRepositoryToken(PortfolioStateCheckpointEntity) in TypeOrmModule.forFeature', () => {
+    const imports = Reflect.getMetadata(
+      MODULE_METADATA.IMPORTS,
+      SignalRealtimeModule,
+    ) as Array<{ providers?: Array<{ provide?: unknown }> }>;
+    const expectedToken = getRepositoryToken(PortfolioStateCheckpointEntity);
+    const hasCheckpointRepo = imports.some((mod) =>
+      (mod?.providers ?? []).some((p) => p?.provide === expectedToken),
+    );
+    expect(hasCheckpointRepo).toBe(true);
+  });
 });
 
 describe('SignalRealtimeRedisService (P0-7)', () => {

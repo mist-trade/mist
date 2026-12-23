@@ -2,7 +2,12 @@ import { Module, type Provider } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BullModule } from '@nestjs/bullmq';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { K, Security, VirtualFillEventEntity } from '@app/shared-data';
+import {
+  K,
+  PortfolioStateCheckpointEntity,
+  Security,
+  VirtualFillEventEntity,
+} from '@app/shared-data';
 import {
   parseRedisConnectionUrl,
   STRATEGY_TRIGGER_BULLMQ_PREFIX,
@@ -62,7 +67,12 @@ export function signalPortfolioProvidersForMode(
   imports: [
     SignalRegistryModule,
     TimezoneModule,
-    TypeOrmModule.forFeature([K, Security, VirtualFillEventEntity]),
+    TypeOrmModule.forFeature([
+      K,
+      Security,
+      VirtualFillEventEntity,
+      PortfolioStateCheckpointEntity,
+    ]),
     BullModule.forRootAsync({
       inject: [ConfigService],
       extraOptions: { manualRegistration: true },
