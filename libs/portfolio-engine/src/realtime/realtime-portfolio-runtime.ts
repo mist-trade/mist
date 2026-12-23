@@ -1053,9 +1053,15 @@ export class RealtimePortfolioRuntime {
         },
       );
 
-      classifiedEvents.sort(comparePanelBarEvents);
-
       const activeFrom = input.activeFromEffectiveMs;
+      const scheduledAuctionBatches = this.partitionOpeningAuctionEvents(
+        input.openingAuctionEvents,
+        seenInHydration,
+        pushClassified,
+        (meta) => activeFrom === undefined || meta.effectiveMs >= activeFrom,
+      );
+
+      classifiedEvents.sort(comparePanelBarEvents);
       const prewarmEvents: ClassifiedRealtimeBarEvent[] = [];
       const activeEvents: ClassifiedRealtimeBarEvent[] = [];
 
@@ -1076,6 +1082,7 @@ export class RealtimePortfolioRuntime {
         activeEvents,
         intradayDerivedKeys,
         prewarmCount,
+        scheduledAuctionBatches,
       );
     } catch (error) {
       if (!this.hydrated) {
@@ -1757,43 +1764,11 @@ export class RealtimePortfolioRuntime {
         true,
         (ev) => routePostRestoreEvent(ev, true),
       );
-      // Phase 4：统一支持 RealtimeBarEvent 与 OpeningAuctionOpenBatch 重放（严禁两份逻辑）
-      const rawAuctionBarEvents: RealtimeBarEvent[] = [];
-      const scheduledAuctionBatches: ScheduledAuctionBatch[] = [];
-      const auctionPriority = getTickPriority(TICK_KIND_MARKET_OPEN_0930);
-      for (const item of input.openingAuctionEvents ?? []) {
-        if (isOpeningAuctionOpenBatch(item)) {
-          if (item.phase !== 'OPEN_0925') {
-            throw new InvalidPortfolioEngineConfigError(
-              'ingestOpeningAuctionOpen requires a valid OpeningAuctionOpenBatch with phase=OPEN_0925',
-            );
-          }
-          const effectiveMs = resolveOpeningAuctionEffectiveMs(item.tradingDay);
-          if (
-            isAfterWatermark({ effectiveMs, tickPriority: auctionPriority })
-          ) {
-            scheduledAuctionBatches.push({
-              batch: item,
-              effectiveMs,
-              tickPriority: auctionPriority,
-            });
-          }
-        } else {
-          rawAuctionBarEvents.push(item);
-        }
-      }
-      this.collectClassifiedEvents(rawAuctionBarEvents, seenInHydration, (ev) =>
-        routePostRestoreEvent(ev, false),
-      );
-      scheduledAuctionBatches.sort(
-        (a, b) =>
-          a.effectiveMs - b.effectiveMs ||
-          a.tickPriority - b.tickPriority ||
-          (a.batch.batchId < b.batch.batchId
-            ? -1
-            : a.batch.batchId > b.batch.batchId
-              ? 1
-              : 0),
+      const scheduledAuctionBatches = this.partitionOpeningAuctionEvents(
+        input.openingAuctionEvents,
+        seenInHydration,
+        (ev) => routePostRestoreEvent(ev, false),
+        isAfterWatermark,
       );
 
       activeEvents.sort(comparePanelBarEvents);
@@ -1810,6 +1785,53 @@ export class RealtimePortfolioRuntime {
     } finally {
       this.hydrating = false;
     }
+  }
+
+  private partitionOpeningAuctionEvents(
+    items: Iterable<RealtimeBarEvent | OpeningAuctionOpenBatch> | undefined,
+    seenInHydration: Set<string>,
+    onBarEvent: (ev: ClassifiedRealtimeBarEvent) => void,
+    includeBatch: (
+      meta: Pick<ClassifiedRealtimeBarEvent, 'effectiveMs' | 'tickPriority'>,
+    ) => boolean,
+  ): ScheduledAuctionBatch[] {
+    const rawAuctionBarEvents: RealtimeBarEvent[] = [];
+    const scheduledAuctionBatches: ScheduledAuctionBatch[] = [];
+    const auctionPriority = getTickPriority(TICK_KIND_MARKET_OPEN_0930);
+    for (const item of items ?? []) {
+      if (isOpeningAuctionOpenBatch(item)) {
+        if (item.phase !== 'OPEN_0925') {
+          throw new InvalidPortfolioEngineConfigError(
+            'ingestOpeningAuctionOpen requires a valid OpeningAuctionOpenBatch with phase=OPEN_0925',
+          );
+        }
+        const effectiveMs = resolveOpeningAuctionEffectiveMs(item.tradingDay);
+        if (includeBatch({ effectiveMs, tickPriority: auctionPriority })) {
+          scheduledAuctionBatches.push({
+            batch: item,
+            effectiveMs,
+            tickPriority: auctionPriority,
+          });
+        }
+      } else {
+        rawAuctionBarEvents.push(item);
+      }
+    }
+    this.collectClassifiedEvents(
+      rawAuctionBarEvents,
+      seenInHydration,
+      onBarEvent,
+    );
+    return scheduledAuctionBatches.sort(
+      (a, b) =>
+        a.effectiveMs - b.effectiveMs ||
+        a.tickPriority - b.tickPriority ||
+        (a.batch.batchId < b.batch.batchId
+          ? -1
+          : a.batch.batchId > b.batch.batchId
+            ? 1
+            : 0),
+    );
   }
 
   private assertCanHydrate(

@@ -1,16 +1,21 @@
+import { Optional } from '@nestjs/common';
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import type { Job } from 'bullmq';
 import {
+  OPENING_AUCTION_OPEN_JOB_NAME,
+  OPENING_AUCTION_PREVIEW_JOB_NAME,
   STRATEGY_TRIGGER_BULLMQ_PREFIX,
   STRATEGY_TRIGGER_QUEUE_NAME,
   STRATEGY_TRIGGER_WORKER_CONCURRENCY,
   type CandleFinalizedTriggerV1,
+  type OpeningAuctionBatchV1,
 } from '@app/contracts';
 import {
   CandleFinalizedJobProcessor,
   RealtimeStrategyJobDeadlineExceededError,
   type CandleFinalizedJobResult,
 } from './candle-finalized-job.processor';
+import { OpeningAuctionJobProcessor } from './portfolio/opening-auction-job.processor';
 import { SignalRuntimeMutex } from '../signal-runtime-mutex.service';
 import { HealthStateService } from '../health/health-state.service';
 
@@ -24,12 +29,18 @@ export class CandleFinalizedBullMqWorker extends WorkerHost {
     private readonly processor: CandleFinalizedJobProcessor,
     private readonly runtimeMutex: SignalRuntimeMutex,
     private readonly healthState: HealthStateService,
+    @Optional()
+    private readonly auctionProcessor?: OpeningAuctionJobProcessor,
   ) {
     super();
   }
 
   async process(
-    job: Job<CandleFinalizedTriggerV1, CandleFinalizedJobResult, string>,
+    job: Job<
+      CandleFinalizedTriggerV1 | OpeningAuctionBatchV1,
+      CandleFinalizedJobResult,
+      string
+    >,
   ): Promise<CandleFinalizedJobResult> {
     this.healthState.recordJobStarted();
     let diagnostics:
@@ -37,6 +48,13 @@ export class CandleFinalizedBullMqWorker extends WorkerHost {
       | undefined;
     try {
       const result = await this.runtimeMutex.run(async () => {
+        if (
+          this.auctionProcessor &&
+          (job.name === OPENING_AUCTION_OPEN_JOB_NAME ||
+            job.name === OPENING_AUCTION_PREVIEW_JOB_NAME)
+        ) {
+          return this.auctionProcessor.process(job.name, job.data);
+        }
         try {
           const processed = await this.processor.process(job.name, job.data);
           diagnostics = this.processor.diagnostics();

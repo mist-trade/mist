@@ -515,4 +515,48 @@ describe('portfolio-alert-renderer (Feishu & Bark)', () => {
     expect(bark.text).toContain('159915.SZ@2.350');
     expect(bark.text).toContain('510300.SH@4.120');
   });
+
+  it('renders AUCTION_PREVIEW_0922 with high priority label on both Feishu and Bark', () => {
+    const previewPayload = {
+      contractVersion: 1 as const,
+      eventCategory: 'AUCTION_PREVIEW_0922' as const,
+      securityCode: '518880.SH',
+      period: 1,
+      tickKind: 'MARKET_OPEN_0930',
+      effectiveTime: '2026-12-22T01:22:30.000Z',
+      tradingDay: '2026-12-22',
+      strategyId: 'auc-p4b',
+      portfolioId: 'default',
+      auctionPreview: {
+        summary: '518880.SH 触及涨停/封板；跳空 10.00% 股数变化 5400 -> 4900',
+        details: [
+          '518880.SH 触及涨停/封板',
+          '518880.SH 跳空 10.00% 股数变化 5400 -> 4900',
+        ],
+        anomalyKinds: ['LIMIT_LOCKED_OR_TOUCHED', 'GAP_AND_SHARES_SHIFT'],
+        baselineShares: 5400,
+        previewShares: 4900,
+        baselineDirection: 'BUY',
+        previewDirection: 'BUY',
+      },
+    };
+
+    const feishu = renderPortfolioFeishuMessage([
+      { payload: previewPayload, securityName: '黄金ETF' },
+    ]);
+    expect(feishu.title).toContain('【09:22 竞价纠偏】');
+    expect(feishu.isRiskPriority).toBe(true);
+    expect(feishu.group).toBe(PORTFOLIO_BARK_GROUP_RISK);
+    expect(feishu.text).toContain('触及涨停/封板');
+    expect(feishu.text).toContain('5400 -> 4900');
+
+    const bark = renderPortfolioBarkMessage([
+      { payload: previewPayload, securityName: '黄金ETF' },
+    ]);
+    expect(bark.title).toContain('【09:22 竞价纠偏】');
+    expect(bark.isRiskPriority).toBe(true);
+    expect(bark.group).toBe(PORTFOLIO_BARK_GROUP_RISK);
+    expect(bark.level).toBe(PORTFOLIO_BARK_LEVEL_TIME_SENSITIVE);
+    expect(bark.text).toContain('触及涨停/封板');
+  });
 });

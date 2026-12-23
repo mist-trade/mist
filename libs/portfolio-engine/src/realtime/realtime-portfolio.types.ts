@@ -180,6 +180,10 @@ export interface RealtimeHydrationInput {
   readonly historicalEvents?: Iterable<RealtimeBarEvent>;
   /** 可选：来自盘中缓存的当日已封存 `1m` K 线流，按时间升序喂入各标的 `RealtimePeriodBuilder` 重建闭合桶与盘中半截桶。 */
   readonly intradayMinuteEvents?: Iterable<RealtimeMinuteBarEvent>;
+  /** 可选：Phase 4 集合竞价官方开盘存证，消除冷启动 09:25–09:35 重启盲区。 */
+  readonly openingAuctionEvents?: Iterable<
+    RealtimeBarEvent | OpeningAuctionOpenBatch
+  >;
   /** 可选活跃起始可用时刻（毫秒）：严格小于该值的历史/盘中派生事件仅做预热，大于等于该值的事件驱动 `engine.step()` 无损重建。 */
   readonly activeFromEffectiveMs?: number;
 }

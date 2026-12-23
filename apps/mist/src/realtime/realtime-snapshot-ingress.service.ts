@@ -3,6 +3,7 @@ import { CanonicalRealtimeSnapshot } from './realtime.types';
 import type { RealtimeSource } from './realtime.types';
 import { toErrorMessage } from '@app/utils';
 import { RealtimeMarketDataProductService } from './candle/realtime-market-data-product.service';
+import { OpeningAuctionCaptureService } from './auction/opening-auction-capture.service';
 
 import { trace } from '@opentelemetry/api';
 import { marketSeriesKey } from './candle/market-series-key';
@@ -24,6 +25,8 @@ export class RealtimeSnapshotIngressService {
   constructor(
     @Optional()
     private readonly product?: RealtimeMarketDataProductService,
+    @Optional()
+    private readonly auctionCapture?: OpeningAuctionCaptureService,
   ) {}
 
   handleSnapshot(
@@ -71,6 +74,17 @@ export class RealtimeSnapshotIngressService {
       });
       this.logger.warn(
         `candle product_sink_failed securityId=${snapshot.securityId} source=${snapshot.source} error=${toErrorMessage(error)}`,
+      );
+    }
+    try {
+      this.auctionCapture?.handleSnapshot(snapshot);
+    } catch (error) {
+      trace.getActiveSpan()?.addEvent('auction_capture_failed', {
+        securityId: snapshot.securityId,
+        source: snapshot.source,
+      });
+      this.logger.warn(
+        `auction_capture_failed securityId=${snapshot.securityId} source=${snapshot.source} error=${toErrorMessage(error)}`,
       );
     }
     return snapshot;

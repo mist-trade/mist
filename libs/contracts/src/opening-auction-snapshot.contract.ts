@@ -69,6 +69,13 @@ export function buildOpeningAuctionRedisKey(
   return `mist:auction-open:v1:${tradingDay}:${source}:${securityId}`;
 }
 
+/** BullMQ 自定义 jobId（严禁含冒号 `:`，参照 `candleFinalizedJobId` 全程短横线）。 */
+export function openingAuctionJobId(
+  batch: Pick<OpeningAuctionBatchV1, 'tradingDay' | 'phase'>,
+): string {
+  return `opening-auction-v1-${batch.tradingDay}-${batch.phase}`;
+}
+
 function isLiString(value: unknown): value is string {
   return typeof value === 'string' && LI_STRING_RE.test(value);
 }

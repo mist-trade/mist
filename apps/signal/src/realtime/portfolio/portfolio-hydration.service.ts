@@ -2,9 +2,13 @@ import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import {
+  buildOpeningAuctionRedisKey,
   closedCandleKey,
   decodeRealtimeClosedCandleRecordV1,
   DEFAULT_PORTFOLIO_ID,
+  isOpeningAuctionBatchV1,
+  type OpeningAuctionBatchV1,
+  type OpeningAuctionQuoteV1,
   type RealtimeClosedCandleRecordV1,
 } from '@app/contracts';
 import {
@@ -181,6 +185,14 @@ export class PortfolioHydrationService {
         streamSpecs,
         currentTradingDayYmd,
       );
+      const openingAuctionBatch = await this.loadOpeningAuctionOpenBatch(
+        streamSpecs,
+        currentTradingDayIso,
+      );
+      const openingAuctionEvents: readonly (
+        | RealtimeBarEvent
+        | OpeningAuctionBatchV1
+      )[] = openingAuctionBatch ? [openingAuctionBatch] : [];
 
       let activeFromTradingDay: string;
       let activeFromEffectiveMs: number;
@@ -190,8 +202,6 @@ export class PortfolioHydrationService {
       let reconciliation: PortfolioFillReconciliationReport;
 
       if (useCheckpoint) {
-        // Phase 4 预留缝隙 #2：结构化入参预留 openingAuctionEvents（当前默认 []）
-        const openingAuctionEvents: readonly RealtimeBarEvent[] = [];
         activeFromEffectiveMs =
           checkpoint.runtime?.lastCommittedEffectiveMs ??
           currentDayStart.getTime();
@@ -226,6 +236,7 @@ export class PortfolioHydrationService {
         summary = await this.host.hydrateRuntime({
           historicalEvents,
           intradayMinuteEvents,
+          openingAuctionEvents,
           activeFromEffectiveMs,
         });
         reconciliation = await this.reconcileFills(
@@ -287,7 +298,7 @@ export class PortfolioHydrationService {
               ? {
                   manifestHash: currentManifestHash,
                   watermarkMs: activeFromEffectiveMs,
-                  openingAuctionEventCount: 0,
+                  openingAuctionEventCount: openingAuctionEvents.length,
                 }
               : { activeFromTradingDay, activeFromEffectiveMs }),
             historicalEventCount: historicalEvents.length,
@@ -728,6 +739,62 @@ export class PortfolioHydrationService {
         : a.securityCode.localeCompare(b.securityCode),
     );
     return Object.freeze(minuteEvents);
+  }
+
+  private async loadOpeningAuctionOpenBatch(
+    streamSpecs: readonly PortfolioHydrationStreamSpec[],
+    currentTradingDayIso: string,
+  ): Promise<OpeningAuctionBatchV1 | null> {
+    if (typeof this.redis.client?.get !== 'function') {
+      return null;
+    }
+    const seenIds = new Set<number>();
+    const quotes: OpeningAuctionQuoteV1[] = [];
+    for (const spec of streamSpecs) {
+      if (seenIds.has(spec.securityId)) continue;
+      seenIds.add(spec.securityId);
+      const key = buildOpeningAuctionRedisKey(
+        currentTradingDayIso,
+        'qmt',
+        spec.securityId,
+      );
+      const rawJson = await this.redis.client.get(key);
+      if (!rawJson) continue;
+      try {
+        const parsed = JSON.parse(rawJson) as OpeningAuctionQuoteV1;
+        const candidate: OpeningAuctionBatchV1 = {
+          schemaVersion: 1,
+          phase: 'OPEN_0925',
+          tradingDay: currentTradingDayIso,
+          batchId: `${currentTradingDayIso}:OPEN_0925`,
+          emittedAtMs: parsed.capturedAtMs,
+          complete: false,
+          quotes: [parsed],
+        };
+        if (isOpeningAuctionBatchV1(candidate)) {
+          quotes.push(parsed);
+        }
+      } catch (error) {
+        this.logger.warn(
+          {
+            code: 'portfolio_hydration_auction_redis_parse_failed',
+            key,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          'failed to parse opening auction quote from Redis during hydration',
+        );
+      }
+    }
+    if (quotes.length === 0) return null;
+    return {
+      schemaVersion: 1,
+      phase: 'OPEN_0925',
+      tradingDay: currentTradingDayIso,
+      batchId: `${currentTradingDayIso}:OPEN_0925`,
+      emittedAtMs: Math.max(...quotes.map((q) => q.capturedAtMs)),
+      complete: quotes.length === seenIds.size,
+      quotes,
+    };
   }
 }
 

@@ -23,6 +23,9 @@ import { LiveStrategyPersistenceService } from './live-strategy-persistence.serv
 import { StrategyAlertDeliveryHandoffModule } from './notification/strategy-alert-delivery-handoff.module';
 import { RuntimeObservabilityService } from '../observability/runtime-observability.service';
 import {
+  OPENING_AUCTION_PREVIEW_NOTIFIER,
+  OpeningAuctionJobProcessor,
+  OpeningAuctionPreviewNotifierService,
   PORTFOLIO_MODE_OFF,
   PortfolioHydrationService,
   RealtimePortfolioHostService,
@@ -43,7 +46,16 @@ export function signalPortfolioProvidersForMode(
   if (mode === PORTFOLIO_MODE_OFF) {
     return [];
   }
-  return [RealtimePortfolioHostService, PortfolioHydrationService];
+  return [
+    RealtimePortfolioHostService,
+    PortfolioHydrationService,
+    OpeningAuctionPreviewNotifierService,
+    {
+      provide: OPENING_AUCTION_PREVIEW_NOTIFIER,
+      useExisting: OpeningAuctionPreviewNotifierService,
+    },
+    OpeningAuctionJobProcessor,
+  ];
 }
 
 @Module({

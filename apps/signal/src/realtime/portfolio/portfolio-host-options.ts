@@ -796,6 +796,42 @@ export const parseNonNegativeInteger = (
 ): number =>
   parseNumericOption(raw, fallback, (n) => Number.isSafeInteger(n) && n >= 0);
 
+export const CONFIG_KEY_DECOUPLE_5M_TO_EXIT_TICKS_ONLY =
+  'REALTIME_PORTFOLIO_DECOUPLE_5M_TO_EXIT_TICKS_ONLY';
+
+/**
+ * 5m 标的池解耦开关：
+ * - 默认 `'false'`：100% 保持现行全池 `expectedTradableCodesByPeriod[5]` 不变；
+ * - 显式 `'true'`：仅保留策略订阅了 `BAR_CLOSE_5M` `exitTicks` 的标的（如 `000001.SH`）。
+ */
+export function apply5mExitTickDecoupling(
+  expectedByPeriod: Readonly<Record<number, readonly SecurityCode[]>>,
+  strategies: readonly RegisteredStrategyConfig[],
+  enabledRaw: unknown,
+): Readonly<Record<number, readonly SecurityCode[]>> {
+  const enabled =
+    enabledRaw === true ||
+    String(enabledRaw ?? 'false')
+      .trim()
+      .toLowerCase() === 'true';
+  if (!enabled) {
+    return expectedByPeriod;
+  }
+  const exitCodes = new Set<SecurityCode>();
+  for (const cfg of strategies) {
+    if (cfg.schedule.exitTicks.includes(TICK_KIND_BAR_CLOSE_5M)) {
+      for (const code of cfg.universeCodes ?? []) {
+        exitCodes.add(code);
+      }
+    }
+  }
+  const next: Record<number, readonly SecurityCode[]> = { ...expectedByPeriod };
+  if (exitCodes.size > 0) {
+    next[FIVE_MIN_PERIOD] = Object.freeze([...exitCodes].sort());
+  }
+  return Object.freeze(next);
+}
+
 export function parseT0SecurityCodes(raw: unknown): readonly SecurityCode[] {
   if (raw === undefined || raw === null || raw === '') return Object.freeze([]);
   if (typeof raw !== 'string') {

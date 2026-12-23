@@ -4,6 +4,7 @@ import {
   OPENING_AUCTION_OPEN_JOB_NAME,
   OPENING_AUCTION_PREVIEW_JOB_NAME,
   OPENING_AUCTION_REDIS_TTL_SECONDS,
+  openingAuctionJobId,
   type OpeningAuctionBatchV1,
 } from './index';
 
@@ -69,6 +70,15 @@ describe('opening-auction-snapshot.contract', () => {
     expect(buildOpeningAuctionRedisKey('2026-12-22', 'tdx', 202)).toBe(
       'mist:auction-open:v1:2026-12-22:tdx:202',
     );
+    const openJobId = openingAuctionJobId(validBatch);
+    expect(openJobId).toBe('opening-auction-v1-2026-12-22-OPEN_0925');
+    expect(openJobId).not.toContain(':');
+    expect(
+      openingAuctionJobId({
+        tradingDay: '2026-12-22',
+        phase: 'PREVIEW_0922',
+      }),
+    ).toBe('opening-auction-v1-2026-12-22-PREVIEW_0922');
   });
 
   it('validates valid OpeningAuctionBatchV1 and rejects malformed payloads', () => {

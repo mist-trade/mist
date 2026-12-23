@@ -27,6 +27,8 @@ export const PORTFOLIO_ALERT_CATEGORY_SELL_INTENT = 'SELL_INTENT' as const;
 export const PORTFOLIO_ALERT_CATEGORY_RISK_EXIT = 'RISK_EXIT' as const;
 export const PORTFOLIO_ALERT_CATEGORY_BUY_FILL = 'BUY_FILL' as const;
 export const PORTFOLIO_ALERT_CATEGORY_SELL_FILL = 'SELL_FILL' as const;
+export const PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922 =
+  'AUCTION_PREVIEW_0922' as const;
 
 export const PORTFOLIO_ALERT_EVENT_CATEGORIES = Object.freeze([
   PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
@@ -34,6 +36,7 @@ export const PORTFOLIO_ALERT_EVENT_CATEGORIES = Object.freeze([
   PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
   PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
   PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+  PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922,
 ] as const);
 
 export type PortfolioAlertEventCategory =
@@ -85,6 +88,8 @@ export const PORTFOLIO_SIGNAL_TYPE_SELL_INTENT =
 export const PORTFOLIO_SIGNAL_TYPE_RISK_EXIT = 'PORTFOLIO_RISK_EXIT' as const;
 export const PORTFOLIO_SIGNAL_TYPE_BUY_FILL = 'PORTFOLIO_BUY_FILL' as const;
 export const PORTFOLIO_SIGNAL_TYPE_SELL_FILL = 'PORTFOLIO_SELL_FILL' as const;
+export const PORTFOLIO_SIGNAL_TYPE_AUCTION_PREVIEW_0922 =
+  'PORTFOLIO_AUCTION_PREVIEW_0922' as const;
 
 export const PORTFOLIO_SIGNAL_TYPES = Object.freeze({
   [PORTFOLIO_ALERT_CATEGORY_BUY_INTENT]: PORTFOLIO_SIGNAL_TYPE_BUY_INTENT,
@@ -92,6 +97,8 @@ export const PORTFOLIO_SIGNAL_TYPES = Object.freeze({
   [PORTFOLIO_ALERT_CATEGORY_RISK_EXIT]: PORTFOLIO_SIGNAL_TYPE_RISK_EXIT,
   [PORTFOLIO_ALERT_CATEGORY_BUY_FILL]: PORTFOLIO_SIGNAL_TYPE_BUY_FILL,
   [PORTFOLIO_ALERT_CATEGORY_SELL_FILL]: PORTFOLIO_SIGNAL_TYPE_SELL_FILL,
+  [PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922]:
+    PORTFOLIO_SIGNAL_TYPE_AUCTION_PREVIEW_0922,
 } as const);
 
 export type PortfolioAlertSignalType =
@@ -145,6 +152,16 @@ export interface PortfolioAlertAccountSnapshotV1 {
   readonly tradingDay: string;
 }
 
+export interface PortfolioAlertAuctionPreviewPayloadV1 {
+  readonly summary: string;
+  readonly details: readonly string[];
+  readonly anomalyKinds: readonly string[];
+  readonly baselineShares?: number;
+  readonly previewShares?: number;
+  readonly baselineDirection?: string;
+  readonly previewDirection?: string;
+}
+
 export interface PortfolioAlertPayloadV1 {
   readonly contractVersion: typeof PORTFOLIO_ALERT_CONTRACT_VERSION;
   readonly eventCategory: PortfolioAlertEventCategory;
@@ -159,6 +176,7 @@ export interface PortfolioAlertPayloadV1 {
   readonly intent?: PortfolioAlertIntentPayloadV1;
   readonly fill?: PortfolioAlertFillPayloadV1;
   readonly riskExit?: PortfolioAlertRiskExitPayloadV1;
+  readonly auctionPreview?: PortfolioAlertAuctionPreviewPayloadV1;
   readonly accountSnapshot?: PortfolioAlertAccountSnapshotV1;
 }
 
@@ -513,6 +531,62 @@ function decodeRiskExit(raw: unknown): PortfolioAlertRiskExitPayloadV1 | null {
   });
 }
 
+function decodeAuctionPreview(
+  raw: unknown,
+): PortfolioAlertAuctionPreviewPayloadV1 | null {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyTrimmedString(raw.summary) ||
+    !Array.isArray(raw.details) ||
+    !raw.details.every((d) => typeof d === 'string') ||
+    !Array.isArray(raw.anomalyKinds) ||
+    !raw.anomalyKinds.every((k) => typeof k === 'string')
+  ) {
+    return null;
+  }
+  if (
+    raw.baselineShares !== undefined &&
+    !isNonNegativeSafeInt(raw.baselineShares)
+  ) {
+    return null;
+  }
+  if (
+    raw.previewShares !== undefined &&
+    !isNonNegativeSafeInt(raw.previewShares)
+  ) {
+    return null;
+  }
+  if (
+    raw.baselineDirection !== undefined &&
+    typeof raw.baselineDirection !== 'string'
+  ) {
+    return null;
+  }
+  if (
+    raw.previewDirection !== undefined &&
+    typeof raw.previewDirection !== 'string'
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    summary: raw.summary.trim(),
+    details: Object.freeze([...raw.details]),
+    anomalyKinds: Object.freeze([...raw.anomalyKinds]),
+    ...(raw.baselineShares !== undefined
+      ? { baselineShares: raw.baselineShares }
+      : {}),
+    ...(raw.previewShares !== undefined
+      ? { previewShares: raw.previewShares }
+      : {}),
+    ...(raw.baselineDirection !== undefined
+      ? { baselineDirection: raw.baselineDirection }
+      : {}),
+    ...(raw.previewDirection !== undefined
+      ? { previewDirection: raw.previewDirection }
+      : {}),
+  });
+}
+
 function decodeAccountSnapshot(
   raw: unknown,
 ): PortfolioAlertAccountSnapshotV1 | null {
@@ -810,6 +884,7 @@ export function isPortfolioRiskPriorityPayload(
 ): boolean {
   return (
     payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_RISK_EXIT ||
+    payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922 ||
     payload.riskExit?.urgentRiskCut === true ||
     payload.intent?.urgentRiskCut === true
   );
@@ -872,6 +947,15 @@ export function decodePortfolioAlertPayloadV1(
     riskExit = decoded;
   }
 
+  let auctionPreview: PortfolioAlertAuctionPreviewPayloadV1 | undefined;
+  if (raw.auctionPreview !== undefined) {
+    const decoded = decodeAuctionPreview(raw.auctionPreview);
+    if (!decoded) {
+      return null;
+    }
+    auctionPreview = decoded;
+  }
+
   let accountSnapshot: PortfolioAlertAccountSnapshotV1 | undefined;
   if (raw.accountSnapshot !== undefined) {
     const decoded = decodeAccountSnapshot(raw.accountSnapshot);
@@ -907,6 +991,11 @@ export function decodePortfolioAlertPayloadV1(
         return null;
       }
       break;
+    case PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922:
+      if (!auctionPreview) {
+        return null;
+      }
+      break;
   }
 
   return Object.freeze({
@@ -924,6 +1013,7 @@ export function decodePortfolioAlertPayloadV1(
     ...(intent !== undefined ? { intent } : {}),
     ...(fill !== undefined ? { fill } : {}),
     ...(riskExit !== undefined ? { riskExit } : {}),
+    ...(auctionPreview !== undefined ? { auctionPreview } : {}),
     ...(accountSnapshot !== undefined ? { accountSnapshot } : {}),
   });
 }

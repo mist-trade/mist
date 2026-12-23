@@ -8,6 +8,7 @@ import {
   isOvernightAuctionIntentPayload,
   isOvernightAuctionSettlementFillPayload,
   isPortfolioRiskPriorityPayload,
+  PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922,
   PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
   PORTFOLIO_ALERT_CATEGORY_BUY_INTENT,
   PORTFOLIO_ALERT_CATEGORY_RISK_EXIT,
@@ -42,6 +43,7 @@ export const PORTFOLIO_LABEL_SELL_INTENT = '【组合平仓意图】';
 export const PORTFOLIO_LABEL_RISK_EXIT = '【风控止损出场】';
 export const PORTFOLIO_LABEL_BUY_FILL = '【虚拟买入成交】';
 export const PORTFOLIO_LABEL_SELL_FILL = '【虚拟卖出成交】';
+export const PORTFOLIO_LABEL_AUCTION_PREVIEW_0922 = '【09:22 竞价纠偏】';
 export const PORTFOLIO_LABEL_AUCTION_PREVIEW =
   '【次日 09:25 集合竞价执行指令】';
 export const PORTFOLIO_LABEL_OVERNIGHT_FILL_RECEIPT =
@@ -65,11 +67,14 @@ const PORTFOLIO_EVENT_LABELS: Readonly<
   [PORTFOLIO_ALERT_CATEGORY_RISK_EXIT]: PORTFOLIO_LABEL_RISK_EXIT,
   [PORTFOLIO_ALERT_CATEGORY_BUY_FILL]: PORTFOLIO_LABEL_BUY_FILL,
   [PORTFOLIO_ALERT_CATEGORY_SELL_FILL]: PORTFOLIO_LABEL_SELL_FILL,
+  [PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922]:
+    PORTFOLIO_LABEL_AUCTION_PREVIEW_0922,
 });
 
 const CATEGORY_TITLE_PRIORITY: Readonly<
   Record<PortfolioAlertEventCategory, number>
 > = Object.freeze({
+  [PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922]: 6,
   [PORTFOLIO_ALERT_CATEGORY_RISK_EXIT]: 5,
   [PORTFOLIO_ALERT_CATEGORY_SELL_FILL]: 4,
   [PORTFOLIO_ALERT_CATEGORY_BUY_FILL]: 3,
@@ -273,6 +278,15 @@ function renderFeishuItemLines(
     ? `${item.strategyName} (${payload.strategyId})`
     : payload.strategyId;
 
+  if (payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922) {
+    const preview = payload.auctionPreview!;
+    const head = `⚠️ ${label} ${payload.securityCode}${PIPE_SEP}策略 ${strategyLabel}${PIPE_SEP}${preview.summary}`;
+    return [
+      head,
+      ...preview.details.map((detail) => `${DETAIL_INDENT}- ${detail}`),
+    ];
+  }
+
   if (payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_RISK_EXIT) {
     const risk = payload.riskExit!;
     const headParts = [
@@ -365,6 +379,10 @@ function renderFeishuItemLines(
 
 function renderBarkItemLine(item: PortfolioAlertRenderItem): string {
   const { payload } = item;
+  if (payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922) {
+    const preview = payload.auctionPreview!;
+    return [preview.summary, ...preview.details].join(' | ');
+  }
   if (payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_RISK_EXIT) {
     const risk = payload.riskExit!;
     const parts = [

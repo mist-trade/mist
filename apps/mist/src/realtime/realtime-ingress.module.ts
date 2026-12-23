@@ -13,6 +13,7 @@ import { RealtimeRedisService } from './realtime-redis.service';
 import { OpenCandleAggregator } from './candle/open-candle-aggregator';
 import { CandleFinalizer } from './candle/candle-finalizer';
 import { RealtimeMarketDataProductService } from './candle/realtime-market-data-product.service';
+import { OpeningAuctionCaptureService } from './auction/opening-auction-capture.service';
 import {
   isMockMode,
   resolveRealtimeStrategyMode,
@@ -61,6 +62,7 @@ const mockAssignmentRepository = {
   providers: [
     RealtimeSnapshotIngressService,
     RealtimeSecurityAllowlistService,
+    OpeningAuctionCaptureService,
     Clock,
     RealtimeRedisService,
     OpenCandleAggregator,
@@ -84,6 +86,7 @@ const mockAssignmentRepository = {
   exports: [
     RealtimeSnapshotIngressService,
     RealtimeSecurityAllowlistService,
+    OpeningAuctionCaptureService,
     Clock,
     RealtimeRedisService,
   ],

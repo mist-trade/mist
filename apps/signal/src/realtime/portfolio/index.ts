@@ -6,3 +6,6 @@ export * from './portfolio-order-preview';
 export * from './portfolio-alert-mapper';
 export * from './realtime-portfolio-host.service';
 export * from './portfolio-hydration.service';
+export * from './opening-auction-preview';
+export * from './opening-auction-job.processor';
+export * from './opening-auction-preview-notifier.service';

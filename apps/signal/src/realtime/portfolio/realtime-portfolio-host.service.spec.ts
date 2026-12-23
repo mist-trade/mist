@@ -624,8 +624,8 @@ describe('Stage 3 S3-A2 RealtimePortfolioHostService', () => {
   describe('4. REALTIME_STRATEGY_MODE (off / shadow / on) isolation', () => {
     it('off mode omits portfolio providers, does not initialize runtime, and keeps health.portfolio undefined', async () => {
       expect(signalPortfolioProvidersForMode('off')).toEqual([]);
-      expect(signalPortfolioProvidersForMode('shadow')).toHaveLength(2);
-      expect(signalPortfolioProvidersForMode('on')).toHaveLength(2);
+      expect(signalPortfolioProvidersForMode('shadow')).toHaveLength(5);
+      expect(signalPortfolioProvidersForMode('on')).toHaveLength(5);
 
       const health = new HealthStateService();
       expect(health.snapshot().portfolio).toBeUndefined();

@@ -1326,5 +1326,105 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
       await svc.run(groupJob('feishu', [501]), 0, 5);
       expect(feishuAdapter.send).toHaveBeenCalledTimes(1);
     });
+
+    it('delivers AUCTION_PREVIEW_0922 on BOTH Feishu and Bark without suppression', async () => {
+      const barkSend = jest.fn().mockResolvedValue({
+        status: 'sent' as const,
+        providerMessageId: 'bark-preview-ok',
+      });
+      const feishuSend = jest.fn().mockResolvedValue({
+        status: 'sent' as const,
+        providerMessageId: 'feishu-preview-ok',
+      });
+      const barkAdapter: ChannelAdapter = {
+        channel: NotificationChannel.BARK,
+        send: barkSend,
+      };
+      const feishuAdapter: ChannelAdapter = {
+        channel: NotificationChannel.FEISHU,
+        send: feishuSend,
+      };
+      const svc = new AlertChannelDeliveryService(
+        alertEvents as never,
+        signals as never,
+        securities as never,
+        deliveries as never,
+        strategyDefinitions as never,
+        [barkAdapter, feishuAdapter],
+        counters,
+      );
+      const previewSignal = makeSignal({
+        id: 902,
+        securityId: 3,
+        contextSnapshot: {
+          portfolioAlert: {
+            contractVersion: 1,
+            eventCategory: 'AUCTION_PREVIEW_0922',
+            securityCode: '518880.SH',
+            period: 1,
+            tickKind: 'MARKET_OPEN_0930',
+            effectiveTime: '2026-12-22T01:22:30.000Z',
+            tradingDay: '2026-12-22',
+            strategyId: 'auc-p4b',
+            portfolioId: 'default',
+            auctionPreview: {
+              summary: '518880.SH 触及涨停/封板',
+              details: ['518880.SH 触及涨停/封板'],
+              anomalyKinds: ['LIMIT_LOCKED_OR_TOUCHED'],
+            },
+          },
+        },
+      });
+      deliveries.find.mockImplementation(
+        ({ where }: { where: { channel?: NotificationChannel } }) => {
+          if (where.channel === NotificationChannel.BARK) {
+            return Promise.resolve([
+              delivery({
+                id: 1,
+                strategyAlertEventId: 502,
+                channel: NotificationChannel.BARK,
+                status: StrategyAlertDeliveryStatus.PENDING,
+              }),
+            ]);
+          }
+          if (where.channel === NotificationChannel.FEISHU) {
+            return Promise.resolve([
+              delivery({
+                id: 2,
+                strategyAlertEventId: 502,
+                channel: NotificationChannel.FEISHU,
+                status: StrategyAlertDeliveryStatus.PENDING,
+              }),
+            ]);
+          }
+          return Promise.resolve([
+            {
+              channel: NotificationChannel.BARK,
+              status: StrategyAlertDeliveryStatus.SENT,
+            },
+            {
+              channel: NotificationChannel.FEISHU,
+              status: StrategyAlertDeliveryStatus.SENT,
+            },
+          ]);
+        },
+      );
+      alertEvents.find.mockResolvedValue([{ id: 502, strategySignalId: 902 }]);
+      signals.find.mockResolvedValue([previewSignal]);
+      securities.find.mockResolvedValue([
+        { id: 3, code: '518880.SH', name: '黄金ETF' },
+      ]);
+      strategyDefinitions.find.mockResolvedValue([
+        { id: 3, name: 'Portfolio Manifest' },
+      ]);
+
+      await svc.run(groupJob('bark', [502]), 0, 5);
+      expect(barkSend).toHaveBeenCalledTimes(1);
+      expect(barkSend.mock.calls[0][0].title).toContain('【09:22 竞价纠偏】');
+
+      await svc.run(groupJob('feishu', [502]), 0, 5);
+      expect(feishuSend).toHaveBeenCalledTimes(1);
+      expect(feishuSend.mock.calls[0][0].title).toContain('【09:22 竞价纠偏】');
+    });
   });
 });

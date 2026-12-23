@@ -94,12 +94,14 @@ import {
   type StatefulPluginBinding,
 } from './portfolio-checkpoint-state';
 import {
+  apply5mExitTickDecoupling,
   assertAssemblyIncludesOffenseSecurity,
   buildDeferredSellKey,
   buildHydrationStreamSpecs,
   buildPortfolioAssemblySetup,
   buildPortfolioStrategyId,
   collectIdentityLookupTargets,
+  CONFIG_KEY_DECOUPLE_5M_TO_EXIT_TICKS_ONLY,
   createDiscardedMinuteBar,
   createStreamMetaCollector,
   extractMaxIntradayEffectiveMs,
@@ -282,6 +284,10 @@ export class RealtimePortfolioHostService
 
   getIdentityMap(): SecurityIdentityMap {
     return this.identityMap;
+  }
+
+  getPrimaryStrategyMeta(): RegisteredStrategyMetadata | null {
+    return this.strategyMetaById.values().next().value ?? null;
   }
 
   getRuntime(): RealtimePortfolioRuntime | null {
@@ -674,7 +680,13 @@ export class RealtimePortfolioHostService
       contextPeriodSet: mergedContextPeriodSet,
       expectedTradableCodesByPeriod:
         Object.keys(mergedExpectedTradableByPeriod).length > 0
-          ? Object.freeze(mergedExpectedTradableByPeriod)
+          ? apply5mExitTickDecoupling(
+              mergedExpectedTradableByPeriod,
+              mergedStrategies,
+              this.config.get<string>(
+                CONFIG_KEY_DECOUPLE_5M_TO_EXIT_TICKS_ONLY,
+              ),
+            )
           : undefined,
       collector,
       exitPrewarmBindings: mergedExitPrewarmBindings,
@@ -1482,6 +1494,53 @@ export class RealtimePortfolioHostService
 
       return output;
     });
+  }
+
+  /**
+   * 消费 `OPEN_0925` 官方集合竞价批次执行开盘结算（不变量 #4：rollback try/catch 仅包裹 DB 持久化）。
+   */
+  async onOpeningAuctionOpen(
+    batch: import('@app/contracts').OpeningAuctionBatchV1,
+  ) {
+    if (this.mode === PORTFOLIO_MODE_OFF || !this.runtime) return null;
+    const preStepCheckpoint =
+      this.mode === PORTFOLIO_MODE_ON ? this.exportRuntimeCheckpoint() : null;
+    const { result, captured } = await this.runWithStepCapture(() =>
+      this.runtime!.ingestOpeningAuctionOpen(batch),
+    );
+    this.syncHealthState();
+    if (result.skippedReason) {
+      return Object.freeze({
+        ...result,
+        candidates: Object.freeze([] as ShadowStrategyCandidate[]),
+      });
+    }
+    const envelope = this.buildStepEnvelope(
+      result.steps,
+      captured,
+      'qmt',
+      preStepCheckpoint,
+    );
+    if (this.mode === PORTFOLIO_MODE_ON) {
+      let createdResults: Awaited<
+        ReturnType<RealtimePortfolioHostService['persistFlushCandidatesIfLive']>
+      > = [];
+      try {
+        createdResults = await this.persistFlushCandidatesIfLive(
+          envelope.candidates,
+          envelope.checkpointWriteInput ?? null,
+        );
+      } catch (error) {
+        if (preStepCheckpoint) {
+          this.rollbackToCheckpoint(preStepCheckpoint);
+        }
+        throw error;
+      }
+      if (createdResults.length > 0 && this.persistence) {
+        await this.persistence.publishGroupedDeliveries(createdResults);
+      }
+    }
+    return Object.freeze({ ...result, candidates: envelope.candidates });
   }
 
   onModuleDestroy(): void {
