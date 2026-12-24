@@ -1,4 +1,4 @@
-import { Injectable, Logger, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import {
   DEFAULT_PORTFOLIO_ID,
   PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922,
@@ -39,6 +39,7 @@ export class OpeningAuctionPreviewNotifierService
   constructor(
     private readonly portfolioHost: RealtimePortfolioHostService,
     @Optional()
+    @Inject(LiveStrategyPersistenceService)
     private readonly persistence?: LiveStrategyPersistenceService | null,
   ) {}
 
