@@ -237,6 +237,10 @@ export interface RealtimeCheckpointHydrationInput {
   readonly expectedManifestHash?: string;
   /** 是否校验 `manifestHash`（默认 `true`，fail-closed）。 */
   readonly verifyManifestHash?: boolean;
+  /** 可选钩子：在 `executePrewarmWindow` 与 `restoreStateCheckpoint` 之后、`replayActiveEvents` 之前执行（用于恢复插件 `pluginStates` 防止预热回写覆盖）。 */
+  readonly onCheckpointRestored?: (
+    checkpoint: import('../checkpoint/engine-state-checkpoint').EngineStateCheckpointV1,
+  ) => void | Promise<void>;
 }
 
 export interface RealtimeHydrationSummary {

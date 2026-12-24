@@ -1754,6 +1754,9 @@ export class RealtimePortfolioRuntime {
           ? { verifyManifestHash: input.verifyManifestHash }
           : {}),
       });
+      if (input.onCheckpointRestored !== undefined) {
+        await input.onCheckpointRestored(input.checkpoint);
+      }
 
       const validatedMinuteEvents = this.collectAndSortMinuteEvents(
         input.intradayMinuteEvents,

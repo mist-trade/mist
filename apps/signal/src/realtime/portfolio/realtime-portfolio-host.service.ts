@@ -1234,11 +1234,18 @@ export class RealtimePortfolioHostService
     input: RealtimeCheckpointHydrationInput,
   ): Promise<RealtimeHydrationSummary | null> {
     return this.runHydrationWithSuppressedCapture(async (runtime) => {
-      restorePluginStates(
-        this.statefulPluginBindings,
-        input.checkpoint.pluginStates,
-      );
-      return runtime.hydrateFromCheckpoint(input);
+      return runtime.hydrateFromCheckpoint({
+        ...input,
+        onCheckpointRestored: async (checkpoint) => {
+          restorePluginStates(
+            this.statefulPluginBindings,
+            checkpoint.pluginStates,
+          );
+          if (input.onCheckpointRestored !== undefined) {
+            await input.onCheckpointRestored(checkpoint);
+          }
+        },
+      });
     }, input.intradayMinuteEvents);
   }
 

@@ -72,6 +72,7 @@ export function collectStatefulPluginBindings(
   contextEvaluators: readonly ContextBlackboardEvaluator[],
 ): readonly StatefulPluginBinding[] {
   const seen = new Set<object>();
+  const seenStateKeys = new Set<string>();
   const bindings: StatefulPluginBinding[] = [];
 
   const register = (keyPrefix: string, raw: unknown): void => {
@@ -88,10 +89,20 @@ export function collectStatefulPluginBindings(
     if (seen.has(candidate)) {
       return;
     }
-    seen.add(candidate);
-    const key =
+    const explicitStateKey =
       typeof candidate.stateKey === 'string' && candidate.stateKey.trim()
         ? candidate.stateKey.trim()
+        : null;
+    if (explicitStateKey !== null && seenStateKeys.has(explicitStateKey)) {
+      return;
+    }
+    seen.add(candidate);
+    if (explicitStateKey !== null) {
+      seenStateKeys.add(explicitStateKey);
+    }
+    const key =
+      explicitStateKey !== null
+        ? explicitStateKey
         : typeof candidate.id === 'string' && candidate.id.trim()
           ? candidate.id.trim()
           : keyPrefix;
@@ -99,6 +110,9 @@ export function collectStatefulPluginBindings(
   };
 
   for (const cfg of strategies) {
+    if (cfg.crossSectionalPlugin) {
+      register(`cs:${cfg.strategyId}`, cfg.crossSectionalPlugin);
+    }
     (cfg.timeSeriesPlugins ?? []).forEach((entry, idx) =>
       register(`ts:${cfg.strategyId}:${idx}`, entry.plugin),
     );
