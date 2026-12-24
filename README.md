@@ -26,7 +26,7 @@ Mist is the core quantitative compute & market-data engine tailored for the **Ch
 - **Unified Strategy Evaluation Kernel (StrategyEvaluationKernel)**: Single push production pipeline ensuring that **live push ≡ simulation replay ≡ batch backtesting** incremental signals are 100% isomorphic.
 - **Dual-Timestamp Statutory Contract**: `signalTime` (decision confirmation time = sealed bar timestamp) and `pivotTime` (morphological extreme endpoint timestamp) are physically separated. Orders are executed on Next-Bar ($t_{fill} \ge t+1 > t_{signal}$), completely eliminating lookahead bias.
 - **Streaming Simulation Engine (libs/strategy/src/simulation)**: Push-drives simulation on sealed candles with single-direction SSE (`text/event-stream`) streaming for geometry commands and accumulated signals. Enforces strict local development isolation with automatic read-only replay fallback in production.
-- **Unified Trading Engine & Trading Manual Delivery**: Follows the two-layer unidirectional architecture (Signal Layer → Unified Trading Engine). The trading engine consolidates signal grouping (`groupSignals`), rule-pipeline arbitration (`TradingEngine`), event-sourced integer-li virtual ledger (`virtual_fill_events`), matching (`SimulatedBroker`), and formal Trading Manual rendering delivered across WeCom, Feishu, and Webhook channels. Real-ledger risk exits close strictly inside the trading engine without feeding back into the signal layer.
+- **Unified Trading Engine & Trading Manual Delivery**: Follows the two-layer unidirectional architecture (Signal Layer → Unified Trading Engine). The trading engine consolidates signal grouping (`groupSignals`), rule-pipeline arbitration (`TradingEngine`), event-sourced integer-li virtual ledger (`virtual_fill_events`), matching (`SimulatedBroker`), and formal Trading Manual rendering delivered across Feishu, Bark, and Webhook channels. Real-ledger risk exits close strictly inside the trading engine without feeding back into the signal layer.
 - **Authoritative Post-Close Sync & Checkpoint Audit**: Automatically ingests authoritative EOD K-lines to overwrite intraday data, backed by migration 034 checkpoint sync events for historical purity.
 
 ---
@@ -42,6 +42,8 @@ mist (NestJS Monorepo)
 │   └── test/                      # System integration & architectural guardrail tests
 └── libs/
     ├── chancore/                  # Pure math Chan Theory core library (fractal / wide Bi / Duan / Zhongshu / BSP)
+    ├── pacore/                    # Pure Price Action micro-geometry library (FVG / PinBar / LiquiditySweep)
+    ├── portfolio-engine/          # Multi-asset portfolio engine (blackboard, ledger, broker, rebalancer, checkpoint)
     ├── indicators/                # Rust nodejs-polars SIMD vectorized indicator library
     ├── strategy/                  # Signal evaluation kernel, decision flow, factor plugins, unified trading engine (aggregation/rules/ledger/matching/pipeline) & simulation engine
     ├── signal/                    # Realtime signal dispatch & registry client
@@ -80,7 +82,7 @@ Copy the env template:
 cp .env.example .env
 ```
 
-Run forward-only DB migrations (currently baseline `037_create_virtual_fill_events.sql`; `synchronize: true` is strictly forbidden):
+Run forward-only DB migrations (currently baseline `044_create_portfolio_state_checkpoints.sql`; `synchronize: true` is strictly forbidden):
 ```bash
 pnpm run db:migrate
 ```
@@ -96,9 +98,6 @@ pnpm run start:dev:signal
 
 # Notification gateway service (:8006)
 pnpm run start:dev:notification
-
-# Offline backtest worker (:8004, RPC :8005)
-pnpm run start:dev:backtest
 ```
 
 Service endpoints & health checks:
@@ -152,7 +151,7 @@ Docker Appliance Mesh
   ├── qmt-datasource             # QMT hardware bridge (port 9002 internal only)
   ├── mist-backend:8001          # Main API, market ingress, Chan geometry, inspections & collection
   ├── signal:8010 (RPC :9010)    # Realtime signal evaluation (in-process Chancore & evaluation kernel)
-  ├── notification:8006          # Multi-channel notification gateway (WeCom / Feishu / Webhook)
+  ├── notification:8006          # Multi-channel notification gateway (Feishu / Bark / Webhook)
   └── openobserve:5080           # OTLP unified telemetry (logs, metrics, traces)
 ```
 
