@@ -1,4 +1,13 @@
 import {
+  CausalLiquidityPool,
+  CausalPaAnalysisOptions,
+  CausalPaSnapshot,
+  CausalPoolOptions,
+  NormalizedGapOptions,
+  NormalizedGapZone,
+} from './causal-contracts';
+import { CausalPaEngine } from './causal-engine';
+import {
   FairValueGap,
   GapProjection,
   LiquiditySweep,
@@ -12,10 +21,12 @@ import {
   WickGap,
 } from './contracts';
 import { assertPaKSeries } from './internal/assert-pa-k-series';
+import { CausalLiquidityPoolDetector } from './internal/causal-liquidity-pool';
 import { FairValueGapDetector } from './internal/fair-value-gap';
 import { GapProjectionEngine } from './internal/gap-projections';
 import { LiquiditySweepDetector } from './internal/liquidity-sweep';
 import { NecklineProjectionEngine } from './internal/neckline-projections';
+import { NormalizedGapZoneDetector } from './internal/normalized-gap-zone';
 import { PinBarDetector } from './internal/pin-bar';
 import { WickGapDetector } from './internal/wick-gap';
 
@@ -163,5 +174,50 @@ export class PaCore {
     options?: PaAnalysisOptions,
   ): PaGeometryResult {
     return this.executeFullAnalysis(klines, options);
+  }
+
+  /**
+   * 严格因果流动性池检测（hard causal gate: confirmedAtIndex = pivotIndex + rightBars）
+   */
+  public static findCausalLiquidityPools(
+    klines: readonly PaK[],
+    options?: CausalPoolOptions,
+    asOfIndex?: number,
+  ): readonly CausalLiquidityPool[] {
+    assertPaKSeries(klines);
+    return CausalLiquidityPoolDetector.detect(klines, options, asOfIndex);
+  }
+
+  /**
+   * 严格因果归一化缺口检测（显式区分 INTRADAY_FVG 与 OVERNIGHT_GAP，支持 G0/G1/G2/G3）
+   */
+  public static findNormalizedGapZones(
+    klines: readonly PaK[],
+    options?: NormalizedGapOptions,
+    asOfIndex?: number,
+  ): readonly NormalizedGapZone[] {
+    assertPaKSeries(klines);
+    return NormalizedGapZoneDetector.detect(klines, options, asOfIndex);
+  }
+
+  /**
+   * 严格因果全量快照时间线（共享纯 JS Wilder ATR，逐 Bar 输出 Pool/Gap/Sweep）
+   */
+  public static buildCausalSnapshotTimeline(
+    klines: readonly PaK[],
+    options?: CausalPaAnalysisOptions,
+  ): readonly CausalPaSnapshot[] {
+    return CausalPaEngine.buildSnapshotTimeline(klines, options);
+  }
+
+  /**
+   * 计算截至指定索引 `asOfIndex` 的严格因果 PA 快照
+   */
+  public static analyzeCausalAt(
+    klines: readonly PaK[],
+    asOfIndex?: number,
+    options?: CausalPaAnalysisOptions,
+  ): CausalPaSnapshot {
+    return CausalPaEngine.analyzeAt(klines, asOfIndex, options);
   }
 }
