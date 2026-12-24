@@ -118,6 +118,9 @@ function createHarness(initialIso: string) {
     redis as any,
     handoff as any,
   );
+  const warnSpy = jest
+    .spyOn((service as any).logger, 'warn')
+    .mockImplementation(() => undefined);
 
   return {
     service,
@@ -128,6 +131,7 @@ function createHarness(initialIso: string) {
     redisStore,
     redisSet: redis.client.set,
     published,
+    warnSpy,
   };
 }
 
@@ -206,6 +210,19 @@ describe('OpeningAuctionCaptureService (Phase 4B)', () => {
     const sampleKey = buildOpeningAuctionRedisKey(DAY, 'qmt', 3);
     expect(h.redisStore.get(sampleKey)?.ttl).toBe(
       OPENING_AUCTION_REDIS_TTL_SECONDS,
+    );
+    const auctionLogs = h.warnSpy.mock.calls
+      .map((call) => call[0] as string)
+      .filter((msg) => msg.startsWith('auction_snapshot '))
+      .map(
+        (msg) =>
+          JSON.parse(
+            msg.slice('auction_snapshot '.length),
+          ) as OpeningAuctionBatchV1,
+      );
+    expect(auctionLogs.filter((b) => b.phase === 'OPEN_0925')).toEqual([batch]);
+    expect(auctionLogs.filter((b) => b.phase === 'PREVIEW_0922')).toHaveLength(
+      1,
     );
   });
 
@@ -297,6 +314,12 @@ describe('OpeningAuctionCaptureService (Phase 4B)', () => {
     expect(goldQuote.unmatchedSide).toBe('BUY');
     expect(goldQuote.unmatchedLots).toBe(120);
     expect(goldQuote.iopvLi).toBe('7400');
+    expect(h.warnSpy).toHaveBeenCalledTimes(1);
+    const loggedPreview = h.warnSpy.mock.calls[0][0] as string;
+    expect(loggedPreview.startsWith('auction_snapshot ')).toBe(true);
+    expect(JSON.parse(loggedPreview.slice('auction_snapshot '.length))).toEqual(
+      h.published[0],
+    );
   });
 
   it('never emits empty OPEN_0925 when cold-started after 09:30 and isolates capture failures from product sink', async () => {

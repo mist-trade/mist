@@ -241,6 +241,7 @@ export class OpeningAuctionCaptureService
       if (this.handoff?.publishOpeningAuction) {
         await this.handoff.publishOpeningAuction(batch);
       }
+      this.logger.warn(`auction_snapshot ${JSON.stringify(batch)}`);
       this.previewEmitted = true;
     } catch (error) {
       this.logger.warn(
@@ -309,6 +310,7 @@ export class OpeningAuctionCaptureService
       if (this.handoff?.publishOpeningAuction) {
         await this.handoff.publishOpeningAuction(batch);
       }
+      this.logger.warn(`auction_snapshot ${JSON.stringify(batch)}`);
       this.openEmitted = true;
     } catch (error) {
       this.logger.warn(
