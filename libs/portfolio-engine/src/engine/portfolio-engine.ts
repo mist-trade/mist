@@ -80,6 +80,17 @@ import type {
   PortfolioStepResult,
   RegisteredStrategyConfig,
 } from './engine.types';
+import {
+  EXECUTION_MODE,
+  INTENT_MODE,
+  INTENT_SOURCE,
+  LOCKOUT_RULE_KIND,
+  NETTING_MODE,
+  OPINION_ACTION,
+  POSITION_LIFECYCLE,
+  SIGNAL_INTENT,
+  TICK_KIND,
+} from '../contracts/domain.constants';
 
 interface PendingNextBarBatch {
   readonly signalTime: Date;
@@ -119,7 +130,7 @@ const EMPTY_LOCKED_MIN_WEIGHTS: ReadonlyMap<SecurityCode, number> = new Map<
 >();
 
 function isPositiveAlphaIntent(intent: TargetIntent): boolean {
-  if (intent.source !== 'ALPHA' || intent.urgentRiskCut === true) {
+  if (intent.source !== INTENT_SOURCE.ALPHA || intent.urgentRiskCut === true) {
     return false;
   }
   if (intent.targetWeight !== undefined) {
@@ -700,7 +711,7 @@ export class PortfolioEngine {
       this.enableSkipTickFastPath &&
       !isFirstTick &&
       !isNewTradingDay &&
-      slice.tickKind !== 'MARKET_CLOSE_1500' &&
+      slice.tickKind !== TICK_KIND.MARKET_CLOSE_1500 &&
       !this.decisionTickSet.has(slice.tickKind) &&
       this.pendingNextBarBatch === null &&
       !this.broker.hasDeferredSellOrders() &&
@@ -789,7 +800,7 @@ export class PortfolioEngine {
     // 未携带 Bar 的纯日线标的（如 09:35 5m 切片中的日线买单）保留在 pendingNextBarBatch 中，
     // 同日已在日内切片出现过的标的（或同日刚挂起委托）不在当日 MARKET_CLOSE_1500 回溯成交。
     if (
-      this.executionMode === 'next_bar_open' &&
+      this.executionMode === EXECUTION_MODE.NEXT_BAR_OPEN &&
       (this.pendingNextBarBatch !== null || this.broker.hasDeferredSellOrders())
     ) {
       const { executable, remaining } =
@@ -805,7 +816,7 @@ export class PortfolioEngine {
         this.broker
           .getDeferredSellOrders()
           .some((deferred) =>
-            frozenSlice.tickKind === 'MARKET_CLOSE_1500'
+            frozenSlice.tickKind === TICK_KIND.MARKET_CLOSE_1500
               ? !this.intradayTickCodesOnCurrentDay.has(
                   deferred.order.securityCode,
                 )
@@ -876,7 +887,7 @@ export class PortfolioEngine {
     // [3A] 跨策略资金仲裁
     const ledgerBeforeSells = this.ledger.snapshot(frozenSlice.effectiveTime);
     const assumePostDayCloseUnlocked =
-      this.executionMode === 'next_bar_open' &&
+      this.executionMode === EXECUTION_MODE.NEXT_BAR_OPEN &&
       isEndOfDayNextBarTick(frozenSlice);
     const planningLedger = assumePostDayCloseUnlocked
       ? createPostDayCloseUnlockedSnapshot(ledgerBeforeSells)
@@ -915,8 +926,8 @@ export class PortfolioEngine {
             strategyId: cfg.strategyId,
             securityCode: heldCode,
             effectiveTime: new Date(frozenSlice.effectiveTime.getTime()),
-            source: 'ALPHA',
-            mode: 'WEIGHT',
+            source: INTENT_SOURCE.ALPHA,
+            mode: INTENT_MODE.WEIGHT,
             targetWeight: lockedFloor,
             priorityScore: 0,
             reason: directive.reason,
@@ -1048,7 +1059,7 @@ export class PortfolioEngine {
         : Object.freeze([...finalIntentsByKey.values()]);
 
     // [5] -> [6] -> [7]：按撮合口径立即执行（same_bar_close）或挂起至下一根 Bar 开盘（next_bar_open）
-    if (this.executionMode === 'same_bar_close') {
+    if (this.executionMode === EXECUTION_MODE.SAME_BAR_CLOSE) {
       const round = this.executeTwoPhaseSameBar(
         frozenSlice,
         finalIntents,
@@ -1102,7 +1113,7 @@ export class PortfolioEngine {
     }
 
     // 收盘时触发日终结算（物理与逻辑 T+1 解冻 + 滚存昨日收盘价）
-    if (frozenSlice.tickKind === 'MARKET_CLOSE_1500') {
+    if (frozenSlice.tickKind === TICK_KIND.MARKET_CLOSE_1500) {
       this.ledger.settleDayClose(frozenSlice.effectiveTime);
       this.broker.settleDayClose();
       this.lastSettledTradingDay = tradingDay;
@@ -1289,8 +1300,8 @@ export class PortfolioEngine {
         for (const entry of cfg.timeSeriesPlugins) {
           const opinion = await entry.plugin.evaluate(ctx, entry.params);
           if (
-            opinion.action === 'NEUTRAL' &&
-            entry.signalIntent !== 'RISK_CUT'
+            opinion.action === OPINION_ACTION.NEUTRAL &&
+            entry.signalIntent !== SIGNAL_INTENT.RISK_CUT
           ) {
             continue;
           }
@@ -1342,7 +1353,7 @@ export class PortfolioEngine {
 
     // 休眠策略的 UNTIL_SIGNAL_RESETS 锁不得因未唤醒而被误释放
     for (const lock of this.lockoutRegistry.getActiveLocks()) {
-      if (lock.rule.kind !== 'UNTIL_SIGNAL_RESETS') {
+      if (lock.rule.kind !== LOCKOUT_RULE_KIND.UNTIL_SIGNAL_RESETS) {
         continue;
       }
       const decoded = decodeStrategySecurityKey(lock.encodedKey);
@@ -1362,7 +1373,7 @@ export class PortfolioEngine {
     for (const logical of ledger.logicalPositions.values()) {
       if (
         logical.strategyId === strategyId &&
-        logical.lifecycleState === 'OPENED' &&
+        logical.lifecycleState === POSITION_LIFECYCLE.OPENED &&
         logical.shares > 0
       ) {
         held.add(logical.securityCode);
@@ -1395,7 +1406,7 @@ export class PortfolioEngine {
       strategyId: allocation.strategyId,
       securityCode: allocation.securityCode,
       effectiveTime: new Date(slice.effectiveTime.getTime()),
-      source: 'ALPHA',
+      source: INTENT_SOURCE.ALPHA,
       mode: allocation.mode,
       targetWeight: allocation.targetWeight,
       priorityScore: allocation.priorityScore,
@@ -1430,8 +1441,8 @@ export class PortfolioEngine {
 
     // 可选 INTERNAL_NETTING：仅对与卖单同标的的跨策略买单基于现有真现金先行内部相抵
     if (
-      this.broker.nettingMode === 'INTERNAL_NETTING' &&
-      this.ledger.nettingMode === 'INTERNAL_NETTING' &&
+      this.broker.nettingMode === NETTING_MODE.INTERNAL_NETTING &&
+      this.ledger.nettingMode === NETTING_MODE.INTERNAL_NETTING &&
       plannedSellOrders.length > 0
     ) {
       for (const sell of plannedSellOrders) {
@@ -1440,7 +1451,7 @@ export class PortfolioEngine {
       const oppositeBuyIntents = finalIntents.filter(
         (intent) =>
           nettingCandidateCodes.has(intent.securityCode) &&
-          intent.source === 'ALPHA' &&
+          intent.source === INTENT_SOURCE.ALPHA &&
           !intent.urgentRiskCut &&
           intent.targetWeight !== undefined &&
           intent.targetWeight > 0,
@@ -1458,7 +1469,7 @@ export class PortfolioEngine {
             sellOrders: plannedSellOrders,
             buyOrders: nettingBuyOrders,
             ledger: this.ledger,
-            executionModeOverride: 'same_bar_close',
+            executionModeOverride: EXECUTION_MODE.SAME_BAR_CLOSE,
           });
           nettingFills = nettingResult.nettingFills;
           sellOrdersForExternal = nettingResult.remainingSellOrders;
@@ -1478,7 +1489,7 @@ export class PortfolioEngine {
       slice,
       orders: sellOrdersForExternal,
       ledger: this.ledger,
-      executionModeOverride: 'same_bar_close',
+      executionModeOverride: EXECUTION_MODE.SAME_BAR_CLOSE,
     });
 
     this.syncExitStateStoreAfterSells(
@@ -1501,7 +1512,7 @@ export class PortfolioEngine {
       slice,
       orders: buyOrders,
       ledger: this.ledger,
-      executionModeOverride: 'same_bar_close',
+      executionModeOverride: EXECUTION_MODE.SAME_BAR_CLOSE,
     });
 
     return {
@@ -1532,15 +1543,15 @@ export class PortfolioEngine {
 
     if (
       pending !== null &&
-      this.broker.nettingMode === 'INTERNAL_NETTING' &&
-      this.ledger.nettingMode === 'INTERNAL_NETTING' &&
+      this.broker.nettingMode === NETTING_MODE.INTERNAL_NETTING &&
+      this.ledger.nettingMode === NETTING_MODE.INTERNAL_NETTING &&
       plannedSellOrders.length > 0
     ) {
       const sellCodes = new Set(plannedSellOrders.map((s) => s.securityCode));
       const oppositeIntents = pending.finalIntents.filter(
         (intent) =>
           sellCodes.has(intent.securityCode) &&
-          intent.source === 'ALPHA' &&
+          intent.source === INTENT_SOURCE.ALPHA &&
           !intent.urgentRiskCut &&
           intent.targetWeight !== undefined &&
           intent.targetWeight > 0,
@@ -1558,7 +1569,7 @@ export class PortfolioEngine {
             sellOrders: plannedSellOrders,
             buyOrders: candidateBuys,
             ledger: this.ledger,
-            executionModeOverride: 'next_bar_open',
+            executionModeOverride: EXECUTION_MODE.NEXT_BAR_OPEN,
           });
           nettingFills = nettingResult.nettingFills;
           sellOrdersForExternal = nettingResult.remainingSellOrders;
@@ -1578,7 +1589,7 @@ export class PortfolioEngine {
       slice,
       orders: sellOrdersForExternal,
       ledger: this.ledger,
-      executionModeOverride: 'next_bar_open',
+      executionModeOverride: EXECUTION_MODE.NEXT_BAR_OPEN,
     });
 
     this.syncExitStateStoreAfterSells(
@@ -1639,7 +1650,7 @@ export class PortfolioEngine {
       slice,
       orders: buyOrders,
       ledger: this.ledger,
-      executionModeOverride: 'next_bar_open',
+      executionModeOverride: EXECUTION_MODE.NEXT_BAR_OPEN,
     });
 
     const settlementDay = formatShanghaiTradingDay(slice.effectiveTime);
@@ -1802,8 +1813,8 @@ export class PortfolioEngine {
 
   private recordIntradayTickCodes(slice: PanelSlice): void {
     if (
-      slice.tickKind === 'BAR_CLOSE_5M' ||
-      slice.tickKind === 'BAR_CLOSE_30M'
+      slice.tickKind === TICK_KIND.BAR_CLOSE_5M ||
+      slice.tickKind === TICK_KIND.BAR_CLOSE_30M
     ) {
       for (const securityCode of slice.barsBySecurity.keys()) {
         this.intradayTickCodesOnCurrentDay.add(securityCode);
@@ -1824,7 +1835,7 @@ export class PortfolioEngine {
       securityCode: SecurityCode,
       strategyId: StrategyId,
     ): boolean => {
-      if (slice.tickKind === 'MARKET_CLOSE_1500') {
+      if (slice.tickKind === TICK_KIND.MARKET_CLOSE_1500) {
         if (this.intradayTickCodesOnCurrentDay.has(securityCode)) {
           return false;
         }
@@ -1980,7 +1991,10 @@ export class PortfolioEngine {
   ): ReadonlyMap<string, number> {
     const map = new Map<string, number>();
     for (const [encodedKey, logical] of ledger.logicalPositions) {
-      if (logical.lifecycleState === 'OPENED' && logical.shares > 0) {
+      if (
+        logical.lifecycleState === POSITION_LIFECYCLE.OPENED &&
+        logical.shares > 0
+      ) {
         map.set(encodedKey, logical.shares);
       }
     }
@@ -2012,7 +2026,8 @@ export class PortfolioEngine {
       const prevShares = preSellSharesByKey.get(encodedKey) ?? 0;
       const postLogical = this.ledger.getLogicalPosition(key);
       const remainingShares =
-        postLogical !== undefined && postLogical.lifecycleState === 'OPENED'
+        postLogical !== undefined &&
+        postLogical.lifecycleState === POSITION_LIFECYCLE.OPENED
           ? postLogical.shares
           : 0;
 
@@ -2046,11 +2061,12 @@ export class PortfolioEngine {
 }
 
 function isEndOfDayNextBarTick(slice: PanelSlice): boolean {
-  if (slice.tickKind === 'MARKET_CLOSE_1500') {
+  if (slice.tickKind === TICK_KIND.MARKET_CLOSE_1500) {
     return true;
   }
   return (
-    (slice.tickKind === 'BAR_CLOSE_5M' || slice.tickKind === 'BAR_CLOSE_30M') &&
+    (slice.tickKind === TICK_KIND.BAR_CLOSE_5M ||
+      slice.tickKind === TICK_KIND.BAR_CLOSE_30M) &&
     isAtOrAfterShanghai1500(slice.effectiveTime)
   );
 }

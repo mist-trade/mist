@@ -15,6 +15,16 @@ import {
   type TargetIntent,
 } from '../contracts/types';
 import { InvalidArbiterConfigError } from '../portfolio-engine.errors';
+import {
+  ARBITER_ERROR_MSG,
+  ARBITER_FIELD,
+  ARBITER_PREEMPTION_MODE,
+  ARBITER_REASON,
+  ARBITER_REGIME_EXIT_MODE,
+  INTENT_MODE,
+  INTENT_SOURCE,
+  POSITION_LIFECYCLE,
+} from '../contracts/domain.constants';
 
 const RATIO_EPSILON = 1e-12;
 const SCALE = 1_000_000_000_000;
@@ -134,7 +144,7 @@ function computeExposure(
   for (const pos of ledger.logicalPositions.values()) {
     const skip =
       pos.strategyId !== strategyId ||
-      pos.lifecycleState !== 'OPENED' ||
+      pos.lifecycleState !== POSITION_LIFECYCLE.OPENED ||
       pos.shares <= 0;
     if (skip) continue;
     active = true;
@@ -180,14 +190,14 @@ function analyzeIntents(
   for (const it of intents ?? []) {
     const w = it.targetWeight;
     if (
-      it.source === 'ALPHA' &&
+      it.source === INTENT_SOURCE.ALPHA &&
       !it.urgentRiskCut &&
       w !== undefined &&
       Number.isFinite(w) &&
       w > 0
     ) {
       triggering = true;
-      if (it.mode === 'EVENT') hasEvent = true;
+      if (it.mode === INTENT_MODE.EVENT) hasEvent = true;
       codes.add(it.securityCode);
       alphaSum += w;
     }
@@ -259,17 +269,20 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
 
   constructor(options: PriorityStrategyBudgetArbiterOptions) {
     if (!options || typeof options !== 'object')
-      fail('PriorityStrategyBudgetArbiter options must be an object');
+      fail(ARBITER_ERROR_MSG.OPTIONS_OBJECT);
     if (!Array.isArray(options.rules) || options.rules.length === 0) {
-      fail('PriorityStrategyBudgetArbiter requires at least one strategy rule');
+      fail(ARBITER_ERROR_MSG.MIN_ONE_RULE);
     }
     const mode = options.preemptionMode ?? DEFAULT_PREEMPTION_MODE;
-    if (mode !== 'FREEZE_NEW_ONLY' && mode !== 'PREEMPT_LIQUIDATE')
+    if (
+      mode !== ARBITER_PREEMPTION_MODE.FREEZE_NEW_ONLY &&
+      mode !== ARBITER_PREEMPTION_MODE.PREEMPT_LIQUIDATE
+    )
       fail(`Invalid preemptionMode: ${String(mode)}`);
     this.preemptionMode = mode;
     this.totalBudgetRatio = clampRatio(
       options.totalBudgetRatio ?? 1.0,
-      'totalBudgetRatio',
+      ARBITER_FIELD.TOTAL_BUDGET_RATIO,
     );
 
     const normalized = options.rules.map((rule, i) => {
@@ -288,8 +301,8 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
       }
       if (
         rule.preemptLowerMode !== undefined &&
-        rule.preemptLowerMode !== 'FREEZE_NEW_ONLY' &&
-        rule.preemptLowerMode !== 'PREEMPT_LIQUIDATE'
+        rule.preemptLowerMode !== ARBITER_PREEMPTION_MODE.FREEZE_NEW_ONLY &&
+        rule.preemptLowerMode !== ARBITER_PREEMPTION_MODE.PREEMPT_LIQUIDATE
       ) {
         fail(
           `rules[${i}].preemptLowerMode must be FREEZE_NEW_ONLY or PREEMPT_LIQUIDATE, got ${String(rule.preemptLowerMode)}`,
@@ -297,8 +310,8 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
       }
       if (
         rule.quotaExhaustedMode !== undefined &&
-        rule.quotaExhaustedMode !== 'FREEZE_NEW_ONLY' &&
-        rule.quotaExhaustedMode !== 'PREEMPT_LIQUIDATE'
+        rule.quotaExhaustedMode !== ARBITER_PREEMPTION_MODE.FREEZE_NEW_ONLY &&
+        rule.quotaExhaustedMode !== ARBITER_PREEMPTION_MODE.PREEMPT_LIQUIDATE
       ) {
         fail(
           `rules[${i}].quotaExhaustedMode must be FREEZE_NEW_ONLY or PREEMPT_LIQUIDATE, got ${String(rule.quotaExhaustedMode)}`,
@@ -306,8 +319,8 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
       }
       if (
         rule.regimeExitMode !== undefined &&
-        rule.regimeExitMode !== 'FREEZE_NEW_ONLY' &&
-        rule.regimeExitMode !== 'LIQUIDATE_NON_LOCKED'
+        rule.regimeExitMode !== ARBITER_PREEMPTION_MODE.FREEZE_NEW_ONLY &&
+        rule.regimeExitMode !== ARBITER_REGIME_EXIT_MODE.LIQUIDATE_NON_LOCKED
       ) {
         fail(
           `rules[${i}].regimeExitMode must be FREEZE_NEW_ONLY or LIQUIDATE_NON_LOCKED, got ${String(rule.regimeExitMode)}`,
@@ -339,10 +352,10 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
     input: StrategyBudgetArbiterInput,
   ): ReadonlyMap<StrategyId, StrategyBudgetDirective> {
     if (!input || typeof input !== 'object')
-      fail('StrategyBudgetArbiterInput must be a non-null object');
+      fail(ARBITER_ERROR_MSG.INPUT_OBJECT);
     if (!input.slice || !input.slice.blackboard)
-      fail('StrategyBudgetArbiterInput.slice must contain a valid blackboard');
-    if (!input.ledger) fail('StrategyBudgetArbiterInput.ledger is required');
+      fail(ARBITER_ERROR_MSG.SLICE_BLACKBOARD);
+    if (!input.ledger) fail(ARBITER_ERROR_MSG.LEDGER_REQUIRED);
     const { slice, ledger, alphaIntentsByStrategy } = input;
     for (const code of slice.barsBySecurity.keys())
       assertValidSecurityCode(code);
@@ -359,7 +372,10 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
       if (!deps || deps.length === 0) return [];
       const openStrategies = new Set<StrategyId>();
       for (const pos of ledger.logicalPositions.values()) {
-        if (pos.lifecycleState === 'OPENED' && pos.shares > 0) {
+        if (
+          pos.lifecycleState === POSITION_LIFECYCLE.OPENED &&
+          pos.shares > 0
+        ) {
           openStrategies.add(pos.strategyId);
         }
       }
@@ -399,7 +415,7 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
       const base = preemptedBy
         ? `preempted_by:${preemptedBy}`
         : 'quota_exhausted';
-      const liq = effectiveMode === 'PREEMPT_LIQUIDATE';
+      const liq = effectiveMode === ARBITER_PREEMPTION_MODE.PREEMPT_LIQUIDATE;
       const r = liq ? stats.locked : stats.held;
       const reason = `${base}:${liq ? 'preempt_liquidate' : 'freeze_new_only'}`;
       emit(rule.strategyId, r, false, reason, liq, effectiveMode);
@@ -433,7 +449,10 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
 
         if (!ok || capUnits <= 0n) {
           const rsn = ok ? 'zero_budget_ratio' : 'regime_blocked';
-          if (rule.regimeExitMode === 'LIQUIDATE_NON_LOCKED') {
+          if (
+            rule.regimeExitMode ===
+            ARBITER_REGIME_EXIT_MODE.LIQUIDATE_NON_LOCKED
+          ) {
             emit(sid, stats.locked, false, rsn, true);
             deduct(toUnits(stats.locked));
           } else {
@@ -453,7 +472,7 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
         const dem = analyzeIntents(intents, stats, capUnits);
         if (!dem.triggering && !stats.active) {
           const idleU = capUnits < tierEntryRem ? capUnits : tierEntryRem;
-          grant(sid, idleU, stats.locked, 'idle_ready');
+          grant(sid, idleU, stats.locked, ARBITER_REASON.IDLE_READY);
           continue;
         }
         const excl = rule.exclusiveOnActive ?? desired >= 1.0 - RATIO_EPSILON;
@@ -481,7 +500,12 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
         }
         if (cur.isExclusive) {
           const gU = cur.capUnits < remUnits ? cur.capUnits : remUnits;
-          grant(cur.rule.strategyId, gU, cur.stats.locked, 'active_granted');
+          grant(
+            cur.rule.strategyId,
+            gU,
+            cur.stats.locked,
+            ARBITER_REASON.ACTIVE_GRANTED,
+          );
           remUnits = 0n;
           preemptedBy = cur.rule.strategyId;
           preemptedByMode = cur.rule.preemptLowerMode ?? this.preemptionMode;
@@ -504,7 +528,7 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
               it.rule.strategyId,
               it.allocUnits,
               it.stats.locked,
-              'active_granted',
+              ARBITER_REASON.ACTIVE_GRANTED,
             );
         }
         deduct(allocSum > heldSum ? allocSum : heldSum);
@@ -518,7 +542,7 @@ export class PriorityStrategyBudgetArbiter implements StrategyBudgetArbiter {
     for (const id of alphaIntentsByStrategy.keys()) {
       assertValidStrategyId(id);
       if (!this.knownStrategies.has(id))
-        emit(id, 0, false, 'unregistered_strategy');
+        emit(id, 0, false, ARBITER_REASON.UNREGISTERED_STRATEGY);
     }
     return directives;
   }

@@ -1,5 +1,9 @@
 import type { Li } from '@app/strategy';
 import { InvalidEntryAnchorEnvelopeError } from '../portfolio-engine.errors';
+import {
+  CHECKPOINT_DECIMAL_RADIX,
+  ENVELOPE_FIELD,
+} from '../contracts/domain.constants';
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonObject | JsonArray;
@@ -286,27 +290,33 @@ function decodeLiString(raw: unknown, field: string, allowZero: boolean): Li {
 export function createEntryAnchorEnvelope(
   input: EntryAnchorEnvelope,
 ): EntryAnchorEnvelope {
-  assertPlainObjectRecord(input, 'EntryAnchorEnvelope');
-  assertAllowedKeys(input, ALLOWED_ENVELOPE_KEYS, 'EntryAnchorEnvelope');
+  assertPlainObjectRecord(input, ENVELOPE_FIELD.ENVELOPE);
+  assertAllowedKeys(input, ALLOWED_ENVELOPE_KEYS, ENVELOPE_FIELD.ENVELOPE);
 
-  assertPositiveLi(input.signalAnchorPriceLi, 'signalAnchorPriceLi');
+  assertPositiveLi(
+    input.signalAnchorPriceLi,
+    ENVELOPE_FIELD.SIGNAL_ANCHOR_PRICE_LI,
+  );
   if (input.initialDefensePriceLi !== undefined) {
-    assertPositiveLi(input.initialDefensePriceLi, 'initialDefensePriceLi');
+    assertPositiveLi(
+      input.initialDefensePriceLi,
+      ENVELOPE_FIELD.INITIAL_DEFENSE_PRICE_LI,
+    );
   }
   if (input.entryLowLi !== undefined) {
-    assertPositiveLi(input.entryLowLi, 'entryLowLi');
+    assertPositiveLi(input.entryLowLi, ENVELOPE_FIELD.ENTRY_LOW_LI);
   }
   if (input.atr0Li !== undefined) {
-    assertNonNegativeLi(input.atr0Li, 'atr0Li');
+    assertNonNegativeLi(input.atr0Li, ENVELOPE_FIELD.ATR0_LI);
   }
   assertValidOriginPluginId(input.originPluginId);
 
   let clonedCustom: Readonly<JsonObject> | undefined;
   if (input.custom !== undefined) {
-    assertPlainObjectRecord(input.custom, 'custom');
+    assertPlainObjectRecord(input.custom, ENVELOPE_FIELD.CUSTOM);
     clonedCustom = validateAndClonePureJsonValue(
       input.custom,
-      'custom',
+      ENVELOPE_FIELD.CUSTOM,
       new Set<object>(),
     ) as Readonly<JsonObject>;
   }
@@ -343,15 +353,21 @@ export function encodeEntryAnchorEnvelopeJson(
   const validated = createEntryAnchorEnvelope(envelope);
   const encoded: SerializedEntryAnchorEnvelope = {
     schemaVersion: ENVELOPE_SCHEMA_VERSION,
-    signalAnchorPriceLi: validated.signalAnchorPriceLi.toString(10),
+    signalAnchorPriceLi: validated.signalAnchorPriceLi.toString(
+      CHECKPOINT_DECIMAL_RADIX,
+    ),
     ...(validated.initialDefensePriceLi !== undefined
-      ? { initialDefensePriceLi: validated.initialDefensePriceLi.toString(10) }
+      ? {
+          initialDefensePriceLi: validated.initialDefensePriceLi.toString(
+            CHECKPOINT_DECIMAL_RADIX,
+          ),
+        }
       : {}),
     ...(validated.entryLowLi !== undefined
-      ? { entryLowLi: validated.entryLowLi.toString(10) }
+      ? { entryLowLi: validated.entryLowLi.toString(CHECKPOINT_DECIMAL_RADIX) }
       : {}),
     ...(validated.atr0Li !== undefined
-      ? { atr0Li: validated.atr0Li.toString(10) }
+      ? { atr0Li: validated.atr0Li.toString(CHECKPOINT_DECIMAL_RADIX) }
       : {}),
     originPluginId: validated.originPluginId,
     ...(validated.custom !== undefined ? { custom: validated.custom } : {}),
@@ -365,11 +381,11 @@ export function encodeEntryAnchorEnvelopeJson(
 export function decodeEntryAnchorEnvelopeJson(
   input: unknown,
 ): EntryAnchorEnvelope {
-  assertPlainObjectRecord(input, 'SerializedEntryAnchorEnvelope');
+  assertPlainObjectRecord(input, ENVELOPE_FIELD.SERIALIZED_ENVELOPE);
   assertAllowedKeys(
     input,
     ALLOWED_SERIALIZED_KEYS,
-    'SerializedEntryAnchorEnvelope',
+    ENVELOPE_FIELD.SERIALIZED_ENVELOPE,
   );
 
   if (input.schemaVersion !== ENVELOPE_SCHEMA_VERSION) {
@@ -380,24 +396,24 @@ export function decodeEntryAnchorEnvelopeJson(
 
   const signalAnchorPriceLi = decodeLiString(
     input.signalAnchorPriceLi,
-    'signalAnchorPriceLi',
+    ENVELOPE_FIELD.SIGNAL_ANCHOR_PRICE_LI,
     false,
   );
   const initialDefensePriceLi =
     input.initialDefensePriceLi !== undefined
       ? decodeLiString(
           input.initialDefensePriceLi,
-          'initialDefensePriceLi',
+          ENVELOPE_FIELD.INITIAL_DEFENSE_PRICE_LI,
           false,
         )
       : undefined;
   const entryLowLi =
     input.entryLowLi !== undefined
-      ? decodeLiString(input.entryLowLi, 'entryLowLi', false)
+      ? decodeLiString(input.entryLowLi, ENVELOPE_FIELD.ENTRY_LOW_LI, false)
       : undefined;
   const atr0Li =
     input.atr0Li !== undefined
-      ? decodeLiString(input.atr0Li, 'atr0Li', true)
+      ? decodeLiString(input.atr0Li, ENVELOPE_FIELD.ATR0_LI, true)
       : undefined;
 
   assertValidOriginPluginId(input.originPluginId);

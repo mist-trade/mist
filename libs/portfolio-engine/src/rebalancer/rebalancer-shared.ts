@@ -33,6 +33,19 @@ import {
 } from '../contracts/types';
 import { SHARED_CASH_POOL_KEY } from '../ledger/ledger.types';
 import { InvalidRebalancerConfigError } from '../portfolio-engine.errors';
+import {
+  ALLOCATION_POLICY,
+  DECISION_KIND,
+  INTENT_MODE,
+  INTENT_SOURCE,
+  ORDER_PRIORITY_RANK,
+  ORDER_SIDE,
+  POSITION_LIFECYCLE,
+  REASON_SEPARATOR,
+  TICK_KIND,
+  TICK_PERIOD_MINUTES,
+  WEIGHT_BASE,
+} from '../contracts/domain.constants';
 
 export const REBALANCER_WEIGHT_EPSILON = 1e-12;
 export const DEFAULT_REBALANCER_LOT_SIZE =
@@ -116,20 +129,23 @@ export interface BuyFeeResolutionOptions {
 
 function defaultPeriodForTick(tickKind: EngineTickKind): number {
   switch (tickKind) {
-    case 'BAR_CLOSE_5M':
-      return 5;
-    case 'BAR_CLOSE_30M':
-      return 30;
-    case 'MARKET_OPEN_0930':
-    case 'EOD_SENTINEL_1430':
-    case 'EOD_SENTINEL_1450':
-    case 'MARKET_CLOSE_1500':
-      return 1440;
+    case TICK_KIND.BAR_CLOSE_5M:
+      return TICK_PERIOD_MINUTES.FIVE_MIN;
+    case TICK_KIND.BAR_CLOSE_30M:
+      return TICK_PERIOD_MINUTES.THIRTY_MIN;
+    case TICK_KIND.MARKET_OPEN_0930:
+    case TICK_KIND.EOD_SENTINEL_1430:
+    case TICK_KIND.EOD_SENTINEL_1450:
+    case TICK_KIND.MARKET_CLOSE_1500:
+      return TICK_PERIOD_MINUTES.DAILY;
   }
 }
 
 export function isExplicitExitIntent(intent: TargetIntent): boolean {
-  if (intent.source === 'RISK_EXIT' || intent.urgentRiskCut === true) {
+  if (
+    intent.source === INTENT_SOURCE.RISK_EXIT ||
+    intent.urgentRiskCut === true
+  ) {
     return true;
   }
   if (intent.scaleCurrentPosition !== undefined) {
@@ -221,7 +237,10 @@ export function assertValidRatioInRange(
 export function assertValidCashShortfallPolicy(
   policy: CashShortfallPolicy,
 ): CashShortfallPolicy {
-  if (policy !== 'PRO_RATA_SCALE' && policy !== 'PRIORITY_TRUNCATE') {
+  if (
+    policy !== ALLOCATION_POLICY.PRO_RATA_SCALE &&
+    policy !== ALLOCATION_POLICY.PRIORITY_TRUNCATE
+  ) {
     throw new InvalidRebalancerConfigError(
       `Invalid cashShortfallPolicy: ${String(policy)}`,
     );
@@ -325,7 +344,7 @@ export function computeStrategyEquityLi(
   for (const logical of ledger.logicalPositions.values()) {
     if (
       logical.strategyId !== strategyId ||
-      logical.lifecycleState !== 'OPENED' ||
+      logical.lifecycleState !== POSITION_LIFECYCLE.OPENED ||
       logical.shares <= 0
     ) {
       continue;
@@ -348,10 +367,10 @@ export function resolveEquityBaseLi(
   weightBase: EquityWeightBase,
   useOpenPrice = false,
 ): Li {
-  if (weightBase === 'PORTFOLIO_EQUITY') {
+  if (weightBase === WEIGHT_BASE.PORTFOLIO_EQUITY) {
     return computeTotalPortfolioEquityLi(slice, ledger, useOpenPrice);
   }
-  if (weightBase === 'STRATEGY_EQUITY') {
+  if (weightBase === WEIGHT_BASE.STRATEGY_EQUITY) {
     return computeStrategyEquityLi(strategyId, slice, ledger, useOpenPrice);
   }
   // AUTO: SHARED_POOL uses total portfolio equity; ISOLATED uses strategy equity
@@ -367,16 +386,16 @@ export function resolveEquityBaseLi(
  * `(URGENT_RISK_CUT > EXIT > SELL > BUY, priorityScore DESC, securityCode ASC, strategyId ASC)`。
  */
 export function orderActionPriorityRank(order: OrderRequest): number {
-  if (order.side === 'SELL') {
+  if (order.side === ORDER_SIDE.SELL) {
     if (order.urgentRiskCut === true) {
       return 0;
     }
-    if (order.intentSource === 'RISK_EXIT') {
+    if (order.intentSource === INTENT_SOURCE.RISK_EXIT) {
       return 1;
     }
     return 2;
   }
-  return 3;
+  return ORDER_PRIORITY_RANK.RISK_EXIT_ORDER;
 }
 
 export function compareOrderRequestsDeterministic(
@@ -581,11 +600,14 @@ export function consolidateIntentsByKey(
         if (intent.urgentRiskCut === true) {
           urgentRiskCut = true;
         }
-        if (intent.source === 'RISK_EXIT') {
+        if (intent.source === INTENT_SOURCE.RISK_EXIT) {
           isRiskExitSource = true;
         }
         const score =
-          intent.priorityScore ?? (intent.urgentRiskCut ? 1_000_000 : 0);
+          intent.priorityScore ??
+          (intent.urgentRiskCut
+            ? ORDER_PRIORITY_RANK.URGENT_RISK_CUT_BONUS
+            : 0);
         if (
           score > maxPriority ||
           (intent.urgentRiskCut && !primary.urgentRiskCut)
@@ -603,7 +625,7 @@ export function consolidateIntentsByKey(
           strategyId: group.strategyId,
           securityCode: group.securityCode,
           encodedKey,
-          kind: 'EXIT',
+          kind: DECISION_KIND.EXIT,
           source: isRiskExitSource ? 'RISK_EXIT' : primary.source,
           mode: primary.mode,
           ...(fullLiquidation
@@ -613,7 +635,9 @@ export function consolidateIntentsByKey(
               : { targetWeight: 0 }),
           priorityScore: Number.isFinite(maxPriority) ? maxPriority : 0,
           urgentRiskCut,
-          ...(reasons.length > 0 ? { reason: reasons.join('; ') } : {}),
+          ...(reasons.length > 0
+            ? { reason: reasons.join(REASON_SEPARATOR) }
+            : {}),
         }),
       );
       continue;
@@ -643,7 +667,7 @@ export function consolidateIntentsByKey(
           strategyId: group.strategyId,
           securityCode: group.securityCode,
           encodedKey,
-          kind: 'POSITIVE',
+          kind: DECISION_KIND.POSITIVE,
           source: winner.source,
           mode: winner.mode,
           targetWeight: winner.targetWeight,
@@ -652,7 +676,9 @@ export function consolidateIntentsByKey(
           ...(winner.entryAnchors !== undefined
             ? { entryAnchors: winner.entryAnchors }
             : {}),
-          ...(reasons.length > 0 ? { reason: reasons.join('; ') } : {}),
+          ...(reasons.length > 0
+            ? { reason: reasons.join(REASON_SEPARATOR) }
+            : {}),
         }),
       );
     }
@@ -782,7 +808,11 @@ export function buildSellOrderFromDecision(params: {
   } = params;
 
   const logical = ledger.logicalPositions.get(decision.encodedKey);
-  if (!logical || logical.lifecycleState !== 'OPENED' || logical.shares <= 0) {
+  if (
+    !logical ||
+    logical.lifecycleState !== POSITION_LIFECYCLE.OPENED ||
+    logical.shares <= 0
+  ) {
     return null;
   }
 
@@ -799,7 +829,7 @@ export function buildSellOrderFromDecision(params: {
 
   let sellShares = 0;
 
-  if (decision.kind === 'EXIT') {
+  if (decision.kind === DECISION_KIND.EXIT) {
     if (
       decision.targetWeight === 0 ||
       decision.scaleCurrentPosition === 0 ||
@@ -836,7 +866,7 @@ export function buildSellOrderFromDecision(params: {
         );
       }
     }
-  } else if (allowWeightTrim && decision.mode === 'WEIGHT') {
+  } else if (allowWeightTrim && decision.mode === INTENT_MODE.WEIGHT) {
     const targetWeight = decision.targetWeight ?? 0;
     const markLi = resolveMarkPriceLi(decision.securityCode, slice, ledger);
     const equityBaseLi = resolveEquityBaseLi(
@@ -899,7 +929,7 @@ export function buildSellOrderFromDecision(params: {
   return Object.freeze({
     strategyId: decision.strategyId,
     securityCode: decision.securityCode,
-    side: 'SELL',
+    side: ORDER_SIDE.SELL,
     sizing: Object.freeze({
       kind: 'EXACT_SHARES' as const,
       shares: sellShares,
@@ -961,13 +991,13 @@ export function allocateBuyCandidatesWithinRealCash(params: {
         Object.freeze({
           strategyId: item.strategyId,
           securityCode: item.securityCode,
-          side: 'BUY',
+          side: ORDER_SIDE.BUY,
           sizing: Object.freeze({
             kind: 'EXACT_SHARES' as const,
             shares: item.desiredShares,
           }),
           priorityScore: item.priorityScore,
-          intentSource: 'ALPHA',
+          intentSource: INTENT_SOURCE.ALPHA,
           ...(item.entryAnchors !== undefined
             ? { entryAnchors: item.entryAnchors }
             : {}),
@@ -978,7 +1008,7 @@ export function allocateBuyCandidatesWithinRealCash(params: {
     return Object.freeze(orders);
   }
 
-  if (policy === 'PRO_RATA_SCALE') {
+  if (policy === ALLOCATION_POLICY.PRO_RATA_SCALE) {
     for (const item of ordered) {
       if (totalRequiredLi <= 0n || remainingCashLi <= 0n) {
         break;
@@ -1017,13 +1047,13 @@ export function allocateBuyCandidatesWithinRealCash(params: {
         Object.freeze({
           strategyId: item.strategyId,
           securityCode: item.securityCode,
-          side: 'BUY',
+          side: ORDER_SIDE.BUY,
           sizing: Object.freeze({
             kind: 'EXACT_SHARES' as const,
             shares: scaledShares,
           }),
           priorityScore: item.priorityScore,
-          intentSource: 'ALPHA',
+          intentSource: INTENT_SOURCE.ALPHA,
           ...(item.entryAnchors !== undefined
             ? { entryAnchors: item.entryAnchors }
             : {}),
@@ -1042,13 +1072,13 @@ export function allocateBuyCandidatesWithinRealCash(params: {
         Object.freeze({
           strategyId: item.strategyId,
           securityCode: item.securityCode,
-          side: 'BUY',
+          side: ORDER_SIDE.BUY,
           sizing: Object.freeze({
             kind: 'EXACT_SHARES' as const,
             shares: item.desiredShares,
           }),
           priorityScore: item.priorityScore,
-          intentSource: 'ALPHA',
+          intentSource: INTENT_SOURCE.ALPHA,
           ...(item.entryAnchors !== undefined
             ? { entryAnchors: item.entryAnchors }
             : {}),
@@ -1087,13 +1117,13 @@ export function allocateBuyCandidatesWithinRealCash(params: {
             Object.freeze({
               strategyId: item.strategyId,
               securityCode: item.securityCode,
-              side: 'BUY',
+              side: ORDER_SIDE.BUY,
               sizing: Object.freeze({
                 kind: 'EXACT_SHARES' as const,
                 shares: feeAdjustedShares,
               }),
               priorityScore: item.priorityScore,
-              intentSource: 'ALPHA',
+              intentSource: INTENT_SOURCE.ALPHA,
               ...(item.entryAnchors !== undefined
                 ? { entryAnchors: item.entryAnchors }
                 : {}),
@@ -1228,7 +1258,7 @@ export function planBucketedBuyOrders(params: {
   const availableCashByBucket = new Map<StrategyId, Li>();
 
   for (const decision of decisions) {
-    if (decision.kind !== 'POSITIVE') {
+    if (decision.kind !== DECISION_KIND.POSITIVE) {
       continue;
     }
     const targetWeight = decision.targetWeight ?? 0;
@@ -1262,7 +1292,9 @@ export function planBucketedBuyOrders(params: {
       decision.encodedKey,
     );
     const currentShares =
-      logical && logical.lifecycleState === 'OPENED' ? logical.shares : 0;
+      logical && logical.lifecycleState === POSITION_LIFECYCLE.OPENED
+        ? logical.shares
+        : 0;
     const targetValueLi = applyRatioLi(equityBaseLi, targetWeight);
     const currentValueLi = refPriceLi * BigInt(currentShares);
 

@@ -58,6 +58,24 @@ import type {
   MultiAssetBrokerCheckpoint,
   MultiAssetBrokerOptions,
 } from './broker.types';
+import {
+  AUCTION_ASSET_CLASS,
+  AUCTION_STATUS,
+  BROKER_REASON,
+  CASH_POOL_MODE,
+  EXECUTION_MODE,
+  INTENT_SOURCE,
+  JS_TYPEOF,
+  LIMIT_CHECK_MODE,
+  LIMIT_SIDE,
+  NETTING_MODE,
+  ORDER_SIDE,
+  ORDER_SIZING_KIND,
+  ORDER_STATUS,
+  ORDER_TYPE,
+  POSITION_LIFECYCLE,
+  TICK_KIND,
+} from '../contracts/domain.constants';
 
 const ZERO_FEES_LI: FeeDetailsLi = Object.freeze({
   commissionLi: 0n,
@@ -86,15 +104,19 @@ function mergeSellOrderPair(
   incoming: OrderRequest,
 ): OrderRequest {
   const existingShares =
-    existing.sizing.kind === 'EXACT_SHARES' ? existing.sizing.shares : 0;
+    existing.sizing.kind === ORDER_SIZING_KIND.EXACT_SHARES
+      ? existing.sizing.shares
+      : 0;
   const incomingShares =
-    incoming.sizing.kind === 'EXACT_SHARES' ? incoming.sizing.shares : 0;
+    incoming.sizing.kind === ORDER_SIZING_KIND.EXACT_SHARES
+      ? incoming.sizing.shares
+      : 0;
   const mergedShares = Math.max(existingShares, incomingShares);
   const urgentRiskCut =
     existing.urgentRiskCut === true || incoming.urgentRiskCut === true;
   const intentSource =
-    existing.intentSource === 'RISK_EXIT' ||
-    incoming.intentSource === 'RISK_EXIT'
+    existing.intentSource === INTENT_SOURCE.RISK_EXIT ||
+    incoming.intentSource === INTENT_SOURCE.RISK_EXIT
       ? 'RISK_EXIT'
       : (incoming.intentSource ?? existing.intentSource);
   const priorityScore = Math.max(
@@ -103,7 +125,8 @@ function mergeSellOrderPair(
   );
   // 若新单是市价清仓，升级原有未触发的 STOP/LIMIT 为市价卖单
   const incomingIsMarket =
-    incoming.orderType === undefined || incoming.orderType === 'MARKET';
+    incoming.orderType === undefined ||
+    incoming.orderType === ORDER_TYPE.MARKET;
   const orderType = incomingIsMarket ? undefined : existing.orderType;
   const stopPriceLi = incomingIsMarket ? undefined : existing.stopPriceLi;
   const limitPriceLi = incomingIsMarket ? undefined : existing.limitPriceLi;
@@ -111,7 +134,7 @@ function mergeSellOrderPair(
   return Object.freeze({
     strategyId: incoming.strategyId,
     securityCode: incoming.securityCode,
-    side: 'SELL',
+    side: ORDER_SIDE.SELL,
     sizing: Object.freeze({
       kind: 'EXACT_SHARES' as const,
       shares: mergedShares,
@@ -167,7 +190,10 @@ export class MultiAssetBroker {
 
   constructor(options: MultiAssetBrokerOptions = {}) {
     const mode = options.executionMode ?? 'same_bar_close';
-    if (mode !== 'same_bar_close' && mode !== 'next_bar_open') {
+    if (
+      mode !== EXECUTION_MODE.SAME_BAR_CLOSE &&
+      mode !== EXECUTION_MODE.NEXT_BAR_OPEN
+    ) {
       throw new InvalidBrokerOrderError(
         `Invalid executionMode: ${String(mode)}`,
       );
@@ -175,7 +201,10 @@ export class MultiAssetBroker {
     this.executionMode = mode;
 
     const nettingMode = options.nettingMode ?? DEFAULT_NETTING_MODE;
-    if (nettingMode !== 'DISABLED' && nettingMode !== 'INTERNAL_NETTING') {
+    if (
+      nettingMode !== NETTING_MODE.DISABLED &&
+      nettingMode !== NETTING_MODE.INTERNAL_NETTING
+    ) {
       throw new InvalidBrokerOrderError(
         `Invalid nettingMode: ${String(nettingMode)}`,
       );
@@ -191,7 +220,7 @@ export class MultiAssetBroker {
     this.slippageRatio = slippage;
 
     const minSlippageLi = options.minSlippageLi ?? 0n;
-    if (typeof minSlippageLi !== 'bigint' || minSlippageLi < 0n) {
+    if (typeof minSlippageLi !== JS_TYPEOF.BIGINT || minSlippageLi < 0n) {
       throw new InvalidBrokerOrderError(
         `minSlippageLi must be a non-negative bigint, got ${String(minSlippageLi)}`,
       );
@@ -209,7 +238,10 @@ export class MultiAssetBroker {
     this.feeEnabled = options.feeEnabled !== false;
     this.enforcePriceLimits = options.enforcePriceLimits !== false;
     const limitCheckMode = options.limitCheckMode ?? 'ONE_WORD';
-    if (limitCheckMode !== 'ONE_WORD' && limitCheckMode !== 'TOUCH') {
+    if (
+      limitCheckMode !== LIMIT_CHECK_MODE.ONE_WORD &&
+      limitCheckMode !== LIMIT_CHECK_MODE.TOUCH
+    ) {
       throw new InvalidBrokerOrderError(
         `Invalid limitCheckMode: ${String(limitCheckMode)}`,
       );
@@ -379,7 +411,7 @@ export class MultiAssetBroker {
           `deferredSellByKey[${rawKey}] must be a non-null object`,
         );
       }
-      if (deferred.status !== 'DEFERRED') {
+      if (deferred.status !== ORDER_STATUS.DEFERRED) {
         throw new InvalidBrokerOrderError(
           `deferredSellByKey[${rawKey}].status must be 'DEFERRED'`,
         );
@@ -406,7 +438,11 @@ export class MultiAssetBroker {
         );
       }
       const order = deferred.order;
-      if (!order || typeof order !== 'object' || order.side !== 'SELL') {
+      if (
+        !order ||
+        typeof order !== 'object' ||
+        order.side !== ORDER_SIDE.SELL
+      ) {
         throw new InvalidBrokerOrderError(
           `deferredSellByKey[${rawKey}].order must be a SELL OrderRequest`,
         );
@@ -415,7 +451,8 @@ export class MultiAssetBroker {
       assertValidSecurityCode(order.securityCode);
       if (
         order.stopPriceLi !== undefined &&
-        (typeof order.stopPriceLi !== 'bigint' || order.stopPriceLi <= 0n)
+        (typeof order.stopPriceLi !== JS_TYPEOF.BIGINT ||
+          order.stopPriceLi <= 0n)
       ) {
         throw new InvalidBrokerOrderError(
           `deferredSellByKey[${rawKey}].order.stopPriceLi must be a positive bigint`,
@@ -423,7 +460,8 @@ export class MultiAssetBroker {
       }
       if (
         order.limitPriceLi !== undefined &&
-        (typeof order.limitPriceLi !== 'bigint' || order.limitPriceLi <= 0n)
+        (typeof order.limitPriceLi !== JS_TYPEOF.BIGINT ||
+          order.limitPriceLi <= 0n)
       ) {
         throw new InvalidBrokerOrderError(
           `deferredSellByKey[${rawKey}].order.limitPriceLi must be a positive bigint`,
@@ -616,8 +654,8 @@ export class MultiAssetBroker {
     const nettedBuySharesByKey = new Map<string, number>();
 
     if (
-      this.nettingMode !== 'INTERNAL_NETTING' ||
-      input.ledger.nettingMode !== 'INTERNAL_NETTING' ||
+      this.nettingMode !== NETTING_MODE.INTERNAL_NETTING ||
+      input.ledger.nettingMode !== NETTING_MODE.INTERNAL_NETTING ||
       input.sellOrders.length === 0 ||
       input.buyOrders.length === 0
     ) {
@@ -638,12 +676,12 @@ export class MultiAssetBroker {
     );
 
     const sellRemByIndex = sortedSells.map((order) =>
-      order.sizing.kind === 'EXACT_SHARES'
+      order.sizing.kind === ORDER_SIZING_KIND.EXACT_SHARES
         ? Math.max(0, order.sizing.shares)
         : 0,
     );
     const buyRemByIndex = sortedBuys.map((order) => {
-      if (order.sizing.kind === 'EXACT_SHARES') {
+      if (order.sizing.kind === ORDER_SIZING_KIND.EXACT_SHARES) {
         return Math.max(0, order.sizing.shares);
       }
       return Math.max(0, order.sizing.requestedQuantity);
@@ -668,19 +706,20 @@ export class MultiAssetBroker {
       if (
         !bar ||
         bar.isSuspended === true ||
-        auctionHint?.auctionStatus === 'SUSPENDED'
+        auctionHint?.auctionStatus === AUCTION_STATUS.SUSPENDED
       ) {
         continue;
       }
       if (
         auctionHint === undefined &&
-        this.limitCheckMode === 'ONE_WORD' &&
+        this.limitCheckMode === LIMIT_CHECK_MODE.ONE_WORD &&
         (this.isBarOneWordLimitDown(securityCode, bar) ||
           this.isBarOneWordLimitUp(securityCode, bar))
       ) {
         continue;
       }
-      const refYuan = mode === 'next_bar_open' ? bar.open : bar.close;
+      const refYuan =
+        mode === EXECUTION_MODE.NEXT_BAR_OPEN ? bar.open : bar.close;
       if (!Number.isFinite(refYuan) || refYuan <= 0) {
         continue;
       }
@@ -702,7 +741,7 @@ export class MultiAssetBroker {
               referencePriceLi,
               auctionHint,
             )
-          : this.limitCheckMode === 'TOUCH' &&
+          : this.limitCheckMode === LIMIT_CHECK_MODE.TOUCH &&
             (this.isTouchLimitDown(securityCode, bar, referencePriceLi) ||
               this.isTouchLimitUp(securityCode, bar, referencePriceLi));
       if (limitBlocked) {
@@ -717,7 +756,10 @@ export class MultiAssetBroker {
         ) {
           continue;
         }
-        if (sellOrder.orderType === 'STOP' || sellOrder.orderType === 'LIMIT') {
+        if (
+          sellOrder.orderType === ORDER_TYPE.STOP ||
+          sellOrder.orderType === ORDER_TYPE.LIMIT
+        ) {
           continue;
         }
 
@@ -733,7 +775,7 @@ export class MultiAssetBroker {
           ) {
             continue;
           }
-          if (buyOrder.orderType === 'LIMIT') {
+          if (buyOrder.orderType === ORDER_TYPE.LIMIT) {
             continue;
           }
 
@@ -763,7 +805,7 @@ export class MultiAssetBroker {
           }
 
           let maxBuyerCanReceive = buyRemByIndex[bi];
-          if (input.ledger.cashPoolMode === 'ISOLATED') {
+          if (input.ledger.cashPoolMode === CASH_POOL_MODE.ISOLATED) {
             const buyerCashLi = input.ledger.getAvailableCashLi(
               buyOrder.strategyId,
             );
@@ -834,7 +876,7 @@ export class MultiAssetBroker {
       if (buyRemByIndex[bi] > 0) {
         const orig = sortedBuys[bi];
         const nextSizing =
-          orig.sizing.kind === 'CASH_BUFFER_RATIO'
+          orig.sizing.kind === ORDER_SIZING_KIND.CASH_BUFFER_RATIO
             ? Object.freeze({
                 kind: 'CASH_BUFFER_RATIO' as const,
                 bufferRatio: orig.sizing.bufferRatio,
@@ -893,7 +935,7 @@ export class MultiAssetBroker {
 
     for (let i = 0; i < input.orders.length; i += 1) {
       const order = input.orders[i];
-      if (!order || order.side !== 'SELL') {
+      if (!order || order.side !== ORDER_SIDE.SELL) {
         throw new InvalidBrokerOrderError(
           `executeSells only accepts side='SELL' orders (index ${i})`,
         );
@@ -939,7 +981,7 @@ export class MultiAssetBroker {
 
       if (
         !logical ||
-        logical.lifecycleState !== 'OPENED' ||
+        logical.lifecycleState !== POSITION_LIFECYCLE.OPENED ||
         logical.shares <= 0
       ) {
         if (isNew) {
@@ -947,7 +989,7 @@ export class MultiAssetBroker {
             this.recordRejection(
               input.ledger,
               order,
-              'INSUFFICIENT_SHARES',
+              BROKER_REASON.INSUFFICIENT_SHARES,
               `No open logical position to sell for ${encodedKey}`,
               input.slice.effectiveTime,
             ),
@@ -958,7 +1000,7 @@ export class MultiAssetBroker {
 
       const securityLotSize = this.getLotSizeForSecurity(order.securityCode);
       const rawShares =
-        order.sizing.kind === 'EXACT_SHARES'
+        order.sizing.kind === ORDER_SIZING_KIND.EXACT_SHARES
           ? order.sizing.shares
           : logical.shares;
       const cappedShares = Math.min(rawShares, logical.shares);
@@ -976,7 +1018,7 @@ export class MultiAssetBroker {
           this.recordRejection(
             input.ledger,
             order,
-            'INVALID_LOT_SIZE',
+            BROKER_REASON.INVALID_LOT_SIZE,
             `Sell quantity ${rawShares} floors below lotSize ${securityLotSize}`,
             input.slice.effectiveTime,
           ),
@@ -990,7 +1032,7 @@ export class MultiAssetBroker {
           encodedKey,
           this.createDeferredSell(
             order,
-            'MISSING_BAR',
+            BROKER_REASON.MISSING_BAR,
             submittedAt,
             input.slice.effectiveTime,
           ),
@@ -1001,13 +1043,13 @@ export class MultiAssetBroker {
       const auctionHint = this.getAuctionHint(input.slice, order.securityCode);
       if (
         bar.isSuspended === true ||
-        auctionHint?.auctionStatus === 'SUSPENDED'
+        auctionHint?.auctionStatus === AUCTION_STATUS.SUSPENDED
       ) {
         nextDeferred.set(
           encodedKey,
           this.createDeferredSell(
             order,
-            'SELL_DEFERRED_SUSPENDED',
+            BROKER_REASON.SELL_DEFERRED_SUSPENDED,
             submittedAt,
             input.slice.effectiveTime,
           ),
@@ -1017,7 +1059,10 @@ export class MultiAssetBroker {
 
       // 判定基准成交价（支持 STOP 跳空低开成交价、LIMIT 限价与 MARKET）
       let basePriceLi: Li | null = null;
-      if (order.orderType === 'STOP' && order.stopPriceLi !== undefined) {
+      if (
+        order.orderType === ORDER_TYPE.STOP &&
+        order.stopPriceLi !== undefined
+      ) {
         const barOpenLi = yuanToLi(bar.open);
         const barLowLi = yuanToLi(bar.low);
         if (barOpenLi <= order.stopPriceLi) {
@@ -1031,7 +1076,7 @@ export class MultiAssetBroker {
             encodedKey,
             this.createDeferredSell(
               order,
-              'STOP_NOT_TRIGGERED',
+              BROKER_REASON.STOP_NOT_TRIGGERED,
               submittedAt,
               input.slice.effectiveTime,
             ),
@@ -1039,13 +1084,14 @@ export class MultiAssetBroker {
           continue;
         }
       } else {
-        const refYuan = mode === 'next_bar_open' ? bar.open : bar.close;
+        const refYuan =
+          mode === EXECUTION_MODE.NEXT_BAR_OPEN ? bar.open : bar.close;
         if (!Number.isFinite(refYuan) || refYuan <= 0) {
           rejections.push(
             this.recordRejection(
               input.ledger,
               order,
-              'INVALID_PRICE',
+              BROKER_REASON.INVALID_PRICE,
               `Invalid bar price ${String(refYuan)} for ${order.securityCode}`,
               input.slice.effectiveTime,
             ),
@@ -1063,7 +1109,7 @@ export class MultiAssetBroker {
               basePriceLi,
               auctionHint,
             )
-          : this.limitCheckMode === 'TOUCH'
+          : this.limitCheckMode === LIMIT_CHECK_MODE.TOUCH
             ? this.isTouchLimitDown(order.securityCode, bar, basePriceLi)
             : this.isBarOneWordLimitDown(order.securityCode, bar);
       if (isLimitDownBlocked) {
@@ -1071,7 +1117,7 @@ export class MultiAssetBroker {
           encodedKey,
           this.createDeferredSell(
             order,
-            'SELL_BLOCKED_LIMIT_DOWN',
+            BROKER_REASON.SELL_BLOCKED_LIMIT_DOWN,
             submittedAt,
             input.slice.effectiveTime,
           ),
@@ -1079,13 +1125,16 @@ export class MultiAssetBroker {
         continue;
       }
 
-      if (order.orderType === 'LIMIT' && order.limitPriceLi !== undefined) {
+      if (
+        order.orderType === ORDER_TYPE.LIMIT &&
+        order.limitPriceLi !== undefined
+      ) {
         if (basePriceLi < order.limitPriceLi) {
           nextDeferred.set(
             encodedKey,
             this.createDeferredSell(
               order,
-              'LIMIT_NOT_MET',
+              BROKER_REASON.LIMIT_NOT_MET,
               submittedAt,
               input.slice.effectiveTime,
             ),
@@ -1110,7 +1159,7 @@ export class MultiAssetBroker {
             encodedKey,
             this.createDeferredSell(
               order,
-              'SELL_DEFERRED_T1_LOCKED',
+              BROKER_REASON.SELL_DEFERRED_T1_LOCKED,
               submittedAt,
               input.slice.effectiveTime,
             ),
@@ -1138,7 +1187,7 @@ export class MultiAssetBroker {
           this.recordRejection(
             input.ledger,
             order,
-            'INVALID_PRICE',
+            BROKER_REASON.INVALID_PRICE,
             `Post-slippage sell price <= 0 for ${order.securityCode}`,
             input.slice.effectiveTime,
           ),
@@ -1171,7 +1220,7 @@ export class MultiAssetBroker {
           orderId: `ord-${input.slice.effectiveTime.getTime()}-S-${this.orderSequence}`,
           strategyId: receipt.strategyId,
           securityCode: receipt.securityCode,
-          side: 'SELL',
+          side: ORDER_SIDE.SELL,
           shares: receipt.shares,
           priceLi: receipt.priceLi,
           turnoverLi: receipt.turnoverLi,
@@ -1212,7 +1261,7 @@ export class MultiAssetBroker {
 
     for (let i = 0; i < input.orders.length; i += 1) {
       const order = input.orders[i];
-      if (!order || order.side !== 'BUY') {
+      if (!order || order.side !== ORDER_SIDE.BUY) {
         throw new InvalidBrokerOrderError(
           `executeBuys only accepts side='BUY' orders (index ${i})`,
         );
@@ -1235,7 +1284,7 @@ export class MultiAssetBroker {
           this.recordRejection(
             input.ledger,
             order,
-            'MISSING_BAR',
+            BROKER_REASON.MISSING_BAR,
             `Missing bar for ${order.securityCode}`,
             input.slice.effectiveTime,
           ),
@@ -1246,13 +1295,13 @@ export class MultiAssetBroker {
       const auctionHint = this.getAuctionHint(input.slice, order.securityCode);
       if (
         bar.isSuspended === true ||
-        auctionHint?.auctionStatus === 'SUSPENDED'
+        auctionHint?.auctionStatus === AUCTION_STATUS.SUSPENDED
       ) {
         rejections.push(
           this.recordRejection(
             input.ledger,
             order,
-            'BUY_REJECTED_SUSPENDED',
+            BROKER_REASON.BUY_REJECTED_SUSPENDED,
             `Security ${order.securityCode} is suspended`,
             input.slice.effectiveTime,
           ),
@@ -1262,14 +1311,14 @@ export class MultiAssetBroker {
 
       if (
         auctionHint === undefined &&
-        this.limitCheckMode === 'ONE_WORD' &&
+        this.limitCheckMode === LIMIT_CHECK_MODE.ONE_WORD &&
         this.isBarOneWordLimitUp(order.securityCode, bar)
       ) {
         rejections.push(
           this.recordRejection(
             input.ledger,
             order,
-            'BUY_REJECTED_LIMIT_UP',
+            BROKER_REASON.BUY_REJECTED_LIMIT_UP,
             `Security ${order.securityCode} hit one-word limit up`,
             input.slice.effectiveTime,
           ),
@@ -1277,13 +1326,14 @@ export class MultiAssetBroker {
         continue;
       }
 
-      const refYuan = mode === 'next_bar_open' ? bar.open : bar.close;
+      const refYuan =
+        mode === EXECUTION_MODE.NEXT_BAR_OPEN ? bar.open : bar.close;
       if (!Number.isFinite(refYuan) || refYuan <= 0) {
         rejections.push(
           this.recordRejection(
             input.ledger,
             order,
-            'INVALID_PRICE',
+            BROKER_REASON.INVALID_PRICE,
             `Invalid bar price ${String(refYuan)} for ${order.securityCode}`,
             input.slice.effectiveTime,
           ),
@@ -1300,14 +1350,14 @@ export class MultiAssetBroker {
               basePriceLi,
               auctionHint,
             )
-          : this.limitCheckMode === 'TOUCH' &&
+          : this.limitCheckMode === LIMIT_CHECK_MODE.TOUCH &&
             this.isTouchLimitUp(order.securityCode, bar, basePriceLi);
       if (isBuyLimitUpBlocked) {
         rejections.push(
           this.recordRejection(
             input.ledger,
             order,
-            'BUY_REJECTED_LIMIT_UP',
+            BROKER_REASON.BUY_REJECTED_LIMIT_UP,
             auctionHint !== undefined
               ? `Security ${order.securityCode} blocked at auction limit up (askVol1Lots=${auctionHint.askVol1Lots})`
               : `Security ${order.securityCode} touched limit up`,
@@ -1316,13 +1366,16 @@ export class MultiAssetBroker {
         );
         continue;
       }
-      if (order.orderType === 'LIMIT' && order.limitPriceLi !== undefined) {
+      if (
+        order.orderType === ORDER_TYPE.LIMIT &&
+        order.limitPriceLi !== undefined
+      ) {
         if (basePriceLi > order.limitPriceLi) {
           rejections.push(
             this.recordRejection(
               input.ledger,
               order,
-              'BUY_REJECTED_LIMIT_PRICE',
+              BROKER_REASON.BUY_REJECTED_LIMIT_PRICE,
               `Buy price ${basePriceLi}n exceeds limit ${order.limitPriceLi}n`,
               input.slice.effectiveTime,
             ),
@@ -1342,7 +1395,7 @@ export class MultiAssetBroker {
           this.recordRejection(
             input.ledger,
             order,
-            'INVALID_PRICE',
+            BROKER_REASON.INVALID_PRICE,
             `Post-slippage buy price <= 0 for ${order.securityCode}`,
             input.slice.effectiveTime,
           ),
@@ -1354,7 +1407,7 @@ export class MultiAssetBroker {
       const availableCashLi = input.ledger.getAvailableCashLi(order.strategyId);
       let buyShares = 0;
 
-      if (order.sizing.kind === 'CASH_BUFFER_RATIO') {
+      if (order.sizing.kind === ORDER_SIZING_KIND.CASH_BUFFER_RATIO) {
         const effectiveMacroRegime =
           input.slice.blackboard.get(MACRO_REGIME_CONTEXT_KEY) ??
           this.macroRegime;
@@ -1375,7 +1428,7 @@ export class MultiAssetBroker {
             this.recordRejection(
               input.ledger,
               order,
-              'INSUFFICIENT_CASH',
+              BROKER_REASON.INSUFFICIENT_CASH,
               `recomputeNextBarOpenBuyQuantity returned 0 for ${order.securityCode} (cash=${availableCashLi}n, fillPrice=${fillPriceLi}n)`,
               input.slice.effectiveTime,
             ),
@@ -1393,7 +1446,7 @@ export class MultiAssetBroker {
             this.recordRejection(
               input.ledger,
               order,
-              'INVALID_LOT_SIZE',
+              BROKER_REASON.INVALID_LOT_SIZE,
               `Buy quantity ${order.sizing.shares} floors below lotSize ${securityLotSize}`,
               input.slice.effectiveTime,
             ),
@@ -1413,7 +1466,7 @@ export class MultiAssetBroker {
           this.recordRejection(
             input.ledger,
             order,
-            'MISSING_ENTRY_ANCHORS',
+            BROKER_REASON.MISSING_ENTRY_ANCHORS,
             `Opening buy order for ${order.strategyId}::${order.securityCode} requires entryAnchors`,
             input.slice.effectiveTime,
           ),
@@ -1438,7 +1491,7 @@ export class MultiAssetBroker {
           this.recordRejection(
             input.ledger,
             order,
-            'INSUFFICIENT_CASH',
+            BROKER_REASON.INSUFFICIENT_CASH,
             `Insufficient cash for buy ${order.strategyId}::${order.securityCode}: required=${totalRequiredLi}n, available=${availableCashLi}n`,
             input.slice.effectiveTime,
           ),
@@ -1464,7 +1517,7 @@ export class MultiAssetBroker {
           orderId: `ord-${input.slice.effectiveTime.getTime()}-B-${this.orderSequence}`,
           strategyId: receipt.strategyId,
           securityCode: receipt.securityCode,
-          side: 'BUY',
+          side: ORDER_SIDE.BUY,
           shares: receipt.shares,
           priceLi: receipt.priceLi,
           turnoverLi: receipt.turnoverLi,
@@ -1567,7 +1620,7 @@ export class MultiAssetBroker {
     slice: PanelSlice,
     securityCode: SecurityCode,
   ): AuctionExecutionHint | undefined {
-    return slice.tickKind === 'MARKET_OPEN_0930'
+    return slice.tickKind === TICK_KIND.MARKET_OPEN_0930
       ? slice.auctionExecutionHints?.get(securityCode)
       : undefined;
   }
@@ -1581,26 +1634,27 @@ export class MultiAssetBroker {
   ): boolean {
     if (
       !this.enforcePriceLimits ||
-      hint.assetClass === 'INDEX' ||
-      hint.auctionStatus !== 'MATCHED'
+      hint.assetClass === AUCTION_ASSET_CLASS.INDEX ||
+      hint.auctionStatus !== AUCTION_STATUS.MATCHED
     ) {
       return false;
     }
     const fallback = this.getLimitPricesLi(securityCode, bar);
     const limitLi =
-      side === 'UP'
+      side === LIMIT_SIDE.UP
         ? (hint.limitUpLi ?? fallback?.limitUpLi)
         : (hint.limitDownLi ?? fallback?.limitDownLi);
     if (limitLi === undefined || limitLi === null) {
       return false;
     }
     const hitLimit =
-      side === 'UP' ? basePriceLi >= limitLi : basePriceLi <= limitLi;
+      side === LIMIT_SIDE.UP ? basePriceLi >= limitLi : basePriceLi <= limitLi;
     if (!hitLimit) {
       return false;
     }
-    const opposingVol = side === 'UP' ? hint.askVol1Lots : hint.bidVol1Lots;
-    return opposingVol === 0 || this.limitCheckMode === 'TOUCH';
+    const opposingVol =
+      side === LIMIT_SIDE.UP ? hint.askVol1Lots : hint.bidVol1Lots;
+    return opposingVol === 0 || this.limitCheckMode === LIMIT_CHECK_MODE.TOUCH;
   }
 
   private isAuctionLimitUpBlocked(
@@ -1610,7 +1664,7 @@ export class MultiAssetBroker {
     hint: AuctionExecutionHint,
   ): boolean {
     return this.isAuctionLimitBlocked(
-      'UP',
+      LIMIT_SIDE.UP,
       securityCode,
       bar,
       basePriceLi,
@@ -1625,7 +1679,7 @@ export class MultiAssetBroker {
     hint: AuctionExecutionHint,
   ): boolean {
     return this.isAuctionLimitBlocked(
-      'DOWN',
+      LIMIT_SIDE.DOWN,
       securityCode,
       bar,
       basePriceLi,

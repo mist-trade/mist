@@ -42,6 +42,14 @@ import {
   type SellFillReceipt,
   type StrategyCashTransferInput,
 } from './ledger.types';
+import {
+  CASH_POOL_MODE,
+  JS_TYPEOF,
+  LEDGER_ERROR_CODE,
+  LEDGER_FIELD_NAME,
+  NETTING_MODE,
+  POSITION_LIFECYCLE,
+} from '../contracts/domain.constants';
 
 interface MutableLogicalPosition {
   readonly strategyId: StrategyId;
@@ -112,7 +120,7 @@ function assertNonNegativeLi(
   code: 'INVALID_FEES' | 'INVALID_LEDGER_CONFIG' | 'LEDGER_INVARIANT_VIOLATION',
 ): asserts value is Li {
   if (typeof value !== 'bigint' || value < 0n) {
-    if (code === 'LEDGER_INVARIANT_VIOLATION') {
+    if (code === LEDGER_ERROR_CODE.INVARIANT_VIOLATION) {
       throw new LedgerInvariantViolationError(
         `${field} must be a non-negative bigint (Li), got ${typeof value === 'bigint' ? `${value}n` : String(value)}`,
       );
@@ -219,8 +227,8 @@ function validateConservationInvariants(params: {
 
   assertNonNegativeLi(
     totalPhysicalCashLi,
-    'totalPhysicalCashLi',
-    'LEDGER_INVARIANT_VIOLATION',
+    LEDGER_FIELD_NAME.TOTAL_PHYSICAL_CASH_LI,
+    LEDGER_ERROR_CODE.INVARIANT_VIOLATION,
   );
 
   let sumStrategyCashLi = 0n;
@@ -229,7 +237,7 @@ function validateConservationInvariants(params: {
     assertNonNegativeLi(
       cashLi,
       `availableCashByStrategyLi[${strategyId}]`,
-      'LEDGER_INVARIANT_VIOLATION',
+      LEDGER_ERROR_CODE.INVARIANT_VIOLATION,
     );
     sumStrategyCashLi += cashLi;
   }
@@ -269,7 +277,7 @@ function validateConservationInvariants(params: {
       );
     }
 
-    if (logical.lifecycleState === 'OPENED') {
+    if (logical.lifecycleState === POSITION_LIFECYCLE.OPENED) {
       if (logical.shares <= 0) {
         throw new LedgerInvariantViolationError(
           `OPENED logical position ${encodedKey} must have positive shares, got ${logical.shares}`,
@@ -281,8 +289,8 @@ function validateConservationInvariants(params: {
         );
       }
     } else if (
-      logical.lifecycleState === 'CLOSED' ||
-      logical.lifecycleState === 'REJECTED'
+      logical.lifecycleState === POSITION_LIFECYCLE.CLOSED ||
+      logical.lifecycleState === POSITION_LIFECYCLE.REJECTED
     ) {
       if (logical.shares !== 0 || logical.virtualT1FrozenShares !== 0) {
         throw new LedgerInvariantViolationError(
@@ -342,19 +350,19 @@ function validateConservationInvariants(params: {
       assertNonNegativeLi(
         physical.actualAvgCostLi,
         `physical[${code}].actualAvgCostLi`,
-        'LEDGER_INVARIANT_VIOLATION',
+        LEDGER_ERROR_CODE.INVARIANT_VIOLATION,
       );
       assertNonNegativeLi(
         physical.accumulatedBuyFeesLi,
         `physical[${code}].accumulatedBuyFeesLi`,
-        'LEDGER_INVARIANT_VIOLATION',
+        LEDGER_ERROR_CODE.INVARIANT_VIOLATION,
       );
       assertNonNegativeLi(
         physical.lastPriceLi,
         `physical[${code}].lastPriceLi`,
-        'LEDGER_INVARIANT_VIOLATION',
+        LEDGER_ERROR_CODE.INVARIANT_VIOLATION,
       );
-      if (typeof physical.realizedPnlLi !== 'bigint') {
+      if (typeof physical.realizedPnlLi !== JS_TYPEOF.BIGINT) {
         throw new LedgerInvariantViolationError(
           `physical[${code}].realizedPnlLi must be bigint`,
         );
@@ -430,7 +438,10 @@ export class PortfolioLedger {
     }
 
     const nettingMode = options.nettingMode ?? DEFAULT_NETTING_MODE;
-    if (nettingMode !== 'DISABLED' && nettingMode !== 'INTERNAL_NETTING') {
+    if (
+      nettingMode !== NETTING_MODE.DISABLED &&
+      nettingMode !== NETTING_MODE.INTERNAL_NETTING
+    ) {
       throw new PortfolioLedgerError(
         'INVALID_LEDGER_CONFIG',
         `Invalid nettingMode: ${String(nettingMode)}`,
@@ -439,7 +450,10 @@ export class PortfolioLedger {
     this.nettingMode = nettingMode;
 
     if (options.initialEffectiveTime !== undefined) {
-      assertValidDate(options.initialEffectiveTime, 'initialEffectiveTime');
+      assertValidDate(
+        options.initialEffectiveTime,
+        LEDGER_FIELD_NAME.INITIAL_EFFECTIVE_TIME,
+      );
       this.lastEffectiveTime = new Date(options.initialEffectiveTime.getTime());
     } else {
       this.lastEffectiveTime = new Date(0);
@@ -469,12 +483,12 @@ export class PortfolioLedger {
 
     this.availableCashByStrategyLi = new Map<StrategyId, Li>();
 
-    if (options.cashPoolMode === 'SHARED_POOL') {
+    if (options.cashPoolMode === CASH_POOL_MODE.SHARED_POOL) {
       this.cashPoolMode = 'SHARED_POOL';
       assertNonNegativeLi(
         options.initialCashLi,
-        'initialCashLi',
-        'INVALID_LEDGER_CONFIG',
+        LEDGER_FIELD_NAME.INITIAL_CASH_LI,
+        LEDGER_ERROR_CODE.INVALID_CONFIG,
       );
       this.totalPhysicalCashLi = options.initialCashLi;
       this.availableCashByStrategyLi.set(
@@ -537,7 +551,7 @@ export class PortfolioLedger {
         assertNonNegativeLi(
           cashLi,
           `initialCashByStrategyLi[${strategyId}]`,
-          'INVALID_LEDGER_CONFIG',
+          LEDGER_ERROR_CODE.INVALID_CONFIG,
         );
         this.availableCashByStrategyLi.set(strategyId, cashLi);
         registered.add(strategyId);
@@ -554,7 +568,10 @@ export class PortfolioLedger {
    * 校验任意外部/序列化快照是否满足双层守恒不变量（fail-closed）。
    */
   static validateSnapshotInvariants(snapshot: PortfolioLedgerSnapshot): void {
-    assertValidDate(snapshot.effectiveTime, 'snapshot.effectiveTime');
+    assertValidDate(
+      snapshot.effectiveTime,
+      LEDGER_FIELD_NAME.SNAPSHOT_EFFECTIVE_TIME,
+    );
     validateConservationInvariants({
       totalPhysicalCashLi: snapshot.totalPhysicalCashLi,
       availableCashByStrategyLi: snapshot.availableCashByStrategyLi,
@@ -667,7 +684,7 @@ export class PortfolioLedger {
    */
   getLightweightFlatSnapshot(effectiveTime?: Date): PortfolioLedgerSnapshot {
     if (effectiveTime !== undefined) {
-      assertValidDate(effectiveTime, 'effectiveTime');
+      assertValidDate(effectiveTime, LEDGER_FIELD_NAME.EFFECTIVE_TIME);
     }
     if (this.hasOpenPositions()) {
       return this.snapshot(effectiveTime);
@@ -729,9 +746,9 @@ export class PortfolioLedger {
       securityCode: input.securityCode,
     };
     assertValidStrategySecurityKey(key);
-    assertPositiveSafeInteger(input.shares, 'shares');
-    assertPositiveLi(input.priceLi, 'priceLi');
-    assertValidDate(input.effectiveTime, 'effectiveTime');
+    assertPositiveSafeInteger(input.shares, LEDGER_FIELD_NAME.SHARES);
+    assertPositiveLi(input.priceLi, LEDGER_FIELD_NAME.PRICE_LI);
+    assertValidDate(input.effectiveTime, LEDGER_FIELD_NAME.EFFECTIVE_TIME);
 
     const cashBucketKey = this.resolveCashBucketKey(input.strategyId);
     const encodedKey = encodeStrategySecurityKey(key);
@@ -754,7 +771,11 @@ export class PortfolioLedger {
     const feesLi =
       input.feesLi !== undefined
         ? (() => {
-            assertNonNegativeLi(input.feesLi, 'feesLi', 'INVALID_FEES');
+            assertNonNegativeLi(
+              input.feesLi,
+              LEDGER_FIELD_NAME.FEES_LI,
+              LEDGER_ERROR_CODE.INVALID_FEES,
+            );
             return input.feesLi;
           })()
         : calculateExecutionFeesLi(
@@ -822,7 +843,7 @@ export class PortfolioLedger {
         logical = {
           strategyId: input.strategyId,
           securityCode: input.securityCode,
-          lifecycleState: 'OPENED',
+          lifecycleState: POSITION_LIFECYCLE.OPENED,
           shares: 0,
           virtualT1FrozenShares: 0,
         };
@@ -873,9 +894,9 @@ export class PortfolioLedger {
       securityCode: input.securityCode,
     };
     assertValidStrategySecurityKey(key);
-    assertPositiveSafeInteger(input.shares, 'shares');
-    assertPositiveLi(input.priceLi, 'priceLi');
-    assertValidDate(input.effectiveTime, 'effectiveTime');
+    assertPositiveSafeInteger(input.shares, LEDGER_FIELD_NAME.SHARES);
+    assertPositiveLi(input.priceLi, LEDGER_FIELD_NAME.PRICE_LI);
+    assertValidDate(input.effectiveTime, LEDGER_FIELD_NAME.EFFECTIVE_TIME);
 
     const cashBucketKey = this.resolveCashBucketKey(input.strategyId);
     const encodedKey = encodeStrategySecurityKey(key);
@@ -883,7 +904,7 @@ export class PortfolioLedger {
     const logical = this.logicalPositions.get(encodedKey);
     if (
       !logical ||
-      logical.lifecycleState !== 'OPENED' ||
+      logical.lifecycleState !== POSITION_LIFECYCLE.OPENED ||
       logical.shares <= 0
     ) {
       throw new PortfolioLedgerError(
@@ -918,7 +939,11 @@ export class PortfolioLedger {
     const feesLi =
       input.feesLi !== undefined
         ? (() => {
-            assertNonNegativeLi(input.feesLi, 'feesLi', 'INVALID_FEES');
+            assertNonNegativeLi(
+              input.feesLi,
+              LEDGER_FIELD_NAME.FEES_LI,
+              LEDGER_ERROR_CODE.INVALID_FEES,
+            );
             return input.feesLi;
           })()
         : calculateExecutionFeesLi(
@@ -1011,7 +1036,7 @@ export class PortfolioLedger {
     };
     assertValidStrategySecurityKey(key);
     this.resolveCashBucketKey(input.strategyId);
-    assertValidDate(input.effectiveTime, 'effectiveTime');
+    assertValidDate(input.effectiveTime, LEDGER_FIELD_NAME.EFFECTIVE_TIME);
 
     if (typeof input.reason !== 'string' || input.reason.trim().length === 0) {
       throw new PortfolioLedgerError(
@@ -1027,7 +1052,7 @@ export class PortfolioLedger {
         logical = {
           strategyId: input.strategyId,
           securityCode: input.securityCode,
-          lifecycleState: 'REJECTED',
+          lifecycleState: POSITION_LIFECYCLE.REJECTED,
           shares: 0,
           virtualT1FrozenShares: 0,
         };
@@ -1053,7 +1078,7 @@ export class PortfolioLedger {
    */
   settleDayClose(effectiveTime?: Date): void {
     if (effectiveTime !== undefined) {
-      assertValidDate(effectiveTime, 'effectiveTime');
+      assertValidDate(effectiveTime, LEDGER_FIELD_NAME.EFFECTIVE_TIME);
     }
 
     this.runAtomic(() => {
@@ -1079,7 +1104,7 @@ export class PortfolioLedger {
   recordInternalNettingTransfer(
     input: InternalNettingTransferInput,
   ): InternalNettingReceipt {
-    if (this.nettingMode !== 'INTERNAL_NETTING') {
+    if (this.nettingMode !== NETTING_MODE.INTERNAL_NETTING) {
       throw new PortfolioLedgerError(
         'NETTING_DISABLED',
         'Internal netting transfer is forbidden when nettingMode is DISABLED',
@@ -1096,9 +1121,12 @@ export class PortfolioLedger {
       );
     }
 
-    assertPositiveSafeInteger(input.shares, 'shares');
-    assertPositiveLi(input.referencePriceLi, 'referencePriceLi');
-    assertValidDate(input.effectiveTime, 'effectiveTime');
+    assertPositiveSafeInteger(input.shares, LEDGER_FIELD_NAME.SHARES);
+    assertPositiveLi(
+      input.referencePriceLi,
+      LEDGER_FIELD_NAME.REFERENCE_PRICE_LI,
+    );
+    assertValidDate(input.effectiveTime, LEDGER_FIELD_NAME.EFFECTIVE_TIME);
 
     const sellerCashBucket = this.resolveCashBucketKey(input.sellerStrategyId);
     const buyerCashBucket = this.resolveCashBucketKey(input.buyerStrategyId);
@@ -1115,7 +1143,7 @@ export class PortfolioLedger {
     const sellerLogical = this.logicalPositions.get(sellerKey);
     if (
       !sellerLogical ||
-      sellerLogical.lifecycleState !== 'OPENED' ||
+      sellerLogical.lifecycleState !== POSITION_LIFECYCLE.OPENED ||
       sellerLogical.shares <= 0
     ) {
       throw new PortfolioLedgerError(
@@ -1164,7 +1192,7 @@ export class PortfolioLedger {
         : existingBuyer?.entryAnchors;
 
     const notionalLi = input.referencePriceLi * BigInt(input.shares);
-    if (this.cashPoolMode === 'ISOLATED') {
+    if (this.cashPoolMode === CASH_POOL_MODE.ISOLATED) {
       const buyerCashLi = this.availableCashByStrategyLi.get(buyerCashBucket)!;
       if (buyerCashLi < notionalLi) {
         throw new PortfolioLedgerError(
@@ -1180,7 +1208,7 @@ export class PortfolioLedger {
 
       targetPhys.lastPriceLi = input.referencePriceLi;
 
-      if (this.cashPoolMode === 'ISOLATED') {
+      if (this.cashPoolMode === CASH_POOL_MODE.ISOLATED) {
         const buyerCashLi =
           this.availableCashByStrategyLi.get(buyerCashBucket)!;
         const sellerCashLi =
@@ -1209,7 +1237,7 @@ export class PortfolioLedger {
         targetBuyer = {
           strategyId: input.buyerStrategyId,
           securityCode: input.securityCode,
-          lifecycleState: 'OPENED',
+          lifecycleState: POSITION_LIFECYCLE.OPENED,
           shares: 0,
           virtualT1FrozenShares: 0,
         };
@@ -1255,7 +1283,7 @@ export class PortfolioLedger {
    * 跨策略现金配额划转（仅 `ISOLATED` 模式，供 `[3A]` 仲裁调拨使用，严格保持总现金守恒）。
    */
   transferCashBetweenStrategies(input: StrategyCashTransferInput): void {
-    if (this.cashPoolMode !== 'ISOLATED') {
+    if (this.cashPoolMode !== CASH_POOL_MODE.ISOLATED) {
       throw new PortfolioLedgerError(
         'CASH_TRANSFER_UNSUPPORTED',
         'transferCashBetweenStrategies is only supported in ISOLATED cash pool mode',
@@ -1264,9 +1292,9 @@ export class PortfolioLedger {
 
     assertValidStrategyId(input.fromStrategyId);
     assertValidStrategyId(input.toStrategyId);
-    assertPositiveLi(input.amountLi, 'amountLi');
+    assertPositiveLi(input.amountLi, LEDGER_FIELD_NAME.AMOUNT_LI);
     if (input.effectiveTime !== undefined) {
-      assertValidDate(input.effectiveTime, 'effectiveTime');
+      assertValidDate(input.effectiveTime, LEDGER_FIELD_NAME.EFFECTIVE_TIME);
     }
 
     const fromBucket = this.resolveCashBucketKey(input.fromStrategyId);
@@ -1302,7 +1330,7 @@ export class PortfolioLedger {
    */
   snapshot(effectiveTime?: Date): PortfolioLedgerSnapshot {
     if (effectiveTime !== undefined) {
-      assertValidDate(effectiveTime, 'effectiveTime');
+      assertValidDate(effectiveTime, LEDGER_FIELD_NAME.EFFECTIVE_TIME);
     }
 
     const logicalCopy = new Map<string, LogicalPositionState>();
@@ -1434,9 +1462,12 @@ export class PortfolioLedger {
       }
     }
 
-    assertValidDate(checkpoint.effectiveTime, 'checkpoint.effectiveTime');
+    assertValidDate(
+      checkpoint.effectiveTime,
+      LEDGER_FIELD_NAME.CHECKPOINT_EFFECTIVE_TIME,
+    );
 
-    if (this.cashPoolMode === 'SHARED_POOL') {
+    if (this.cashPoolMode === CASH_POOL_MODE.SHARED_POOL) {
       if (
         checkpoint.availableCashByStrategyLi.size !== 1 ||
         !checkpoint.availableCashByStrategyLi.has(SHARED_CASH_POOL_KEY)
@@ -1502,9 +1533,9 @@ export class PortfolioLedger {
         ? { t0SecurityCodes: this.t0SecurityCodes }
         : {};
     const cloned =
-      this.cashPoolMode === 'SHARED_POOL'
+      this.cashPoolMode === CASH_POOL_MODE.SHARED_POOL
         ? new PortfolioLedger({
-            cashPoolMode: 'SHARED_POOL',
+            cashPoolMode: CASH_POOL_MODE.SHARED_POOL,
             initialCashLi: checkpoint.totalPhysicalCashLi,
             strategyIds:
               checkpoint.registeredStrategies !== null
@@ -1516,7 +1547,7 @@ export class PortfolioLedger {
             ...t0CodesOpt,
           })
         : new PortfolioLedger({
-            cashPoolMode: 'ISOLATED',
+            cashPoolMode: CASH_POOL_MODE.ISOLATED,
             initialCashByStrategyLi: checkpoint.availableCashByStrategyLi,
             nettingMode: checkpoint.nettingMode,
             initialEffectiveTime: checkpoint.effectiveTime,
@@ -1551,7 +1582,7 @@ export class PortfolioLedger {
       );
     }
 
-    if (this.cashPoolMode === 'SHARED_POOL') {
+    if (this.cashPoolMode === CASH_POOL_MODE.SHARED_POOL) {
       if (
         this.registeredStrategies !== null &&
         !this.registeredStrategies.has(strategyId)

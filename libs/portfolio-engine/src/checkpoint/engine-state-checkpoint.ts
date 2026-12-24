@@ -24,6 +24,13 @@ import type {
 } from '../ledger/ledger.types';
 import type { RiskLockoutSnapshot } from '../lockout/risk-lockout-registry';
 import { InvalidEngineCheckpointError } from '../portfolio-engine.errors';
+import {
+  CHECKPOINT_DECIMAL_RADIX,
+  CHECKPOINT_ERROR_MSG,
+  CHECKPOINT_FIELD,
+  CHECKPOINT_HASH_ALGO,
+  CHECKPOINT_TAG,
+} from '../contracts/domain.constants';
 
 export const ENGINE_STATE_CHECKPOINT_SCHEMA_VERSION = 1 as const;
 
@@ -117,7 +124,7 @@ function normalizeFeeConfigForHash(
       continue;
     }
     if (typeof val === 'bigint') {
-      normalized[key] = val.toString(10);
+      normalized[key] = val.toString(CHECKPOINT_DECIMAL_RADIX);
     } else if (
       typeof val === 'number' ||
       typeof val === 'string' ||
@@ -161,7 +168,9 @@ export function computeEngineManifestHash(
     feeConfig: normalizeFeeConfigForHash(input.feeConfig),
   };
 
-  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+  return createHash(CHECKPOINT_HASH_ALGO)
+    .update(JSON.stringify(canonical))
+    .digest('hex');
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -207,8 +216,8 @@ function encodeValueLossless(
       return Object.is(value, -0) ? 0 : value;
     case 'bigint':
       return {
-        [TAGGED_TYPE_FIELD]: 'bigint',
-        value: (value as Li).toString(10),
+        [TAGGED_TYPE_FIELD]: CHECKPOINT_TAG.BIGINT,
+        value: (value as Li).toString(CHECKPOINT_DECIMAL_RADIX),
       };
     case 'undefined':
     case 'function':
@@ -231,7 +240,7 @@ function encodeValueLossless(
         failCheckpoint(`${path} contains an invalid Date`);
       }
       return {
-        [TAGGED_TYPE_FIELD]: 'Date',
+        [TAGGED_TYPE_FIELD]: CHECKPOINT_TAG.DATE,
         value: obj.toISOString(),
       };
     }
@@ -247,7 +256,7 @@ function encodeValueLossless(
         idx += 1;
       }
       return {
-        [TAGGED_TYPE_FIELD]: 'Map',
+        [TAGGED_TYPE_FIELD]: CHECKPOINT_TAG.MAP,
         entries,
       };
     }
@@ -260,7 +269,7 @@ function encodeValueLossless(
         idx += 1;
       }
       return {
-        [TAGGED_TYPE_FIELD]: 'Set',
+        [TAGGED_TYPE_FIELD]: CHECKPOINT_TAG.SET,
         values,
       };
     }
@@ -332,7 +341,7 @@ function decodeValueLossless(value: unknown, path: string): unknown {
   if (Object.prototype.hasOwnProperty.call(value, TAGGED_TYPE_FIELD)) {
     const tag = value[TAGGED_TYPE_FIELD];
     const keys = Object.keys(value);
-    if (tag === 'bigint') {
+    if (tag === CHECKPOINT_TAG.BIGINT) {
       if (keys.length !== 2 || typeof value.value !== 'string') {
         failCheckpoint(`${path} has malformed bigint envelope`);
       }
@@ -343,7 +352,7 @@ function decodeValueLossless(value: unknown, path: string): unknown {
       }
       return BigInt(value.value);
     }
-    if (tag === 'Date') {
+    if (tag === CHECKPOINT_TAG.DATE) {
       if (keys.length !== 2 || typeof value.value !== 'string') {
         failCheckpoint(`${path} has malformed Date envelope`);
       }
@@ -355,7 +364,7 @@ function decodeValueLossless(value: unknown, path: string): unknown {
       }
       return new Date(ms);
     }
-    if (tag === 'Map') {
+    if (tag === CHECKPOINT_TAG.MAP) {
       if (keys.length !== 2 || !Array.isArray(value.entries)) {
         failCheckpoint(`${path} has malformed Map envelope`);
       }
@@ -372,7 +381,7 @@ function decodeValueLossless(value: unknown, path: string): unknown {
       }
       return map;
     }
-    if (tag === 'Set') {
+    if (tag === CHECKPOINT_TAG.SET) {
       if (keys.length !== 2 || !Array.isArray(value.values)) {
         failCheckpoint(`${path} has malformed Set envelope`);
       }
@@ -421,24 +430,24 @@ export function assertValidEngineStateCheckpointStructure(
   value: unknown,
 ): asserts value is EngineStateCheckpointV1 {
   if (!isPlainRecord(value)) {
-    failCheckpoint('EngineStateCheckpointV1 must be a plain object');
+    failCheckpoint(CHECKPOINT_ERROR_MSG.ROOT_PLAIN_OBJECT);
   }
   if (value.schemaVersion !== ENGINE_STATE_CHECKPOINT_SCHEMA_VERSION) {
     failCheckpoint(
       `Unsupported checkpoint schemaVersion: expected ${ENGINE_STATE_CHECKPOINT_SCHEMA_VERSION}, got ${String(value.schemaVersion)}`,
     );
   }
-  assertNonEmptyTrimmed(value.manifestHash, 'manifestHash');
+  assertNonEmptyTrimmed(value.manifestHash, CHECKPOINT_FIELD.MANIFEST_HASH);
   if (
     typeof value.createdAtIso !== 'string' ||
     Number.isNaN(Date.parse(value.createdAtIso))
   ) {
-    failCheckpoint('createdAtIso must be a valid ISO timestamp string');
+    failCheckpoint(CHECKPOINT_ERROR_MSG.CREATED_AT_ISO);
   }
 
   if (value.runtime !== undefined) {
     if (!isPlainRecord(value.runtime)) {
-      failCheckpoint('runtime must be a plain object when provided');
+      failCheckpoint(CHECKPOINT_ERROR_MSG.RUNTIME_PLAIN_OBJECT);
     }
     const r = value.runtime;
     if (
@@ -446,29 +455,20 @@ export function assertValidEngineStateCheckpointStructure(
       (typeof r.lastCommittedEffectiveMs !== 'number' ||
         !Number.isFinite(r.lastCommittedEffectiveMs))
     ) {
-      failCheckpoint(
-        'runtime.lastCommittedEffectiveMs must be null or a finite number',
-      );
+      failCheckpoint(CHECKPOINT_ERROR_MSG.RUNTIME_LAST_EFFECTIVE_MS);
     }
     if (
       r.lastCommittedTickPriority !== null &&
       (typeof r.lastCommittedTickPriority !== 'number' ||
         !Number.isFinite(r.lastCommittedTickPriority))
     ) {
-      failCheckpoint(
-        'runtime.lastCommittedTickPriority must be null or a finite number',
-      );
+      failCheckpoint(CHECKPOINT_ERROR_MSG.RUNTIME_LAST_TICK_PRIORITY);
     }
     if (!(r.lastMinuteBarTimestampMsBySecurity instanceof Map)) {
-      failCheckpoint(
-        'runtime.lastMinuteBarTimestampMsBySecurity must be a Map',
-      );
+      failCheckpoint(CHECKPOINT_ERROR_MSG.RUNTIME_MINUTE_BAR_MAP);
     }
     for (const [code, ts] of r.lastMinuteBarTimestampMsBySecurity) {
-      assertNonEmptyTrimmed(
-        code,
-        'runtime.lastMinuteBarTimestampMsBySecurity key',
-      );
+      assertNonEmptyTrimmed(code, CHECKPOINT_FIELD.RUNTIME_MINUTE_BAR_KEY);
       if (typeof ts !== 'number' || !Number.isFinite(ts)) {
         failCheckpoint(
           `runtime.lastMinuteBarTimestampMsBySecurity[${code}] must be a finite number`,
@@ -478,73 +478,65 @@ export function assertValidEngineStateCheckpointStructure(
   }
 
   if (!isPlainRecord(value.engine)) {
-    failCheckpoint('engine must be a plain object');
+    failCheckpoint(CHECKPOINT_ERROR_MSG.ENGINE_PLAIN_OBJECT);
   }
   assertOptionalTradingDay(
     value.engine.currentTradingDay,
-    'engine.currentTradingDay',
+    CHECKPOINT_FIELD.ENGINE_CURRENT_TRADING_DAY,
   );
   assertOptionalTradingDay(
     value.engine.lastSettledTradingDay,
-    'engine.lastSettledTradingDay',
+    CHECKPOINT_FIELD.ENGINE_LAST_SETTLED_TRADING_DAY,
   );
   if (!(value.engine.intradayTickCodesOnCurrentDay instanceof Set)) {
-    failCheckpoint('engine.intradayTickCodesOnCurrentDay must be a Set');
+    failCheckpoint(CHECKPOINT_ERROR_MSG.ENGINE_INTRADAY_SET);
   }
   if (value.engine.pendingNextBarBatch !== null) {
     if (!isPlainRecord(value.engine.pendingNextBarBatch)) {
-      failCheckpoint('engine.pendingNextBarBatch must be null or an object');
+      failCheckpoint(CHECKPOINT_ERROR_MSG.ENGINE_PENDING_BATCH_OBJ);
     }
     const batch = value.engine.pendingNextBarBatch;
     if (
       !(batch.signalTime instanceof Date) ||
       Number.isNaN(batch.signalTime.getTime())
     ) {
-      failCheckpoint('engine.pendingNextBarBatch.signalTime must be a Date');
+      failCheckpoint(CHECKPOINT_ERROR_MSG.ENGINE_PENDING_SIGNAL_TIME);
     }
     if (!Array.isArray(batch.finalIntents)) {
-      failCheckpoint(
-        'engine.pendingNextBarBatch.finalIntents must be an array',
-      );
+      failCheckpoint(CHECKPOINT_ERROR_MSG.ENGINE_PENDING_FINAL_INTENTS);
     }
     if (!Array.isArray(batch.sellOrders)) {
-      failCheckpoint('engine.pendingNextBarBatch.sellOrders must be an array');
+      failCheckpoint(CHECKPOINT_ERROR_MSG.ENGINE_PENDING_SELL_ORDERS);
     }
     if (!Array.isArray(batch.presizedCashBufferBuys)) {
-      failCheckpoint(
-        'engine.pendingNextBarBatch.presizedCashBufferBuys must be an array',
-      );
+      failCheckpoint(CHECKPOINT_ERROR_MSG.ENGINE_PENDING_PRESIZED_BUYS);
     }
     if (!(batch.presizedBuyKeys instanceof Set)) {
-      failCheckpoint(
-        'engine.pendingNextBarBatch.presizedBuyKeys must be a Set',
-      );
+      failCheckpoint(CHECKPOINT_ERROR_MSG.ENGINE_PENDING_PRESIZED_KEYS);
     }
     if (!(batch.signalTimeByKey instanceof Map)) {
-      failCheckpoint(
-        'engine.pendingNextBarBatch.signalTimeByKey must be a Map',
-      );
+      failCheckpoint(CHECKPOINT_ERROR_MSG.ENGINE_PENDING_SIGNAL_MAP);
     }
   }
 
   if (!isPlainRecord(value.broker)) {
-    failCheckpoint('broker must be a plain object');
+    failCheckpoint(CHECKPOINT_ERROR_MSG.BROKER_PLAIN_OBJECT);
   }
   if (!isPlainRecord(value.ledger)) {
-    failCheckpoint('ledger must be a plain object');
+    failCheckpoint(CHECKPOINT_ERROR_MSG.LEDGER_PLAIN_OBJECT);
   }
   if (!Array.isArray(value.ledger.t0SecurityCodes)) {
-    failCheckpoint('ledger.t0SecurityCodes must be an array');
+    failCheckpoint(CHECKPOINT_ERROR_MSG.LEDGER_T0_CODES);
   }
   if (!isPlainRecord(value.exitStateStore)) {
-    failCheckpoint('exitStateStore must be a plain object');
+    failCheckpoint(CHECKPOINT_ERROR_MSG.EXIT_STORE_PLAIN_OBJECT);
   }
   if (!isPlainRecord(value.lockoutRegistry)) {
-    failCheckpoint('lockoutRegistry must be a plain object');
+    failCheckpoint(CHECKPOINT_ERROR_MSG.LOCKOUT_PLAIN_OBJECT);
   }
   if (value.pluginStates !== undefined) {
     try {
-      assertPureJsonObject(value.pluginStates, 'pluginStates');
+      assertPureJsonObject(value.pluginStates, CHECKPOINT_FIELD.PLUGIN_STATES);
     } catch (error) {
       failCheckpoint(error instanceof Error ? error.message : String(error));
     }
@@ -568,29 +560,41 @@ export function encodeEngineStateCheckpoint(
       ? {
           runtime: encodeValueLossless(
             checkpoint.runtime,
-            'runtime',
+            CHECKPOINT_FIELD.RUNTIME,
             ancestors,
           ),
         }
       : {}),
-    engine: encodeValueLossless(checkpoint.engine, 'engine', ancestors),
-    broker: encodeValueLossless(checkpoint.broker, 'broker', ancestors),
-    ledger: encodeValueLossless(checkpoint.ledger, 'ledger', ancestors),
+    engine: encodeValueLossless(
+      checkpoint.engine,
+      CHECKPOINT_FIELD.ENGINE,
+      ancestors,
+    ),
+    broker: encodeValueLossless(
+      checkpoint.broker,
+      CHECKPOINT_FIELD.BROKER,
+      ancestors,
+    ),
+    ledger: encodeValueLossless(
+      checkpoint.ledger,
+      CHECKPOINT_FIELD.LEDGER,
+      ancestors,
+    ),
     exitStateStore: encodeValueLossless(
       checkpoint.exitStateStore,
-      'exitStateStore',
+      CHECKPOINT_FIELD.EXIT_STATE_STORE,
       ancestors,
     ),
     lockoutRegistry: encodeValueLossless(
       checkpoint.lockoutRegistry,
-      'lockoutRegistry',
+      CHECKPOINT_FIELD.LOCKOUT_REGISTRY,
       ancestors,
     ),
     ...(checkpoint.pluginStates !== undefined
       ? {
           pluginStates: encodeValueLossless(
             checkpoint.pluginStates,
-            'pluginStates',
+            CHECKPOINT_FIELD.PLUGIN_STATES,
             ancestors,
           ),
         }
@@ -607,7 +611,7 @@ export function decodeEngineStateCheckpoint(
   input: unknown,
 ): EngineStateCheckpointV1 {
   if (!isPlainRecord(input)) {
-    failCheckpoint('Encoded checkpoint must be a plain JSON object');
+    failCheckpoint(CHECKPOINT_ERROR_MSG.ENCODED_PLAIN_OBJECT);
   }
   if (input.schemaVersion !== ENGINE_STATE_CHECKPOINT_SCHEMA_VERSION) {
     failCheckpoint(
@@ -618,7 +622,7 @@ export function decodeEngineStateCheckpoint(
   let clonedPluginStates: Readonly<Record<string, JsonValue>> | undefined;
   if (input.pluginStates !== undefined) {
     try {
-      assertPureJsonObject(input.pluginStates, 'pluginStates');
+      assertPureJsonObject(input.pluginStates, CHECKPOINT_FIELD.PLUGIN_STATES);
     } catch (error) {
       failCheckpoint(error instanceof Error ? error.message : String(error));
     }
@@ -632,15 +636,20 @@ export function decodeEngineStateCheckpoint(
     manifestHash: input.manifestHash,
     createdAtIso: input.createdAtIso,
     ...(input.runtime !== undefined
-      ? { runtime: decodeValueLossless(input.runtime, 'runtime') }
+      ? {
+          runtime: decodeValueLossless(input.runtime, CHECKPOINT_FIELD.RUNTIME),
+        }
       : {}),
-    engine: decodeValueLossless(input.engine, 'engine'),
-    broker: decodeValueLossless(input.broker, 'broker'),
-    ledger: decodeValueLossless(input.ledger, 'ledger'),
-    exitStateStore: decodeValueLossless(input.exitStateStore, 'exitStateStore'),
+    engine: decodeValueLossless(input.engine, CHECKPOINT_FIELD.ENGINE),
+    broker: decodeValueLossless(input.broker, CHECKPOINT_FIELD.BROKER),
+    ledger: decodeValueLossless(input.ledger, CHECKPOINT_FIELD.LEDGER),
+    exitStateStore: decodeValueLossless(
+      input.exitStateStore,
+      CHECKPOINT_FIELD.EXIT_STATE_STORE,
+    ),
     lockoutRegistry: decodeValueLossless(
       input.lockoutRegistry,
-      'lockoutRegistry',
+      CHECKPOINT_FIELD.LOCKOUT_REGISTRY,
     ),
     ...(clonedPluginStates !== undefined
       ? { pluginStates: clonedPluginStates }
