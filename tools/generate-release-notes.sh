@@ -82,7 +82,6 @@ docker pull ${IMAGE}:latest
 \`\`\`bash
 docker run -d \\
   -p 8001:8001 \\
-  -p 8008:8008 \\
   -e mysql_server_host=host.docker.internal \\
   -e mysql_server_password=your_password \\
   ${IMAGE}:${VERSION}

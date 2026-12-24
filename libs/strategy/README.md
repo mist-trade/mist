@@ -45,4 +45,4 @@ pnpm run test -- libs/strategy
 ## 🔗 上下游边界
 
 - **依赖**：`libs/chancore`、`libs/indicators`。
-- **消费方**：`apps/signal`（实时策略扫描）、`apps/backtest`（历史回测计算）。
+- **消费方**：`apps/signal`（实时策略扫描）、`apps/mist`（策略管理与本地仿真推演）。

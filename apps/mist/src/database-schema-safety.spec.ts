@@ -4,10 +4,7 @@ import { join } from 'node:path';
 
 const appModulePaths = ['apps/mist/src/app.module.ts'];
 
-const typeormConfigPaths = [
-  ...appModulePaths,
-  'apps/mist/src/realtime/hil/realtime-subscription-hil.ts',
-];
+const typeormConfigPaths = [...appModulePaths];
 
 function readRepoFile(relativePath: string): string {
   return readFileSync(join(process.cwd(), relativePath), 'utf8');

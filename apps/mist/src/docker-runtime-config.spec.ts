@@ -94,13 +94,14 @@ describe('backend Docker runtime config', () => {
     expect(compose).not.toContain('start:dev:mcp-server');
 
     expect(packageJson.scripts?.['build:docker']).toBe(
-      'nest build mist && nest build signal && nest build realtime-subscription-hil && nest build notification',
+      'nest build mist && nest build signal && nest build notification',
     );
     expect(packageJson.scripts?.['build:docker']).not.toContain('mcp-server');
     expect(packageJson.scripts?.['build:docker']).not.toContain('backtest');
-    expect(packageJson.scripts?.['hil:realtime-subscriptions']).toBe(
-      'node dist/apps/realtime-subscription-hil/main.js',
+    expect(packageJson.scripts?.['build:docker']).not.toContain(
+      'realtime-subscription-hil',
     );
+    expect(packageJson.scripts?.['hil:realtime-subscriptions']).toBeUndefined();
   });
 
   it('enforces Stage 2 Dockerfile thread and V8 heap defaults before USER app', () => {

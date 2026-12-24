@@ -39,8 +39,6 @@ mist (NestJS Monorepo)
 │   ├── mist/                      # Main business API, market-data ingress, indicators, Chan geometry (/v1/chan/), inspections & historical collection (HTTP :8001)
 │   ├── signal/                    # Realtime strategy signal engine (HTTP :8010, TCP RPC :9010)
 │   ├── notification/              # Alert delivery & notification gateway (HTTP :8006)
-│   ├── backtest/                  # Offline batch backtest worker (HTTP :8004, TCP RPC :8005, retired from production)
-│   ├── realtime-subscription-hil/ # Realtime subscription hardware-in-the-loop (HIL) verification tool
 │   └── test/                      # System integration & architectural guardrail tests
 └── libs/
     ├── chancore/                  # Pure math Chan Theory core library (fractal / wide Bi / Duan / Zhongshu / BSP)
@@ -169,8 +167,6 @@ Docker Appliance Mesh
   - [Main business API (apps/mist)](./apps/mist/README.md) (Indicators, Chan geometry, pre-market inspections, EOD collection)
   - [Realtime signal engine (apps/signal)](./apps/signal/README.md)
   - [Notification service (apps/notification)](./apps/notification/README.md)
-  - [Offline backtest runtime (apps/backtest)](./apps/backtest/README.md)
-  - [Realtime subscription HIL tool (apps/realtime-subscription-hil)](./apps/realtime-subscription-hil/README.md)
 - **Core Libs**:
   - [Chan Theory core (libs/chancore)](./libs/chancore/README.md)
   - [Rust SIMD indicators (libs/indicators)](./libs/indicators/README.md)

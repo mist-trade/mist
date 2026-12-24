@@ -51,4 +51,4 @@ pnpm run test -- libs/indicators
 
 ## 🔗 上下游边界
 
-- **下游消费方**：`apps/mist`（指标 API）、`apps/signal`（实时策略指标计算）、`apps/backtest`（回测指标预计算）。
+- **下游消费方**：`apps/mist`（指标 API）、`apps/signal`（实时策略指标计算）。

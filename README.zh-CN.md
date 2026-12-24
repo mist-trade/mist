@@ -39,8 +39,6 @@ mist (NestJS Monorepo)
 │   ├── mist/                      # 主业务 API、行情 Ingress、指标计算、缠论图元 (/v1/chan/)、盘前巡检与历史采集 (HTTP :8001)
 │   ├── signal/                    # 实时策略信号评估引擎 (HTTP :8010, TCP RPC :9010)
 │   ├── notification/              # 告警分发与消息通知服务 (HTTP :8006)
-│   ├── backtest/                  # 离线批量回测 Worker (HTTP :8004, TCP RPC :8005，生产栈已退役)
-│   ├── realtime-subscription-hil/ # 实时订阅硬件在环 (HIL) 验证工具
 │   └── test/                      # 架构守门与系统集成测试
 └── libs/
     ├── chancore/                  # 纯数学缠论核心库（分型/宽笔/线段/中枢/买卖点）
@@ -169,8 +167,6 @@ Docker Appliance 容器网格
   - [主业务 API (apps/mist)](./apps/mist/README.md)（含指标计算、缠论几何图元、盘前巡检、收盘采集）
   - [实时信号引擎 (apps/signal)](./apps/signal/README.md)
   - [通知服务 (apps/notification)](./apps/notification/README.md)
-  - [离线回测运行时 (apps/backtest)](./apps/backtest/README.md)
-  - [实时订阅 HIL 工具 (apps/realtime-subscription-hil)](./apps/realtime-subscription-hil/README.md)
 - **核心算法与库说明**：
   - [缠论算法核心库 (libs/chancore)](./libs/chancore/README.md)
   - [Rust 向量化指标库 (libs/indicators)](./libs/indicators/README.md)

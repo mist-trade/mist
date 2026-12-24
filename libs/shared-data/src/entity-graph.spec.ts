@@ -24,11 +24,9 @@ const REPO_ROOT = path.resolve(__dirname, '../../..');
 const ROOT_INCONFIG_FILES = [
   'apps/mist/src/app.module.ts',
   'apps/signal/src/signal-app.module.ts',
-  'apps/mist/src/realtime/hil/realtime-subscription-hil.ts',
 ];
 
-const ALLOWED_ENTITIES_ARRAY =
-  /entities:\s*\[\.\.\.(MIST_ENTITIES|realtimeSubscriptionHilEntities)\]/;
+const ALLOWED_ENTITIES_ARRAY = /entities:\s*\[\.\.\.MIST_ENTITIES\]/;
 
 function listTypeScriptFiles(dir: string): string[] {
   const out: string[] = [];

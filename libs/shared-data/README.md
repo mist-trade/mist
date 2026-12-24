@@ -44,4 +44,4 @@ pnpm run test -- libs/shared-data
 
 ## 🔗 上下游边界
 
-- **共享方**：供 `apps/mist`、`apps/schedule`、`apps/signal`、`apps/backtest`、`apps/notification` 共同引入与注入 TypeORM Repository。
+- **共享方**：供 `apps/mist`、`apps/signal`、`apps/notification` 共同引入与注入 TypeORM Repository。

@@ -6,7 +6,6 @@ services:
       - .env
     ports:
       - "8001:8001"  # Main mist app
-      - "8008:8008"  # Chan test entry
     environment:
       - mysql_server_host=host.docker.internal
       - POLARS_MAX_THREADS=1

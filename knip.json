@@ -2,7 +2,6 @@
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "entry": [
     "apps/*/src/main.ts",
-    "apps/mist/src/realtime/hil/realtime-subscription-hil.ts",
     "webpack.config.js",
     "**/*.spec.ts",
     "test/**/*.ts"
@@ -27,10 +26,6 @@
     "@opentelemetry/core",
     "source-map-support",
     "ts-loader"
-  ],
-  "ignoreFiles": [
-    "apps/mist/src/observability/metrics.ts",
-    "apps/notification/src/observability/metrics.ts"
   ],
   "ignoreExportsUsedInFile": true,
   "ignoreIssues": {

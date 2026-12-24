@@ -197,10 +197,7 @@ describe('service boundary import graph', () => {
     ]);
   });
 
-  it('blocks app-to-app source imports beyond the exact legacy allowlist', () => {
-    const legacyAllowlist = new Set([
-      'apps/realtime-subscription-hil/src/main.ts -> apps/mist/src/realtime/hil/realtime-subscription-hil',
-    ]);
+  it('blocks all cross-app source imports', () => {
     const violations = productionFiles
       .filter((file) => file.includes(`${sep}apps${sep}`))
       .flatMap((file) => {
@@ -218,8 +215,7 @@ describe('service boundary import graph', () => {
           .map(
             ({ target }) =>
               `${relative(root, file)} -> ${relative(root, target)}`,
-          )
-          .filter((edge) => !legacyAllowlist.has(edge));
+          );
       });
 
     expect(violations).toEqual([]);

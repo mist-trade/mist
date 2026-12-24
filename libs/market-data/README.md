@@ -68,7 +68,7 @@ pnpm exec tsc --noEmit
 ## 🔗 上下游边界
 
 - **依赖**：`libs/decimal`（`Decimal8`）、`libs/shared-data`（`K` 实体）、`@app/shared-data` 的 `DataSource`。
-- **被依赖**：`apps/mist` 的 `VisualController` / `IndicatorController`（展示）、`apps/backtest` / `apps/signal`（回测/实时）、`libs/strategy`（薄 shimed，仅 re-export）。
+- **被依赖**：`apps/mist` 的 `VisualController` / `IndicatorController`（展示）、`apps/signal`（实时）、`libs/strategy`（薄 shimed，仅 re-export）。
 - **单一性保障**：
   - `libs/shared-data/src/mappers` 已删除，`apps/mist/src/strategy/adapters/k-strategy-bar.mapper.ts` 已删除。
   - `libs/strategy/src/market-data/*` 与 `projection/strategy-series-imputer.ts` 已薄 shimed 到 `@app/market-data`，不再有 `A→B→A` 重复转换。

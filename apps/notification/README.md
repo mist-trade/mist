@@ -49,5 +49,5 @@ pnpm run test -- apps/notification
 
 ## 🔗 上下游边界
 
-- **上游事件源**：`apps/signal`（策略告警）与 `apps/schedule`（盘前巡检报告）。
+- **上游事件源**：`apps/signal`（策略告警）与 `apps/mist`（盘前巡检报告，原 `apps/schedule` 已合并至此）。
 - **外部通道**：企业微信开放平台 Webhook、自定义 Webhook 端点。
