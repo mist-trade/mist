@@ -33,17 +33,13 @@ export function resolveFeishuOpsWebhook(
       secret: (config.get<string>('FEISHU_OPS_SECRET') ?? '').trim(),
     };
   }
-  const webhook = (
-    config.get<string>('OO_ALERT_FEISHU_WEBHOOK') ||
-    config.get<string>('NOTIFICATION_FEISHU_WEBHOOK') ||
-    ''
-  ).trim();
+  const webhook =
+    (config.get<string>('OO_ALERT_FEISHU_WEBHOOK') ?? '').trim() ||
+    (config.get<string>('NOTIFICATION_FEISHU_WEBHOOK') ?? '').trim();
   if (!webhook) return null;
-  const secret = (
-    config.get<string>('OO_ALERT_FEISHU_SECRET') ||
-    config.get<string>('NOTIFICATION_FEISHU_SECRET') ||
-    ''
-  ).trim();
+  const secret =
+    (config.get<string>('OO_ALERT_FEISHU_SECRET') ?? '').trim() ||
+    (config.get<string>('NOTIFICATION_FEISHU_SECRET') ?? '').trim();
   return { webhook, secret };
 }
 
@@ -55,7 +51,12 @@ export async function deliverFeishuOpsPost(
   timeoutMs = 10_000,
 ): Promise<boolean> {
   const creds = resolveFeishuOpsWebhook(config);
-  if (!creds) return false;
+  if (!creds) {
+    logger.warn(
+      `[${logTag}] Skipping Feishu delivery: no webhook configured (FEISHU_OPS_WEBHOOK_URL / OO_ALERT_FEISHU_WEBHOOK / NOTIFICATION_FEISHU_WEBHOOK)`,
+    );
+    return false;
+  }
   try {
     const payload: Record<string, unknown> = {
       msg_type: 'post',

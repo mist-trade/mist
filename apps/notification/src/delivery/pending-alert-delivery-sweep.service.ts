@@ -154,8 +154,9 @@ export class PendingAlertDeliverySweepService {
     const expectedChannels = (this.adapters ?? [])
       .filter(
         (adapter) =>
-          !adapter.supportsSeverity ||
-          adapter.supportsSeverity(SWEEP_ALERT_SEVERITY),
+          (!adapter.isEnabled || adapter.isEnabled()) &&
+          (!adapter.supportsSeverity ||
+            adapter.supportsSeverity(SWEEP_ALERT_SEVERITY)),
       )
       .map((adapter) => adapter.channel);
 

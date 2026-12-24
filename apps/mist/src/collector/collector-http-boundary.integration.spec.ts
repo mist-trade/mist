@@ -114,4 +114,16 @@ describe('Collector HTTP error boundary integration', () => {
     expect(errorSpy.mock.calls[0][0]).toContain(response.body.requestId);
     expect(errorSpy.mock.calls[0][1]).toContain('database diagnostic secret');
   });
+
+  it('returns 400 Bad Request for invalid tradingDay on POST /v1/collector/post-market-reconcile', async () => {
+    const response = await request(app.getHttpServer())
+      .post('/v1/collector/post-market-reconcile')
+      .send({ tradingDay: '2026-02-30' })
+      .expect(400);
+
+    expect(response.body).toMatchObject({
+      success: false,
+      statusCode: 400,
+    });
+  });
 });

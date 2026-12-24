@@ -26,6 +26,7 @@ export const CHANNEL_ADAPTERS = Symbol('CHANNEL_ADAPTERS');
 export interface ChannelAdapter {
   readonly channel: NotificationChannel;
   readonly supportsSeverity?: (severity: NotificationSeverity) => boolean;
+  readonly isEnabled?: () => boolean;
   send(message: ChannelMessage): Promise<ChannelSendResult>;
 }
 

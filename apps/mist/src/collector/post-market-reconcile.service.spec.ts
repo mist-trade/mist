@@ -341,4 +341,69 @@ describe('PostMarketReconcileService (15:15 direct collection pipeline)', () => 
     );
     expect(tdxStrategy.collectForSecurity).not.toHaveBeenCalled();
   });
+
+  it('propagates explicit historical targetDate to download, collect, DB query, checkpoint, and Feishu alert', async () => {
+    let feishuBody: any = null;
+    const calls = mockQmtDownloadFetch((b) => {
+      feishuBody = b;
+    });
+    const {
+      service,
+      dbRowsQueue,
+      entityManager,
+      qmtStrategy,
+      checkpointManager,
+      timezoneService,
+    } = createHarness();
+    timezoneService.formatTradingDay.mockImplementation((d: Date) =>
+      d.toISOString().startsWith('2026-11-08T16:00') ? '20261109' : '20261112',
+    );
+    timezoneService.formatDate.mockImplementation((d: Date) =>
+      d.toISOString().startsWith('2026-11-08T16:00')
+        ? '2026-11-09'
+        : '2026-11-12',
+    );
+    const missingRows = [
+      { securityId: 10, source: 'qmt', period: Period.DAY, cnt: 1 },
+      { securityId: 10, source: 'qmt', period: Period.FIVE_MIN, cnt: 40 },
+      { securityId: 20, source: 'tdx', period: Period.DAY, cnt: 1 },
+      { securityId: 20, source: 'tdx', period: Period.FIVE_MIN, cnt: 48 },
+    ];
+    dbRowsQueue.push(missingRows, missingRows);
+
+    const target = new Date('2026-11-09T00:00:00+08:00');
+    const report = await service.runPostMarketReconcile(target, {
+      retryDelayMs: 0,
+      downloadPollIntervalMs: 0,
+    });
+
+    expect(report.targetTradingDay).toBe('20261109');
+    expect(report.status).toBe('FAILED');
+    expect(report.sentToFeishu).toBe(true);
+    expect(timezoneService.isTradingDay).toHaveBeenCalledWith(target);
+    expect(calls[0].body.start_time).toBe('20261109000000');
+    expect(calls[0].body.end_time).toBe('20261109235959');
+    expect(qmtStrategy.collectForSecurity).toHaveBeenCalledWith(
+      qmtSec,
+      Period.DAY,
+      new Date('2026-11-09T00:00:00+08:00'),
+      new Date('2026-11-09T23:59:59.999+08:00'),
+    );
+    expect(
+      checkpointManager.advancePeriodAndSecurityCheckpoint,
+    ).toHaveBeenCalledWith(10, '600519', 'qmt', '20261109', '1d');
+    const qb = entityManager.createQueryBuilder.mock.results[0].value;
+    expect(qb.andWhere).toHaveBeenCalledWith(
+      'k.timestamp BETWEEN :start AND :end',
+      {
+        start: new Date('2026-11-09T00:00:00+08:00'),
+        end: new Date('2026-11-09T23:59:59.999+08:00'),
+      },
+    );
+    expect(feishuBody.content.post.zh_cn.title).toContain('20261109');
+    const text = feishuBody.content.post.zh_cn.content
+      .map((r: Array<{ text: string }>) => r.map((x) => x.text).join(''))
+      .join('\n');
+    expect(text).toContain('交易日：20261109');
+  });
 });

@@ -1199,5 +1199,127 @@ describe('PreMarketInspectionService', () => {
         global.fetch = originalFetch;
       }
     });
+
+    it('logs a warning when runInspection skips Feishu delivery due to missing webhook env', async () => {
+      configService.get.mockImplementation((key: string) => {
+        if (key === 'TDX_BASE_URL') return 'http://127.0.0.1:9001';
+        if (key === 'QMT_BASE_URL') return 'http://127.0.0.1:9002';
+        if (key === 'BACKEND_HEALTH_URL') return 'http://127.0.0.1:8001/health';
+        if (key === 'SIGNAL_HEALTH_URL') return 'http://127.0.0.1:8010/health';
+        return undefined;
+      });
+      const warnSpy = jest
+        .spyOn((service as any).logger, 'warn')
+        .mockImplementation(() => undefined);
+      const originalFetch = global.fetch;
+      const fetchMock = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({}),
+      });
+      global.fetch = fetchMock as any;
+
+      try {
+        const report = await service.runInspection(
+          new Date('2026-08-25T09:00:00+08:00'),
+        );
+        expect(report.sentToFeishu).toBe(false);
+        expect(
+          fetchMock.mock.calls.some(([url]) =>
+            String(url).includes('open.feishu.cn'),
+          ),
+        ).toBe(false);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('no webhook configured'),
+        );
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('feishu=skipped/failed'),
+        );
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
+
+    it('recognizes FEISHU_OPS_WEBHOOK_URL in checkPipelineSwitches and delivers report to it', async () => {
+      configService.get.mockImplementation((key: string) => {
+        if (key === 'TDX_BASE_URL') return 'http://127.0.0.1:9001';
+        if (key === 'QMT_BASE_URL') return 'http://127.0.0.1:9002';
+        if (key === 'BACKEND_HEALTH_URL') return 'http://127.0.0.1:8001/health';
+        if (key === 'SIGNAL_HEALTH_URL') return 'http://127.0.0.1:8010/health';
+        if (key === 'FEISHU_OPS_WEBHOOK_URL')
+          return 'https://open.feishu.cn/open-apis/bot/v2/hook/ops-only';
+        return undefined;
+      });
+      const originalFetch = global.fetch;
+      const fetchMock = jest.fn().mockImplementation(async (url: string) => {
+        if (String(url).includes(':8001/health')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              status: 'ok',
+              productizationMode: 'on',
+              strategyMode: 'on',
+              redisAvailable: true,
+              autoReconcile: true,
+            }),
+          };
+        }
+        if (String(url).includes(':8010/health')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: 'ok', realtimeMode: 'on' }),
+          };
+        }
+        if (String(url).includes(':9001/health')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              status: 'ok',
+              realtimeMode: 'builtin',
+              bridge: { ready: true },
+            }),
+          };
+        }
+        if (String(url).includes(':9002/health')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              status: 'ok',
+              realtimeMode: 'builtin',
+              bridge: { ready: true },
+              subscriptions: { ready: true },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ StatusCode: 0 }),
+        };
+      });
+      global.fetch = fetchMock as any;
+
+      try {
+        const report = await service.runInspection(
+          new Date('2026-08-25T09:00:00+08:00'),
+        );
+        expect(report.dimensions.pipelineSwitches.passed).toBe(true);
+        expect(report.dimensions.pipelineSwitches.summary).toContain(
+          'feishu=ok',
+        );
+        expect(report.sentToFeishu).toBe(true);
+        expect(
+          fetchMock.mock.calls.some(([url]) =>
+            String(url).includes('/hook/ops-only'),
+          ),
+        ).toBe(true);
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
   });
 });

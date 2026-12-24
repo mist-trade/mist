@@ -96,13 +96,48 @@ describe('CollectorController collect endpoint (historical only)', () => {
     ).rejects.toThrow(BadRequestException);
   });
 
-  it('delegates triggerPostMarketReconcile to postMarketReconcileService', async () => {
+  it('delegates triggerPostMarketReconcile without tradingDay to default current day', async () => {
     const { controller, postMarketReconcileService } = createHarness();
     const report = await controller.triggerPostMarketReconcile();
     expect(
       postMarketReconcileService.runPostMarketReconcile,
-    ).toHaveBeenCalled();
+    ).toHaveBeenCalledWith(undefined);
     expect(report.status).toBe('PASSED');
+  });
+
+  it('normalizes YYYY-MM-DD tradingDay to Asia/Shanghai start-of-day Date', async () => {
+    const { controller, postMarketReconcileService } = createHarness();
+    await controller.triggerPostMarketReconcile({ tradingDay: '2026-12-23' });
+    expect(
+      postMarketReconcileService.runPostMarketReconcile,
+    ).toHaveBeenCalledWith(new Date('2026-12-23T00:00:00+08:00'));
+  });
+
+  it('normalizes YYYYMMDD tradingDay to Asia/Shanghai start-of-day Date', async () => {
+    const { controller, postMarketReconcileService } = createHarness();
+    await controller.triggerPostMarketReconcile({ tradingDay: '20261223' });
+    expect(
+      postMarketReconcileService.runPostMarketReconcile,
+    ).toHaveBeenCalledWith(new Date('2026-12-23T00:00:00+08:00'));
+  });
+
+  it.each([
+    '',
+    '   ',
+    '2026/12/23',
+    '2026-12-23 15:15:00',
+    '2026-02-30',
+    '20260229',
+    '20261301',
+    'not-a-date',
+  ])('rejects invalid tradingDay %j with BadRequestException', async (bad) => {
+    const { controller, postMarketReconcileService } = createHarness();
+    await expect(
+      controller.triggerPostMarketReconcile({ tradingDay: bad }),
+    ).rejects.toThrow(BadRequestException);
+    expect(
+      postMarketReconcileService.runPostMarketReconcile,
+    ).not.toHaveBeenCalled();
   });
 
   it('advances 1d period checkpoint watermark when collect stores DAY bars', async () => {

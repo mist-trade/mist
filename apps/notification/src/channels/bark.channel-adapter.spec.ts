@@ -40,6 +40,37 @@ describe('BarkChannelAdapter', () => {
     expect(adapter.supportsSeverity('P2_OPS')).toBe(false);
   });
 
+  it('reports isEnabled() accurately based on BARK_ENABLED, BARK_SERVER_URL, and BARK_DEVICE_KEY', () => {
+    expect(new BarkChannelAdapter(configStub({})).isEnabled()).toBe(false);
+    expect(
+      new BarkChannelAdapter(
+        configStub({
+          BARK_ENABLED: false,
+          BARK_SERVER_URL: 'http://100.69.134.7:8080',
+          BARK_DEVICE_KEY: 'dk-1',
+        }),
+      ).isEnabled(),
+    ).toBe(false);
+    expect(
+      new BarkChannelAdapter(
+        configStub({
+          BARK_ENABLED: 'true',
+          BARK_SERVER_URL: '   ',
+          BARK_DEVICE_KEY: 'dk-1',
+        }),
+      ).isEnabled(),
+    ).toBe(false);
+    expect(
+      new BarkChannelAdapter(
+        configStub({
+          BARK_ENABLED: true,
+          BARK_SERVER_URL: 'http://100.69.134.7:8080',
+          BARK_DEVICE_KEY: 'dk-1',
+        }),
+      ).isEnabled(),
+    ).toBe(true);
+  });
+
   it('returns permanent_failure with BARK_NOT_CONFIGURED when disabled or missing credentials', async () => {
     const fetchMock = jest.fn() as FetchMock;
     global.fetch = fetchMock as unknown as typeof fetch;

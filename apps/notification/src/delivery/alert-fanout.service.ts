@@ -64,7 +64,8 @@ export class AlertFanoutService {
       DEFAULT_FANOUT_SEVERITY;
     const targetAdapters = this.adapters.filter(
       (adapter) =>
-        !adapter.supportsSeverity || adapter.supportsSeverity(severity),
+        (!adapter.isEnabled || adapter.isEnabled()) &&
+        (!adapter.supportsSeverity || adapter.supportsSeverity(severity)),
     );
 
     if (targetAdapters.length === 0) {

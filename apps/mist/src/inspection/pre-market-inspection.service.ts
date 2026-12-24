@@ -19,6 +19,7 @@ import {
   buildFeishuPostFromLines,
   deliverFeishuOpsPost,
   FeishuRichTextPost,
+  resolveFeishuOpsWebhook,
 } from '../common/feishu-ops-webhook.helper';
 import { QmtSource } from '../sources/qmt/qmt-source.service';
 import {
@@ -793,9 +794,12 @@ export class PreMarketInspectionService {
     };
 
     const sentFeishu = await this.deliverFeishuReport(report);
-    this.logger.log(
-      `[PreMarketInspection] delivery result feishu=${sentFeishu ? 'sent' : 'skipped/failed'} targetDate=${dateStr} status=${overallStatus}`,
-    );
+    const deliveryMsg = `[PreMarketInspection] delivery result feishu=${sentFeishu ? 'sent' : 'skipped/failed'} targetDate=${dateStr} status=${overallStatus}`;
+    if (sentFeishu) {
+      this.logger.log(deliveryMsg);
+    } else {
+      this.logger.warn(deliveryMsg);
+    }
     return { ...report, sentToFeishu: sentFeishu };
   }
 
@@ -1125,9 +1129,7 @@ export class PreMarketInspectionService {
     const qmtBase =
       this.configService.get<string>(DIVIDEND_ENV_KEYS.QMT_BASE_URL) ??
       PRE_MARKET_INSPECTION_CONFIG.DEFAULT_QMT_BASE_URL;
-    const feishuWebhook =
-      this.configService.get<string>('OO_ALERT_FEISHU_WEBHOOK') ||
-      this.configService.get<string>('NOTIFICATION_FEISHU_WEBHOOK');
+    const feishuWebhook = resolveFeishuOpsWebhook(this.configService);
 
     const errors: string[] = [];
     const remediation: string[] = [];

@@ -99,6 +99,14 @@ export class BarkChannelAdapter implements ChannelAdapter {
     };
   }
 
+  isEnabled(): boolean {
+    const rawEnabled = this.config.get<boolean | string>('BARK_ENABLED');
+    const enabled = rawEnabled === true || rawEnabled === 'true';
+    const serverUrl = (this.config.get<string>('BARK_SERVER_URL') ?? '').trim();
+    const deviceKey = (this.config.get<string>('BARK_DEVICE_KEY') ?? '').trim();
+    return enabled && serverUrl.length > 0 && deviceKey.length > 0;
+  }
+
   supportsSeverity(severity: NotificationSeverity): boolean {
     return severity === 'P0_URGENT' || severity === 'P1_PREVIEW';
   }
@@ -111,12 +119,7 @@ export class BarkChannelAdapter implements ChannelAdapter {
       };
     }
 
-    const rawEnabled = this.config.get<boolean | string>('BARK_ENABLED');
-    const enabled = rawEnabled === true || rawEnabled === 'true';
-    const serverUrl = (this.config.get<string>('BARK_SERVER_URL') ?? '').trim();
-    const deviceKey = (this.config.get<string>('BARK_DEVICE_KEY') ?? '').trim();
-
-    if (!enabled || !serverUrl || !deviceKey) {
+    if (!this.isEnabled()) {
       return {
         status: 'permanent_failure',
         errorCode: 'BARK_NOT_CONFIGURED',
@@ -124,6 +127,9 @@ export class BarkChannelAdapter implements ChannelAdapter {
           'Bark adapter not configured (BARK_ENABLED/BARK_SERVER_URL/BARK_DEVICE_KEY)',
       };
     }
+
+    const serverUrl = (this.config.get<string>('BARK_SERVER_URL') ?? '').trim();
+    const deviceKey = (this.config.get<string>('BARK_DEVICE_KEY') ?? '').trim();
 
     const aesKey = (this.config.get<string>('BARK_AES_KEY') ?? '').trim();
     const aesIv = (this.config.get<string>('BARK_AES_IV') ?? '').trim();

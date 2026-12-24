@@ -246,6 +246,34 @@ describe('AlertFanoutService', () => {
     await expect(service.run(groupJob([5]))).rejects.toBe(failure);
   });
 
+  it('skips adapters whose isEnabled returns false while still delivering enabled channels', async () => {
+    const feishu: ChannelAdapter = {
+      channel: NotificationChannel.FEISHU,
+      send: jest.fn(),
+    };
+    const bark: ChannelAdapter = {
+      channel: NotificationChannel.BARK,
+      isEnabled: () => false,
+      send: jest.fn(),
+    };
+    service = makeService([feishu, bark]);
+    alertEvents.find.mockResolvedValueOnce([{ id: 5 }]);
+    deliveries.find.mockResolvedValueOnce([]);
+
+    await service.run(groupJob([5]));
+
+    expect(deliveries.save).toHaveBeenCalledTimes(1);
+    expect(deliveries.save).toHaveBeenCalledWith([
+      expect.objectContaining({ channel: NotificationChannel.FEISHU }),
+    ]);
+    expect(queue.enqueueChannel).toHaveBeenCalledTimes(1);
+    expect(queue.enqueueChannel).toHaveBeenCalledWith(
+      GROUP,
+      [5],
+      NotificationChannel.FEISHU,
+    );
+  });
+
   it('filters out adapters whose supportsSeverity returns false before creating delivery rows', async () => {
     const feishu: ChannelAdapter = {
       channel: NotificationChannel.FEISHU,

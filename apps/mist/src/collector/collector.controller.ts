@@ -9,6 +9,10 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { CollectDto } from './dto/collect.dto';
+import {
+  PostMarketReconcileDto,
+  parsePostMarketReconcileTradingDay,
+} from './dto/post-market-reconcile.dto';
 import { CollectionStrategyRegistry } from './strategies/collection-strategy.registry';
 import { SecurityService } from '../security/security.service';
 import { TimezoneService } from '@app/timezone';
@@ -36,8 +40,14 @@ export class CollectorController {
   @Post('post-market-reconcile')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: '手动触发盘后日终直连补水与库表完整性复核闭环' })
-  async triggerPostMarketReconcile(): Promise<PostMarketReconcileReport> {
-    return this.postMarketReconcileService.runPostMarketReconcile();
+  async triggerPostMarketReconcile(
+    @Body() body?: PostMarketReconcileDto,
+  ): Promise<PostMarketReconcileReport> {
+    const targetDate =
+      body?.tradingDay !== undefined
+        ? parsePostMarketReconcileTradingDay(body.tradingDay)
+        : undefined;
+    return this.postMarketReconcileService.runPostMarketReconcile(targetDate);
   }
 
   @Post('collect')
