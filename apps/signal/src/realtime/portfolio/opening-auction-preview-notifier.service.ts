@@ -57,13 +57,36 @@ export class OpeningAuctionPreviewNotifierService
       return;
     }
 
-    const meta = this.portfolioHost.getPrimaryStrategyMeta();
-    if (!meta) {
+    const primaryMeta = this.portfolioHost.getPrimaryStrategyMeta();
+    if (!primaryMeta) {
       this.logger.warn({
         code: 'opening_auction_preview_missing_strategy_meta',
         tradingDay: alert.tradingDay,
       });
       return;
+    }
+
+    const strategyIdsByCode = new Map<string, Set<string>>();
+    const recordStrategyId = (securityCode: string, rawId: unknown): void => {
+      if (typeof rawId !== 'string' || rawId.trim().length === 0) return;
+      const set = strategyIdsByCode.get(securityCode) ?? new Set<string>();
+      set.add(rawId.trim());
+      strategyIdsByCode.set(securityCode, set);
+    };
+    for (const diag of [alert.previewDiagnostic, alert.baselineDiagnostic]) {
+      if (!diag) continue;
+      for (const p of diag.intentPreviews) {
+        recordStrategyId(p.securityCode, p.strategyId);
+      }
+      for (const row of [
+        ...diag.sellOrders,
+        ...diag.presizedCashBufferBuys,
+        ...diag.finalIntents,
+      ]) {
+        if (typeof row.securityCode === 'string') {
+          recordStrategyId(row.securityCode, row.strategyId);
+        }
+      }
     }
 
     const identityMap = this.portfolioHost.getIdentityMap();
@@ -101,6 +124,19 @@ export class OpeningAuctionPreviewNotifierService
         });
         continue;
       }
+      const matchedStrategyIds = [
+        ...(strategyIdsByCode.get(securityCode) ?? []),
+      ].sort();
+      const resolvedMeta =
+        (matchedStrategyIds.length > 0 &&
+        typeof this.portfolioHost.getStrategyMeta === 'function'
+          ? this.portfolioHost.getStrategyMeta(matchedStrategyIds[0])
+          : null) ?? primaryMeta;
+      const resolvedStrategyId =
+        matchedStrategyIds.length > 0
+          ? matchedStrategyIds.join(', ')
+          : primaryMeta.strategyId;
+
       const base = baseByCode.get(securityCode);
       const prev = previewByCode.get(securityCode);
       const summary = items.map((i) => i.detail).join('；');
@@ -112,7 +148,7 @@ export class OpeningAuctionPreviewNotifierService
         tickKind: TICK_KIND_MARKET_OPEN_0930,
         effectiveTime: effectiveTime.toISOString(),
         tradingDay: alert.tradingDay,
-        strategyId: meta.strategyId,
+        strategyId: resolvedStrategyId,
         portfolioId: DEFAULT_PORTFOLIO_ID,
         auctionPreview: {
           summary,
@@ -135,10 +171,10 @@ export class OpeningAuctionPreviewNotifierService
 
       candidates.push(
         Object.freeze({
-          definitionId: meta.definitionId,
-          versionId: meta.versionId,
+          definitionId: resolvedMeta.definitionId,
+          versionId: resolvedMeta.versionId,
           securityId,
-          source: meta.realtimeSources[0] ?? 'qmt',
+          source: resolvedMeta.realtimeSources[0] ?? 'qmt',
           period: PREVIEW_PERIOD_MINUTES,
           signalKind: 'entry',
           signalTime: effectiveTime,
@@ -152,13 +188,14 @@ export class OpeningAuctionPreviewNotifierService
             eventCategory: PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922,
             summary,
             anomalies: items,
+            strategyIds: matchedStrategyIds,
           },
           contextSnapshot: Object.freeze({
             portfolioMode: this.portfolioHost.mode,
-            portfolioStrategyId: meta.strategyId,
+            portfolioStrategyId: resolvedStrategyId,
             portfolioAlert,
           }),
-          ruleSnapshot: meta.ruleSnapshot,
+          ruleSnapshot: resolvedMeta.ruleSnapshot,
           dedupeKey: `${PREVIEW_DEDUPE_PREFIX}:${alert.tradingDay}:${DEFAULT_PORTFOLIO_ID}:${securityCode}`,
         }),
       );

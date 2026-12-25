@@ -290,6 +290,10 @@ export class RealtimePortfolioHostService
     return this.strategyMetaById.values().next().value ?? null;
   }
 
+  getStrategyMeta(strategyId: StrategyId): RegisteredStrategyMetadata | null {
+    return this.strategyMetaById.get(strategyId) ?? null;
+  }
+
   getRuntime(): RealtimePortfolioRuntime | null {
     return this.runtime;
   }

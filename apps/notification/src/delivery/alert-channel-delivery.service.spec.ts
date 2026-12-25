@@ -547,6 +547,88 @@ describe('AlertChannelDeliveryService (V2 grouped, authoritative PortfolioAlertP
     logSpy.mockRestore();
   });
 
+  it('does not label 09:25 MARKET_OPEN_0930 overnight fill receipt as 日线收盘 and omits ms diagnostics footer on normal Feishu delivery', async () => {
+    const overnightPayload: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+      securityCode: '159985.SZ',
+      period: 1440,
+      tickKind: 'MARKET_OPEN_0930',
+      effectiveTime: '2026-12-25T01:25:00.000Z',
+      tradingDay: '2026-12-25',
+      strategyId: 'PureBear5_Comm4',
+      portfolioId: 'default',
+      fill: {
+        side: 'BUY',
+        quantity: 15800,
+        priceLi: '2195',
+        grossAmountLi: '34681000',
+        feesLi: '3468',
+        netAmountLi: '-34684468',
+        fillTime: '2026-12-25T01:25:00.000Z',
+        originReason: 'coexist_S3_WF_Comm_C60',
+        settlementSource: PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
+      },
+      accountSnapshot: {
+        totalPhysicalCashLi: '628899306',
+        positionShares: 15800,
+        totalNavLi: '1000000000',
+        tradingDay: '2026-12-25',
+      },
+    };
+    const sig = makeSignal(
+      {
+        id: 274,
+        securityId: 16,
+        createdAt: new Date('2026-12-25T01:25:06.000Z'),
+      },
+      overnightPayload,
+    );
+    primeGroup(
+      [delivery({ id: 107, strategyAlertEventId: 174 })],
+      [
+        {
+          id: 174,
+          strategySignalId: 274,
+          createdAt: new Date('2026-12-25T01:25:06.000Z'),
+        },
+      ],
+      [sig],
+      [{ status: StrategyAlertDeliveryStatus.SENT }],
+    );
+    adapter.send.mockResolvedValue({
+      status: 'sent',
+      providerMessageId: 'mid-overnight',
+    });
+    const logSpy = jest.spyOn(
+      (service as unknown as { logger: { log: jest.Mock } }).logger,
+      'log',
+    );
+
+    await service.run(
+      {
+        contractVersion: 2 as const,
+        group: {
+          securityId: 16,
+          effectiveTime: '2026-12-25T01:25:00.000Z',
+        },
+        channel: 'feishu',
+        alertEventIds: [174],
+      },
+      0,
+      5,
+    );
+
+    const text = adapter.send.mock.calls[0][0].text as string;
+    expect(text).not.toContain('日线收盘');
+    expect(text).not.toContain('coexist_S3_WF_Comm_C60');
+    expect(text).not.toContain('⏱ 诊断');
+    expect(logSpy).toHaveBeenCalledWith(
+      expect.stringContaining('barCloseAt="2026-12-25 09:25:00"'),
+    );
+    logSpy.mockRestore();
+  });
+
   it('uses injected NotificationClock deterministically for queuedMs, httpMs, and sentAt', async () => {
     const timestamps = [
       new Date('2026-08-12T01:35:10.000Z'),

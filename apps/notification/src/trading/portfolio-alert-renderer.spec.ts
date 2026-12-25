@@ -549,6 +549,9 @@ describe('portfolio-alert-renderer (Feishu & Bark)', () => {
     expect(feishu.group).toBe(PORTFOLIO_BARK_GROUP_RISK);
     expect(feishu.text).toContain('触及涨停/封板');
     expect(feishu.text).toContain('5400 -> 4900');
+    // 标题不再重复拼接 summary，每条 detail 只出现一次
+    expect(feishu.text.match(/触及涨停\/封板/g)).toHaveLength(1);
+    expect(feishu.text.match(/5400 -> 4900/g)).toHaveLength(1);
 
     const bark = renderPortfolioBarkMessage([
       { payload: previewPayload, securityName: '黄金ETF' },
@@ -558,5 +561,130 @@ describe('portfolio-alert-renderer (Feishu & Bark)', () => {
     expect(bark.group).toBe(PORTFOLIO_BARK_GROUP_RISK);
     expect(bark.level).toBe(PORTFOLIO_BARK_LEVEL_TIME_SENSITIVE);
     expect(bark.text).toContain('触及涨停/封板');
+    expect(bark.text.match(/触及涨停\/封板/g)).toHaveLength(1);
+  });
+
+  it('renders merged 09:25 overnight fill receipt compactly (sell-first, final snapshot, no originReason) for both Feishu and Bark', () => {
+    const buyA: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+      securityCode: '159985.SZ',
+      period: 1440,
+      tickKind: 'MARKET_OPEN_0930',
+      effectiveTime: '2026-12-25T01:25:00.000Z',
+      tradingDay: '2026-12-25',
+      strategyId: 'PureBear5_Comm4',
+      portfolioId: 'default',
+      fill: {
+        side: 'BUY',
+        quantity: 15800,
+        priceLi: '2195',
+        grossAmountLi: '34681000',
+        feesLi: '3468',
+        netAmountLi: '-34684468',
+        fillTime: '2026-12-25T01:25:00.000Z',
+        originReason: 'coexist_S3_WF_Comm_C60',
+        settlementSource: PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
+      },
+      accountSnapshot: {
+        totalPhysicalCashLi: '650721088',
+        positionShares: 44300,
+        totalNavLi: '999497288',
+        tradingDay: '2026-12-25',
+      },
+    };
+    const buyB: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+      securityCode: '159981.SZ',
+      period: 1440,
+      tickKind: 'MARKET_OPEN_0930',
+      effectiveTime: '2026-12-25T01:25:00.000Z',
+      tradingDay: '2026-12-25',
+      strategyId: 'PureBear5_Comm4',
+      portfolioId: 'default',
+      fill: {
+        side: 'BUY',
+        quantity: 11600,
+        priceLi: '1881',
+        grossAmountLi: '21819600',
+        feesLi: '2182',
+        netAmountLi: '-21821782',
+        fillTime: '2026-12-25T01:25:00.000Z',
+        originReason: 'coexist_S3_WF_Comm_C60',
+        settlementSource: PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
+      },
+      accountSnapshot: {
+        totalPhysicalCashLi: '628899306',
+        positionShares: 45100,
+        totalNavLi: '999495106',
+        tradingDay: '2026-12-25',
+      },
+    };
+    const sellDef: PortfolioAlertPayloadV1 = {
+      contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+      eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+      securityCode: '511260.SH',
+      period: 1440,
+      tickKind: 'MARKET_OPEN_0930',
+      effectiveTime: '2026-12-25T01:25:00.000Z',
+      tradingDay: '2026-12-25',
+      strategyId: 'PureBear5_Bond',
+      portfolioId: 'default',
+      fill: {
+        side: 'SELL',
+        quantity: 100,
+        priceLi: '138200',
+        grossAmountLi: '13820000',
+        feesLi: '0',
+        netAmountLi: '13820000',
+        fillTime: '2026-12-25T01:25:00.000Z',
+        deferred: true,
+        originReason: 'coexist_S3_WF_Comm_C60',
+        settlementSource: PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
+      },
+      accountSnapshot: {
+        totalPhysicalCashLi: '664541088',
+        positionShares: 0,
+        totalNavLi: '1000000000',
+        tradingDay: '2026-12-25',
+      },
+    };
+
+    const feishu = renderPortfolioFeishuMessage([
+      { payload: sellDef, securityName: '十年国债ETF' },
+      { payload: buyA, securityName: '豆粕ETF' },
+      { payload: buyB, securityName: '能源化工ETF' },
+    ]);
+    expect(feishu.severity).toBe(PORTFOLIO_SEVERITY_OPS);
+    expect(feishu.text).toContain(
+      `${PORTFOLIO_LABEL_OVERNIGHT_FILL_RECEIPT} 2026-12-25 09:25 (Asia/Shanghai)`,
+    );
+    expect(feishu.text).not.toContain('2026-12-25 | 2026-12-25');
+    expect(feishu.text).not.toContain('coexist_S3_WF_Comm_C60');
+    expect(feishu.text).not.toContain('日线收盘');
+    expect(feishu.text).toContain('顺延成交');
+    expect(feishu.text).toContain('持仓 44,300股');
+    expect(feishu.text).toContain('持仓 45,100股');
+    expect(feishu.text).toContain('可用现金 ¥628,899.306');
+    expect(feishu.text).toContain('总净值 ¥999,495.106');
+    expect(feishu.text).toContain(OVERNIGHT_RECEIPT_NO_CHASE_NOTE);
+    // 先卖后买排序
+    expect(feishu.text.indexOf('511260.SH')).toBeLessThan(
+      feishu.text.indexOf('159981.SZ'),
+    );
+    expect(feishu.text.indexOf('511260.SH')).toBeLessThan(
+      feishu.text.indexOf('159985.SZ'),
+    );
+
+    const bark = renderPortfolioBarkMessage([
+      { payload: sellDef, securityName: '十年国债ETF' },
+      { payload: buyA, securityName: '豆粕ETF' },
+      { payload: buyB, securityName: '能源化工ETF' },
+    ]);
+    expect(bark.title).toContain(PORTFOLIO_LABEL_OVERNIGHT_FILL_RECEIPT);
+    expect(bark.text).toContain('先卖: 511260.SH');
+    expect(bark.text).toContain('再买: 159981.SZ');
+    expect(bark.text).toContain('628,899.306');
   });
 });

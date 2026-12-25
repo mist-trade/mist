@@ -22,6 +22,7 @@ import {
   resolveFeishuOpsWebhook,
 } from '../common/feishu-ops-webhook.helper';
 import { QmtSource } from '../sources/qmt/qmt-source.service';
+import { CORE_PERIODS } from '../collector/post-market-reconcile.service';
 import {
   BEIJING_DATE_SUFFIX,
   DIVIDEND_FEISHU_TITLES,
@@ -89,13 +90,6 @@ export interface DividendInspectionReport {
   readonly failed: readonly DividendFailureItem[];
   readonly sentToFeishu: boolean;
 }
-
-const REQUIRED_INTRADAY_PERIODS: Period[] = [
-  Period.DAY,
-  Period.ONE_MIN,
-  Period.FIVE_MIN,
-  Period.THIRTY_MIN,
-];
 
 const DIVIDEND_ENV_KEYS = Object.freeze({
   QMT_BASE_URL: 'QMT_BASE_URL',
@@ -935,7 +929,7 @@ export class PreMarketInspectionService {
       const code =
         activeAssignments.find((a) => a.securityId === secId)?.security?.code ??
         `ID=${secId}`;
-      for (const period of REQUIRED_INTRADAY_PERIODS) {
+      for (const period of CORE_PERIODS) {
         const count = await this.kRepo.count({
           where: {
             security: { id: secId },
@@ -959,7 +953,7 @@ export class PreMarketInspectionService {
         details: missingItems.slice(0, 10), // Limit summary to first 10
         remediation: [
           `缺失标的: ${[...missingTargets].join(', ')}`,
-          `手动补录：POST 后端 8001 /v1/collector/collect，body {"code":"<code>","period":<1|5|30>,"startDate":"${prevDateStr}","endDate":"${prevDateStr}"}（与收盘同步同走 collectKForSource；TDX 源 1m 历史可能无数据，返回 count=0 即 provider 无该数据）`,
+          `手动补录：POST 后端 8001 /v1/collector/collect，body {"code":"<code>","period":<5|1440>,"startDate":"${prevDateStr}","endDate":"${prevDateStr}"}（仅校验与补录 5m=5 / 1d=1440 核心周期）`,
         ],
       };
     }

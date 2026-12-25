@@ -752,6 +752,28 @@ export interface AlertDeliveryBatchGroup<T> {
 const DAILY_PERIOD_MINUTES = 1440;
 const INTRADAY_EXIT_GROUP_PREFIX = 'intraday-exit' as const;
 const INTRADAY_REBALANCE_GROUP_PREFIX = 'intraday-rebalance' as const;
+const OVERNIGHT_FILL_GROUP_PREFIX = 'overnight-fill' as const;
+
+/**
+ * 构造次日 09:25 隔夜竞价结算回执的跨标的统一投递分组键（严格不与 `internal_netting` 混组）。
+ */
+export function buildOvernightAuctionFillGroupKey(
+  portfolioId: string,
+  effectiveMs: number,
+): string {
+  if (!isNonEmptyTrimmedString(portfolioId)) {
+    throw new TypeError('portfolioId must be a non-empty string');
+  }
+  const normalizedPortfolioId = portfolioId.trim();
+  if (CONTROL_OR_WHITESPACE_NO_COLON_PATTERN.test(normalizedPortfolioId)) {
+    throw new TypeError(
+      'portfolioId must not contain whitespace or control characters',
+    );
+  }
+  return [OVERNIGHT_FILL_GROUP_PREFIX, normalizedPortfolioId, effectiveMs].join(
+    GROUP_KEY_SEPARATOR,
+  );
+}
 
 /** 判断组合载荷是否为盘中紧急风控止损（5m/盘中 `URGENT_RISK_CUT`）。 */
 export function isIntradayUrgentRiskCutPayload(
@@ -805,18 +827,27 @@ export function groupAlertDeliveriesWithOvernightAuction<T>(
     const portfolioId = decoded?.portfolioId ?? DEFAULT_PORTFOLIO_ID;
     const isOvernight =
       decoded !== null && isOvernightAuctionIntentPayload(decoded);
+    const isOvernightFill =
+      decoded !== null &&
+      !isOvernight &&
+      isOvernightAuctionSettlementFillPayload(decoded);
     const isExit =
       decoded !== null &&
       !isOvernight &&
+      !isOvernightFill &&
       isIntradayUrgentRiskCutPayload(decoded);
     const isRebalance =
       decoded !== null &&
       !isOvernight &&
+      !isOvernightFill &&
       !isExit &&
       (decoded.eventCategory === PORTFOLIO_ALERT_CATEGORY_BUY_INTENT ||
         decoded.eventCategory === PORTFOLIO_ALERT_CATEGORY_SELL_INTENT);
 
-    if (decoded === null || (!isOvernight && !isExit && !isRebalance)) {
+    if (
+      decoded === null ||
+      (!isOvernight && !isOvernightFill && !isExit && !isRebalance)
+    ) {
       pushRegular(e);
       continue;
     }
@@ -830,7 +861,12 @@ export function groupAlertDeliveriesWithOvernightAuction<T>(
             e.definitionId,
             e.effectiveTime.getTime(),
           )
-      : `${isExit ? INTRADAY_EXIT_GROUP_PREFIX : INTRADAY_REBALANCE_GROUP_PREFIX}:${portfolioId}:${e.effectiveTime.getTime()}`;
+      : isOvernightFill
+        ? buildOvernightAuctionFillGroupKey(
+            portfolioId,
+            e.effectiveTime.getTime(),
+          )
+        : `${isExit ? INTRADAY_EXIT_GROUP_PREFIX : INTRADAY_REBALANCE_GROUP_PREFIX}:${portfolioId}:${e.effectiveTime.getTime()}`;
     const bucket = buckets.get(key) ?? {
       isOvernightAuction: isOvernight,
       minDistinct: isRebalance ? 2 : 1,

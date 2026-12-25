@@ -18,6 +18,7 @@ import {
   isInternalNettingFillPayload,
   isOvernightAuctionSettlementFillPayload,
   PORTFOLIO_ALERT_CONTEXT_KEY,
+  PORTFOLIO_ALERT_TICK_MARKET_CLOSE_1500,
   type AlertDeliveryChannel,
   type AlertDeliveryChannelJobV2,
   type PortfolioAlertPayloadV1,
@@ -260,6 +261,7 @@ export class AlertChannelDeliveryService {
         channel,
         items,
         timing,
+        attemptsMade > 0,
       );
       if (!preparedOutcome.ok) {
         // Fail-closed：缺失或非法 PortfolioAlertPayloadV1 判为永久性契约错误，
@@ -457,6 +459,7 @@ export class AlertChannelDeliveryService {
     channel: NotificationChannel,
     items: readonly AlertEvidenceItem[],
     timing?: DeliveryTimingContext,
+    isRetry = false,
   ): PrepareDeliveryOutcome {
     const portfolioDecoded: Array<{
       readonly item: AlertEvidenceItem;
@@ -489,8 +492,16 @@ export class AlertChannelDeliveryService {
 
     const effectiveTime = new Date(group.effectiveTime);
     const isDailyClose = portfolioDecoded.every(
-      (entry) => entry.payload.period === PERIOD_MINUTES['1d'],
+      (entry) =>
+        entry.payload.period === PERIOD_MINUTES['1d'] &&
+        entry.payload.tickKind === PORTFOLIO_ALERT_TICK_MARKET_CLOSE_1500,
     );
+    const isOvernightFillBatch = portfolioDecoded.every((entry) =>
+      isOvernightAuctionSettlementFillPayload(entry.payload),
+    );
+    const hasRetryOrDeferred =
+      isRetry ||
+      portfolioDecoded.some((entry) => entry.payload.fill?.deferred === true);
     const signalAt = resolveLatestSignalAt(items, effectiveTime);
     const diagnostics = buildPreSendDiagnostics({
       effectiveTime,
@@ -541,9 +552,13 @@ export class AlertChannelDeliveryService {
       };
     } else {
       const rendered = renderPortfolioFeishuMessage(renderItems);
+      const omitNormalDiagnosticsFooter =
+        isOvernightFillBatch && !hasRetryOrDeferred;
       channelMessage = {
         title: rendered.title,
-        text: `${rendered.text}\n${formatDiagnosticsFooter(diagnostics)}`,
+        text: omitNormalDiagnosticsFooter
+          ? rendered.text
+          : `${rendered.text}\n${formatDiagnosticsFooter(diagnostics)}`,
         group: rendered.group,
         severity: rendered.severity,
       };

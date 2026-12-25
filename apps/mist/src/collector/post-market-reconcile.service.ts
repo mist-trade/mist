@@ -57,7 +57,7 @@ export interface PostMarketReconcileOptions {
 }
 
 const QMT_SYMBOL_RE = /^\d{6}\.(?:SH|SZ|BJ)$/;
-const CORE_PERIODS: readonly Period[] = [Period.DAY, Period.FIVE_MIN];
+export const CORE_PERIODS: readonly Period[] = [Period.DAY, Period.FIVE_MIN];
 const defaultSleep = (ms: number): Promise<void> =>
   new Promise((r) => setTimeout(r, ms));
 

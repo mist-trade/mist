@@ -1,4 +1,5 @@
 import {
+  buildOvernightAuctionFillGroupKey,
   buildOvernightAuctionGroupKey,
   buildOvernightAuctionPortfolioGroupKey,
   buildPortfolioAlertDedupeKeyV1,
@@ -1009,6 +1010,115 @@ describe('portfolio-alert.contract (V1)', () => {
       expect(result[0]?.isOvernightAuction).toBe(true);
       expect(result[0]?.descriptor.securityId).toBe(401);
       expect(result[0]?.members.map((m) => m.id)).toEqual([1, 2]);
+    });
+
+    it('groups same-batch overnight_auction fill receipts into one group without mixing internal_netting', () => {
+      const effectiveTime = new Date('2026-12-25T01:25:00.000Z');
+      const expectedKey = buildOvernightAuctionFillGroupKey(
+        'default',
+        effectiveTime.getTime(),
+      );
+      expect(expectedKey).toBe(
+        `overnight-fill:default:${effectiveTime.getTime()}`,
+      );
+
+      const result = groupAlertDeliveriesWithOvernightAuction([
+        {
+          item: { id: 174 },
+          definitionId: 26,
+          securityId: 16,
+          regularGroupKey: 'regular:16:174',
+          effectiveTime,
+          tradingDay: '2026-12-25',
+          portfolioAlertRaw: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+            securityCode: '159985.SZ',
+            period: 1440,
+            tickKind: 'MARKET_OPEN_0930',
+            effectiveTime: effectiveTime.toISOString(),
+            tradingDay: '2026-12-25',
+            strategyId: 'PureBear5_Comm4',
+            portfolioId: 'default',
+            fill: {
+              side: 'BUY',
+              quantity: 15800,
+              priceLi: '2195',
+              grossAmountLi: '34681000',
+              feesLi: '3468',
+              netAmountLi: '-34684468',
+              fillTime: effectiveTime.toISOString(),
+              settlementSource: PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
+            },
+          },
+        },
+        {
+          item: { id: 175 },
+          definitionId: 26,
+          securityId: 17,
+          regularGroupKey: 'regular:17:175',
+          effectiveTime,
+          tradingDay: '2026-12-25',
+          portfolioAlertRaw: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_BUY_FILL,
+            securityCode: '159981.SZ',
+            period: 1440,
+            tickKind: 'MARKET_OPEN_0930',
+            effectiveTime: effectiveTime.toISOString(),
+            tradingDay: '2026-12-25',
+            strategyId: 'PureBear5_Comm4',
+            portfolioId: 'default',
+            fill: {
+              side: 'BUY',
+              quantity: 11600,
+              priceLi: '1881',
+              grossAmountLi: '21819600',
+              feesLi: '2182',
+              netAmountLi: '-21821782',
+              fillTime: effectiveTime.toISOString(),
+              settlementSource: PORTFOLIO_ALERT_SETTLEMENT_OVERNIGHT_AUCTION,
+            },
+          },
+        },
+        {
+          item: { id: 176 },
+          definitionId: 26,
+          securityId: 19,
+          regularGroupKey: 'regular:19:176',
+          effectiveTime,
+          tradingDay: '2026-12-25',
+          portfolioAlertRaw: {
+            contractVersion: PORTFOLIO_ALERT_CONTRACT_VERSION,
+            eventCategory: PORTFOLIO_ALERT_CATEGORY_SELL_FILL,
+            securityCode: '511260.SH',
+            period: 1440,
+            tickKind: 'MARKET_OPEN_0930',
+            effectiveTime: effectiveTime.toISOString(),
+            tradingDay: '2026-12-25',
+            strategyId: 'PureBear5_Bond',
+            portfolioId: 'default',
+            fill: {
+              side: 'SELL',
+              quantity: 100,
+              priceLi: '138200',
+              grossAmountLi: '13820000',
+              feesLi: '0',
+              netAmountLi: '13820000',
+              fillTime: effectiveTime.toISOString(),
+              settlementSource: PORTFOLIO_ALERT_SETTLEMENT_INTERNAL_NETTING,
+            },
+          },
+        },
+      ]);
+
+      expect(result).toHaveLength(2);
+      const overnightGroup = result.find((g) => g.groupKey === expectedKey);
+      const nettingGroup = result.find((g) => g.groupKey === 'regular:19:176');
+      expect(overnightGroup).toBeDefined();
+      expect(overnightGroup?.isOvernightAuction).toBe(false);
+      expect(overnightGroup?.members.map((m) => m.id)).toEqual([174, 175]);
+      expect(nettingGroup?.members.map((m) => m.id)).toEqual([176]);
     });
   });
 });

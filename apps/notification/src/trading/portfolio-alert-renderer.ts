@@ -57,7 +57,7 @@ export const REBALANCE_ORDER_HINT = '先卖释放资金 → 再买目标标的';
 export const BROAD_INDEX_AUCTION_NOTE =
   '大盘进攻信号（000001.SH），供实盘自选宽基 ETF 按预计资金比例集合竞价下单';
 export const OVERNIGHT_RECEIPT_NO_CHASE_NOTE =
-  '仅做隔夜 09:30 开盘价虚拟记账回执，不作为 09:35 追单依据';
+  '仅作 09:25 开盘价虚拟记账，不作 09:35 追单依据';
 
 const PORTFOLIO_EVENT_LABELS: Readonly<
   Record<PortfolioAlertEventCategory, string>
@@ -206,7 +206,12 @@ export function renderPortfolioFeishuMessage(
 export function renderPortfolioBarkMessage(
   items: readonly PortfolioAlertRenderItem[],
 ): RenderedPortfolioBarkMessage {
-  const scene = resolveMultiSecurityScene(items, false);
+  const isOvernightSettlementReceipt =
+    items.length > 0 &&
+    items.every((item) =>
+      isOvernightAuctionSettlementFillPayload(item.payload),
+    );
+  const scene = resolveMultiSecurityScene(items, isOvernightSettlementReceipt);
   if (scene !== null) return renderMultiSecurityMessage(items, scene, 'bark');
 
   const lead = selectLeadItem(items);
@@ -280,10 +285,12 @@ function renderFeishuItemLines(
 
   if (payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922) {
     const preview = payload.auctionPreview!;
-    const head = `⚠️ ${label} ${payload.securityCode}${PIPE_SEP}策略 ${strategyLabel}${PIPE_SEP}${preview.summary}`;
+    const head = `⚠️ ${label} ${payload.securityCode}${PIPE_SEP}策略 ${strategyLabel}`;
+    const detailLines =
+      preview.details.length > 0 ? preview.details : [preview.summary];
     return [
       head,
-      ...preview.details.map((detail) => `${DETAIL_INDENT}- ${detail}`),
+      ...detailLines.map((detail) => `${DETAIL_INDENT}- ${detail}`),
     ];
   }
 
@@ -381,7 +388,9 @@ function renderBarkItemLine(item: PortfolioAlertRenderItem): string {
   const { payload } = item;
   if (payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_AUCTION_PREVIEW_0922) {
     const preview = payload.auctionPreview!;
-    return [preview.summary, ...preview.details].join(' | ');
+    return preview.details.length > 0
+      ? preview.details.join(' | ')
+      : preview.summary;
   }
   if (payload.eventCategory === PORTFOLIO_ALERT_CATEGORY_RISK_EXIT) {
     const risk = payload.riskExit!;
@@ -482,7 +491,11 @@ function countDistinctSecurities(
   return new Set(items.map((item) => item.payload.securityCode)).size;
 }
 
-type MultiSecurityScene = 'overnight_auction' | 'risk_retreat' | 'rebalance';
+type MultiSecurityScene =
+  | 'overnight_auction'
+  | 'overnight_fill_receipt'
+  | 'risk_retreat'
+  | 'rebalance';
 
 function resolveMultiSecurityScene(
   items: readonly PortfolioAlertRenderItem[],
@@ -494,10 +507,13 @@ function resolveMultiSecurityScene(
   ) {
     return 'overnight_auction';
   }
+  if (isOvernightSettlementReceipt) {
+    return 'overnight_fill_receipt';
+  }
   if (countDistinctSecurities(items) <= 1) return null;
   if (items.every((i) => isPortfolioRiskPriorityPayload(i.payload)))
     return 'risk_retreat';
-  return isOvernightSettlementReceipt ? null : 'rebalance';
+  return 'rebalance';
 }
 
 function partitionSellThenBuy(items: readonly PortfolioAlertRenderItem[]) {
@@ -533,9 +549,21 @@ function renderMultiSecurityFeishuLine(
         ? DIRECTION_BUY_TEXT
         : DIRECTION_SELL_TEXT;
     const price = formatLiPriceYuan(BigInt(f.priceLi), payload.securityCode);
+    const qtyText = f.quantity.toLocaleString(LOCALE_EN_US);
+    const deferredTag = f.deferred ? DEFERRED_FILL_FEISHU_TAG : '';
+    if (scene === 'overnight_fill_receipt') {
+      const posShares = payload.accountSnapshot?.positionShares;
+      return [
+        `• ${dir} ${payload.securityCode}${nameSeg} ${qtyText}股 @ ${price}${deferredTag}`,
+        `成交额 ¥${formatYuan(BigInt(f.grossAmountLi))}`,
+        ...(posShares !== undefined
+          ? [`持仓 ${posShares.toLocaleString(LOCALE_EN_US)}股`]
+          : []),
+      ].join(PIPE_SEP);
+    }
     return [
       `• ${dir} ${payload.securityCode}${nameSeg}`,
-      `成交 ${f.quantity.toLocaleString(LOCALE_EN_US)}股 @ ${price}`,
+      `成交 ${qtyText}股 @ ${price}${deferredTag}`,
       `净额 ¥${formatYuan(BigInt(f.netAmountLi))}`,
       ...(f.originReason ? [`来源 ${f.originReason}`] : []),
     ].join(PIPE_SEP);
@@ -598,10 +626,37 @@ function renderMultiSecurityMessage(
   const title =
     scene === 'overnight_auction'
       ? `${PORTFOLIO_LABEL_AUCTION_PREVIEW} ${lead.payload.tradingDay}`
-      : `${scene === 'risk_retreat' ? PORTFOLIO_LABEL_INTRADAY_RISK_RETREAT : allFills ? PORTFOLIO_LABEL_REBALANCE_FILL_BATCH : PORTFOLIO_LABEL_REBALANCE_BATCH} ${count}只标的`;
+      : scene === 'overnight_fill_receipt'
+        ? `${PORTFOLIO_LABEL_OVERNIGHT_FILL_RECEIPT} ${lead.payload.tradingDay}`
+        : `${scene === 'risk_retreat' ? PORTFOLIO_LABEL_INTRADAY_RISK_RETREAT : allFills ? PORTFOLIO_LABEL_REBALANCE_FILL_BATCH : PORTFOLIO_LABEL_REBALANCE_BATCH} ${count}只标的`;
 
   const lines: string[] = [];
   if (target === 'feishu') {
+    if (scene === 'overnight_fill_receipt') {
+      lines.push(`${PORTFOLIO_LABEL_OVERNIGHT_FILL_RECEIPT} ${timeLabel}`);
+      for (const item of [...sells, ...buys]) {
+        lines.push(renderMultiSecurityFeishuLine(item, scene));
+      }
+      const latestAccount = resolveLatestAccountSnapshot(items);
+      if (latestAccount) {
+        const parts = [
+          `可用现金 ¥${formatYuan(BigInt(latestAccount.totalPhysicalCashLi))}`,
+        ];
+        if (latestAccount.totalNavLi !== undefined) {
+          parts.push(`总净值 ¥${formatYuan(BigInt(latestAccount.totalNavLi))}`);
+        }
+        lines.push(`账户摘要${PIPE_SEP}${parts.join(PIPE_SEP)}`);
+      }
+      lines.push(OVERNIGHT_RECEIPT_NO_CHASE_NOTE);
+      return {
+        title,
+        text: lines.join('\n'),
+        group,
+        level: PORTFOLIO_BARK_LEVEL_TIME_SENSITIVE,
+        severity: PORTFOLIO_SEVERITY_OPS,
+        isRiskPriority: false,
+      };
+    }
     const hint =
       scene === 'overnight_auction'
         ? `${AUCTION_ORDER_HINT}${PIPE_SEP}${timeLabel}${PIPE_SEP}${AUCTION_NO_FILL_NOTE}`
@@ -623,6 +678,31 @@ function renderMultiSecurityMessage(
         lines.push(renderMultiSecurityFeishuLine(item, scene));
     }
   } else {
+    if (scene === 'overnight_fill_receipt') {
+      lines.push(`${timeLabel}`);
+      if (sells.length > 0)
+        lines.push(
+          `先卖: ${sells.map(renderMultiSecurityBarkToken).join(' / ')}`,
+        );
+      if (buys.length > 0)
+        lines.push(
+          `再买: ${buys.map(renderMultiSecurityBarkToken).join(' / ')}`,
+        );
+      const latestAccount = resolveLatestAccountSnapshot(items);
+      if (latestAccount) {
+        lines.push(
+          `现金¥${formatYuan(BigInt(latestAccount.totalPhysicalCashLi))}${latestAccount.totalNavLi !== undefined ? ` 净值¥${formatYuan(BigInt(latestAccount.totalNavLi))}` : ''}`,
+        );
+      }
+      return {
+        title,
+        text: lines.join('\n'),
+        group,
+        level: PORTFOLIO_BARK_LEVEL_TIME_SENSITIVE,
+        severity: PORTFOLIO_SEVERITY_OPS,
+        isRiskPriority: false,
+      };
+    }
     lines.push(
       scene === 'overnight_auction'
         ? `${AUCTION_ORDER_HINT} (${lead.payload.tradingDay}${DAILY_CLOSE_SUFFIX} ${PORTFOLIO_TIMEZONE_LABEL})`

@@ -172,6 +172,28 @@ export function evaluateOpeningAuctionPreview(
   const anomalies: OpeningAuctionPreviewAnomaly[] = [];
   const gapByCode = new Map<SecurityCode, number>();
 
+  const deferredSellCodeSet = new Set<SecurityCode>(
+    input.deferredSellCodes ?? [],
+  );
+  const tradableOrDeferredCodes = new Set<SecurityCode>(deferredSellCodeSet);
+  const diagnosedCodes = new Set<SecurityCode>();
+  for (const diag of [baselineDiagnostic, previewDiagnostic]) {
+    if (!diag) continue;
+    for (const p of diag.intentPreviews) {
+      diagnosedCodes.add(p.securityCode);
+      if (p.previewDirection !== 'SKIP') {
+        tradableOrDeferredCodes.add(p.securityCode);
+      }
+    }
+  }
+  const formatUnmatchedSideLabel = (
+    side: OpeningAuctionQuoteV1['unmatchedSide'],
+  ): string => {
+    if (side === 'SELL') return '盘口未匹配卖盘';
+    if (side === 'BUY') return '盘口未匹配买盘';
+    return '盘口未匹配';
+  };
+
   for (const code of [...targetCodes].sort()) {
     const q = quoteByCode.get(code);
     if (!q) continue;
@@ -207,29 +229,39 @@ export function evaluateOpeningAuctionPreview(
       });
     }
 
-    const denom = q.auctionVolumeLots + q.unmatchedLots;
-    if (
-      q.unmatchedLots > 0 &&
-      denom > 0 &&
-      q.unmatchedLots / denom >= UNMATCHED_PRESSURE_THRESHOLD
-    ) {
-      anomalies.push({
-        securityCode: code,
-        kind: 'UNMATCHED_PRESSURE',
-        detail: `${code} ${q.unmatchedSide} 未匹配压力 ${q.unmatchedLots} 手 (${Math.round((q.unmatchedLots / denom) * 100)}%)`,
-      });
-    }
+    // 纯 SKIP（baseline/preview 均为 SKIP 且非 deferredSell）跳过盘口噪音预警；
+    // 若击穿容忍带，下方 TOLERANCE_BAND_FLIP 仍会照常告警。
+    const isPureSkip =
+      diagnosedCodes.has(code) && !tradableOrDeferredCodes.has(code);
+    if (!isPureSkip) {
+      const denom = q.auctionVolumeLots + q.unmatchedLots;
+      if (
+        q.unmatchedLots > 0 &&
+        denom > 0 &&
+        q.unmatchedLots / denom >= UNMATCHED_PRESSURE_THRESHOLD
+      ) {
+        anomalies.push({
+          securityCode: code,
+          kind: 'UNMATCHED_PRESSURE',
+          detail: `${code} ${formatUnmatchedSideLabel(q.unmatchedSide)} ${q.unmatchedLots} 手 (${Math.round((q.unmatchedLots / denom) * 100)}%)`,
+        });
+      }
 
-    if (q.assetClass === 'ETF' && q.iopvLi !== undefined && q.iopvLi !== null) {
-      const iopvLi = parsePositiveLi(q.iopvLi);
-      if (iopvLi > 0n && indicativeLi > 0n) {
-        const dev = Number(indicativeLi - iopvLi) / Number(iopvLi);
-        if (Math.abs(dev) >= IOPV_DEVIATION_THRESHOLD) {
-          anomalies.push({
-            securityCode: code,
-            kind: 'IOPV_DEVIATION',
-            detail: `${code} 相对 IOPV ${dev >= 0 ? '溢价' : '折价'} ${(Math.abs(dev) * 100).toFixed(2)}%`,
-          });
+      if (
+        q.assetClass === 'ETF' &&
+        q.iopvLi !== undefined &&
+        q.iopvLi !== null
+      ) {
+        const iopvLi = parsePositiveLi(q.iopvLi);
+        if (iopvLi > 0n && indicativeLi > 0n) {
+          const dev = Number(indicativeLi - iopvLi) / Number(iopvLi);
+          if (Math.abs(dev) >= IOPV_DEVIATION_THRESHOLD) {
+            anomalies.push({
+              securityCode: code,
+              kind: 'IOPV_DEVIATION',
+              detail: `${code} 相对 IOPV ${dev >= 0 ? '溢价' : '折价'} ${(Math.abs(dev) * 100).toFixed(2)}%`,
+            });
+          }
         }
       }
     }

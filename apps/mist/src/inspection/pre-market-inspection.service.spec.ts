@@ -392,6 +392,29 @@ describe('PreMarketInspectionService', () => {
     }
   });
 
+  it('checks only CORE_PERIODS (1d and 5m) and skips 1m/30m', async () => {
+    kRepo.count.mockResolvedValue(1);
+    const result = await service.checkHistoricalKLines(
+      new Date('2026-12-25T09:00:00+08:00'),
+    );
+    expect(result.passed).toBe(true);
+    const checkedPeriods = kRepo.count.mock.calls.map(
+      (c) => c[0]?.where?.period,
+    );
+    expect(checkedPeriods).toEqual([Period.DAY, Period.FIVE_MIN]);
+    expect(checkedPeriods).not.toContain(Period.ONE_MIN);
+    expect(checkedPeriods).not.toContain(Period.THIRTY_MIN);
+
+    kRepo.count.mockResolvedValue(0);
+    const failResult = await service.checkHistoricalKLines(
+      new Date('2026-12-25T09:00:00+08:00'),
+    );
+    expect(failResult.passed).toBe(false);
+    expect(failResult.details).toHaveLength(2);
+    expect(failResult.remediation?.join('\n')).toContain('<5|1440>');
+    expect(failResult.remediation?.join('\n')).not.toContain('<1|5|30>');
+  });
+
   it('detects missing K-lines on previous trading day', async () => {
     kRepo.count.mockResolvedValue(0); // 0 K lines found
 
